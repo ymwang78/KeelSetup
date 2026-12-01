@@ -334,14 +334,14 @@ class BuildLockAndDefaultVersionTest(unittest.TestCase):
             ])
             with builder.build_lock(lock_file):
                 contended = subprocess.run(
-                    [sys.executable, "-c", probe],
+                    [sys.executable, "-B", "-c", probe],
                     capture_output=True, encoding="utf-8", errors="replace", timeout=15,
                 )
                 self.assertNotEqual(contended.returncode, 0)
                 self.assertIn("Another KeelBaseSetup build is already running", contended.stderr)
 
             released = subprocess.run(
-                [sys.executable, "-c", probe],
+                [sys.executable, "-B", "-c", probe],
                 capture_output=True, encoding="utf-8", errors="replace", timeout=15,
             )
             self.assertEqual(released.returncode, 0, released.stderr)
@@ -446,6 +446,19 @@ class ProtectedEngineImportCheckTest(unittest.TestCase):
             msg = str(ctx.exception)
             self.assertIn("buildbox_only_driver.dll", msg)
             self.assertIn("ext-ms-win-custom-l1-1-0.dll", msg)
+
+            # Reject well-formed API-set contracts not in the explicit baseline Windows 10+ allowlist
+            # (both normal and delay-loaded imports).
+            bad_apiset = root / "bad_apiset.dll"
+            bad_apiset.write_bytes(build_minimal_pe64(
+                normal_imports=["KERNEL32.dll", "api-ms-win-core-apiquery-l2-1-1.dll"],
+                delay_imports=["api-ms-win-crt-future-l1-1-0.dll"],
+            ))
+            with self.assertRaises(SystemExit) as ctx:
+                builder.check_protected_engine_imports(bad_apiset, guard_root, crt_dlls=crt_dlls)
+            msg2 = str(ctx.exception)
+            self.assertIn("api-ms-win-core-apiquery-l2-1-1.dll", msg2)
+            self.assertIn("api-ms-win-crt-future-l1-1-0.dll", msg2)
 
     def test_guarded_staged_binaries_do_not_fallback_to_outer_host_dir(self):
         with tempfile.TemporaryDirectory(prefix="keelsetup-no-outer-") as tmp:

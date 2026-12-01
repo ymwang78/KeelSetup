@@ -88,9 +88,9 @@ HOST_FILES = (
 # DLLs the VC++ runtime component (vc_redist.x64.exe) installs into System32.
 VC_RUNTIME_DLLS = re.compile(r"^(msvcp140(_\d+|_atomic_wait|_codecvt_ids)?|vcruntime140(_1|_threads)?|concrt140|vccorlib140|vcomp140)\.dll$", re.I)
 
-# Conservative allowlist of standard Windows system DLLs and UCRT/Win32 core API sets guaranteed on
-# supported Windows targets, used for strict protected-worker import verification (never trusts
-# arbitrary DLLs present on the build machine's System32 or ext-ms-* forwarders).
+# Conservative explicit allowlist of standard Windows 10+ system DLLs and baseline UCRT / Win32
+# API-set contracts guaranteed on supported Windows targets, used for strict protected-worker
+# import verification (never trusts build-machine System32, ext-ms-*, or wildcard API-set patterns).
 GUARD_WINDOWS_SYSTEM_DLLS = frozenset({
     "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll",
     "combase.dll", "crypt32.dll", "dbghelp.dll", "gdi32.dll", "hid.dll",
@@ -100,9 +100,50 @@ GUARD_WINDOWS_SYSTEM_DLLS = frozenset({
     "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "user32.dll", "userenv.dll",
     "version.dll", "winmm.dll", "wldap32.dll", "ws2_32.dll",
 })
-GUARD_WINDOWS_API_SET_RE = re.compile(
-    r"^api-ms-win-(?:crt-[a-z0-9-]+-l1-1-0|core-[a-z0-9-]+-l\d+-\d+-\d+)\.dll$", re.I
-)
+GUARD_WINDOWS_API_SET_DLLS = frozenset({
+    # Standard Universal CRT (UCRT) API-set contracts (Windows 10 1507+ / Server 2016+).
+    "api-ms-win-crt-conio-l1-1-0.dll",
+    "api-ms-win-crt-convert-l1-1-0.dll",
+    "api-ms-win-crt-environment-l1-1-0.dll",
+    "api-ms-win-crt-filesystem-l1-1-0.dll",
+    "api-ms-win-crt-heap-l1-1-0.dll",
+    "api-ms-win-crt-locale-l1-1-0.dll",
+    "api-ms-win-crt-math-l1-1-0.dll",
+    "api-ms-win-crt-multibyte-l1-1-0.dll",
+    "api-ms-win-crt-private-l1-1-0.dll",
+    "api-ms-win-crt-process-l1-1-0.dll",
+    "api-ms-win-crt-runtime-l1-1-0.dll",
+    "api-ms-win-crt-stdio-l1-1-0.dll",
+    "api-ms-win-crt-string-l1-1-0.dll",
+    "api-ms-win-crt-time-l1-1-0.dll",
+    "api-ms-win-crt-utility-l1-1-0.dll",
+    # Baseline Windows 10 (1507+) / UCRT core API-set contracts.
+    "api-ms-win-core-console-l1-1-0.dll",
+    "api-ms-win-core-datetime-l1-1-0.dll",
+    "api-ms-win-core-debug-l1-1-0.dll",
+    "api-ms-win-core-errorhandling-l1-1-0.dll",
+    "api-ms-win-core-file-l1-1-0.dll",
+    "api-ms-win-core-file-l1-2-0.dll",
+    "api-ms-win-core-file-l2-1-0.dll",
+    "api-ms-win-core-handle-l1-1-0.dll",
+    "api-ms-win-core-heap-l1-1-0.dll",
+    "api-ms-win-core-interlocked-l1-1-0.dll",
+    "api-ms-win-core-libraryloader-l1-1-0.dll",
+    "api-ms-win-core-localization-l1-2-0.dll",
+    "api-ms-win-core-memory-l1-1-0.dll",
+    "api-ms-win-core-namedpipe-l1-1-0.dll",
+    "api-ms-win-core-processenvironment-l1-1-0.dll",
+    "api-ms-win-core-processthreads-l1-1-0.dll",
+    "api-ms-win-core-processthreads-l1-1-1.dll",
+    "api-ms-win-core-profile-l1-1-0.dll",
+    "api-ms-win-core-rtlsupport-l1-1-0.dll",
+    "api-ms-win-core-string-l1-1-0.dll",
+    "api-ms-win-core-synch-l1-1-0.dll",
+    "api-ms-win-core-synch-l1-2-0.dll",
+    "api-ms-win-core-sysinfo-l1-1-0.dll",
+    "api-ms-win-core-timezone-l1-1-0.dll",
+    "api-ms-win-core-util-l1-1-0.dll",
+})
 GUARD_VCPKG_TRIPLET = "x64-windows-static-md"
 
 
@@ -393,7 +434,7 @@ def guard_import_is_available(name, search_dirs, crt_dlls=frozenset()):
 
     Allows only DLLs physically carried in the guarded search directories, concrete CRT DLLs
     present in the selected VC++ redistributable's CRT directory, and the explicit conservative
-    allowlist of standard Windows system DLLs / UCRT & Win32 core API sets.
+    allowlists of standard Windows 10+ system DLLs and baseline UCRT/Win32 API-set contracts.
     """
     lower = name.lower()
     if any((Path(directory) / name).is_file() for directory in search_dirs):
@@ -402,7 +443,7 @@ def guard_import_is_available(name, search_dirs, crt_dlls=frozenset()):
         return True
     if lower in GUARD_WINDOWS_SYSTEM_DLLS:
         return True
-    return GUARD_WINDOWS_API_SET_RE.match(lower) is not None
+    return lower in GUARD_WINDOWS_API_SET_DLLS
 
 
 def check_protected_engine_imports(engine_path, guard_root_dir, crt_dlls=frozenset()):
