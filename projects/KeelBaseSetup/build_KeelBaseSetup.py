@@ -8,13 +8,13 @@ modules (KeelHost.sln, Release) and the KeelBase tools (kbase.sln, Release) have
 
 Steps:
   1. MSBuild the uninstaller (UnInstall.exe goes into the required Common.7z).
-  2. Stage every component archive under bin/stage/<archive>/, with the paths it gets under the
-     install path, from the KeelHost and KeelBase build outputs (see collect_components()).
+  2. Stage every component archive under bin/stage/<protected|dev>/<archive>/, with the paths it gets
+     under the install path, from the KeelHost and KeelBase build outputs (see collect_components()).
   3. Check the staged binaries and their imports, verify each module.xml, and use
      `KeelHost.exe module check` to load all packaged modules and resolve the KeelBase instance.
   4. Pack each component into Install/res/<archive>.7z and check the archive's members.
   5. Write the version (and the bundled vc_redist's) into Install.lua and the .rc files, MSBuild the
-     installer, put the sources back, and copy Install.exe to KeelBaseSetup_<version>.exe.
+     installer, put the sources back, verify a unique temporary copy, and publish KeelBaseSetup_<version>.exe.
 
 The archives, the staging directory and the installer are build outputs (ignored by git).
 """
@@ -88,6 +88,23 @@ HOST_FILES = (
 # DLLs the VC++ runtime component (vc_redist.x64.exe) installs into System32.
 VC_RUNTIME_DLLS = re.compile(r"^(msvcp140(_\d+|_atomic_wait|_codecvt_ids)?|vcruntime140(_1|_threads)?|concrt140|vccorlib140|vcomp140)\.dll$", re.I)
 
+# Conservative allowlist of standard Windows system DLLs and UCRT/Win32 core API sets guaranteed on
+# supported Windows targets, used for strict protected-worker import verification (never trusts
+# arbitrary DLLs present on the build machine's System32 or ext-ms-* forwarders).
+GUARD_WINDOWS_SYSTEM_DLLS = frozenset({
+    "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll",
+    "combase.dll", "crypt32.dll", "dbghelp.dll", "gdi32.dll", "hid.dll",
+    "iphlpapi.dll", "kernel32.dll", "kernelbase.dll", "msvcrt.dll", "ncrypt.dll",
+    "netapi32.dll", "ntdll.dll", "ole32.dll", "oleaut32.dll", "powrprof.dll",
+    "psapi.dll", "rpcrt4.dll", "sechost.dll", "secur32.dll", "setupapi.dll",
+    "shell32.dll", "shlwapi.dll", "ucrtbase.dll", "user32.dll", "userenv.dll",
+    "version.dll", "winmm.dll", "wldap32.dll", "ws2_32.dll",
+})
+GUARD_WINDOWS_API_SET_RE = re.compile(
+    r"^api-ms-win-(?:crt-[a-z0-9-]+-l1-1-0|core-[a-z0-9-]+-l\d+-\d+-\d+)\.dll$", re.I
+)
+GUARD_VCPKG_TRIPLET = "x64-windows-static-md"
+
 
 def find_workspace(start):
     """The cxxproj workspace: the first parent with hosts/KeelHost and modules/KeelBase."""
@@ -101,7 +118,8 @@ def find_vswhere_install():
     vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
     if not vswhere.exists():
         return None
-    result = subprocess.run([str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.Component.MSBuild",
+    result = subprocess.run([str(vswhere), "-utf8", "-latest", "-products", "*",
+                             "-requires", "Microsoft.Component.MSBuild",
                              "-property", "installationPath"], capture_output=True,
                             encoding="utf-8", errors="replace")
     path = result.stdout.strip().splitlines()
@@ -356,29 +374,116 @@ def read_pe_resource(pe_path, res_type, res_id):
         kernel32.FreeLibrary(hmod)
 
 
-def check_protected_engine_imports(engine_path, guard_root_dir, system_dir=None):
+def find_guard_crt_dir(vc_redist):
+    crt_parent = Path(vc_redist).parent / "x64"
+    crt_dirs = sorted(crt_parent.glob("Microsoft.VC*.CRT"))
+    if not crt_dirs:
+        raise SystemExit(
+            f"Cannot find x64/Microsoft.VC*.CRT beside vc_redist.x64.exe: {Path(vc_redist).parent}"
+        )
+    return crt_dirs[-1]
+
+
+def collect_crt_dll_names(crt_dir):
+    return frozenset(p.name.lower() for p in Path(crt_dir).glob("*.dll") if p.is_file())
+
+
+def guard_import_is_available(name, search_dirs, crt_dlls=frozenset()):
+    """Strict import availability check for protected-worker binaries.
+
+    Allows only DLLs physically carried in the guarded search directories, concrete CRT DLLs
+    present in the selected VC++ redistributable's CRT directory, and the explicit conservative
+    allowlist of standard Windows system DLLs / UCRT & Win32 core API sets.
+    """
+    lower = name.lower()
+    if any((Path(directory) / name).is_file() for directory in search_dirs):
+        return True
+    if lower in crt_dlls:
+        return True
+    if lower in GUARD_WINDOWS_SYSTEM_DLLS:
+        return True
+    return GUARD_WINDOWS_API_SET_RE.match(lower) is not None
+
+
+def check_protected_engine_imports(engine_path, guard_root_dir, crt_dlls=frozenset()):
     """Verify the plaintext KeelBase engine's normal and delay-loaded imports against the
-    actual DLL search locations available to the protected worker (guarded/release/ + System32)."""
+    actual DLL search locations available to the protected worker (guarded/release/, selected
+    redist CRT DLLs, and standard Windows system DLLs)."""
     if not Path(engine_path).is_file():
         raise SystemExit(f"KeelBase engine DLL does not exist: {engine_path}")
-    system_dir = system_dir or (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32")
     search = [Path(guard_root_dir)]
     problems = [
         f"{Path(engine_path).name} imports {name}, which the protected guard payload does not carry"
         for name in pe_imports(engine_path)
-        if not import_is_available(name, search, system_dir)
+        if not guard_import_is_available(name, search, crt_dlls)
     ]
     if problems:
         raise SystemExit("Unresolved protected KeelBase engine imports:\n  " + "\n  ".join(problems))
     print("Protected KeelBase engine pre-pack import check passed")
 
 
+def validate_guard_inputs(args):
+    """Preflight all Guard MSBuild project, library, vcpkg triplet, and app-local CRT inputs."""
+    tools = (args.workspace / "modules" / "KeelBase" / "tools" / "keelbase_guard").resolve()
+    project = tools / "KeelBaseGuard.vcxproj"
+    pack_script = tools / "pack-online.cjs"
+    if not project.is_file():
+        raise SystemExit(f"Guard MSBuild project does not exist: {project}")
+    if not pack_script.is_file():
+        raise SystemExit(f"Guard packaging script does not exist: {pack_script}")
+
+    host_libs = (args.guard_host_lib_dir or (args.host_dir.parent / "Release")).resolve()
+    if not host_libs.is_dir():
+        raise SystemExit(f"KeelHost Release library directory does not exist: {host_libs}")
+    zce_lib = host_libs / "zce.lib"
+    if not zce_lib.is_file():
+        raise SystemExit(f"Required KeelHost import library not found: {zce_lib}")
+
+    lock_build = (args.guard_lock_build or (args.workspace / "libsrc" / "liblock" / "build")).resolve()
+    if not lock_build.is_dir():
+        raise SystemExit(f"liblock build directory does not exist: {lock_build}")
+    for lib_name in ("guardpack_commands.lib", "klock.lib"):
+        lib_path = lock_build / lib_name
+        if not lib_path.is_file():
+            raise SystemExit(f"Required liblock library not found: {lib_path}")
+
+    vcpkg_root = args.guard_vcpkg_root
+    if vcpkg_root is None:
+        env_vcpkg = os.environ.get("VCPKG_ROOT") or os.environ.get("VcpkgRoot")
+        if env_vcpkg:
+            vcpkg_root = Path(env_vcpkg).resolve()
+    if vcpkg_root is None:
+        raise SystemExit(
+            "vcpkg root is required for protected KeelBase packaging "
+            "(set VCPKG_ROOT or pass --guard-vcpkg-root)"
+        )
+    if not vcpkg_root.is_dir():
+        raise SystemExit(f"vcpkg root directory does not exist: {vcpkg_root}")
+    triplet_dir = vcpkg_root / "installed" / GUARD_VCPKG_TRIPLET
+    if not triplet_dir.is_dir():
+        raise SystemExit(f"Required vcpkg triplet directory not found: {triplet_dir}")
+
+    crt_dir = find_guard_crt_dir(args.vc_redist)
+    for crt_name in GUARD_CRT_DEPENDENCIES:
+        crt_path = crt_dir / crt_name
+        if not crt_path.is_file():
+            raise SystemExit(f"Required app-local VC CRT DLL not found: {crt_path}")
+
+    return project, pack_script, host_libs, lock_build, vcpkg_root, crt_dir
+
+
 def verify_server_archive(archive_path, seven_zip, protected):
     """Verify KeelBaseServer.7z contains the expected module.xml and payload structure for the mode."""
-    result = subprocess.run(
-        [str(seven_zip), "e", "-so", str(archive_path), "Host/modules/KeelBase/module.xml"],
-        capture_output=True, encoding="utf-8", errors="replace", timeout=30,
-    )
+    try:
+        result = subprocess.run(
+            [str(seven_zip), "e", "-so", str(archive_path), "Host/modules/KeelBase/module.xml"],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(
+            f"Extracting Host/modules/KeelBase/module.xml from {archive_path} timed out "
+            f"after {exc.timeout}s:\n{format_subprocess_output(exc.stdout, exc.stderr)}"
+        ) from exc
     if result.returncode != 0:
         raise SystemExit(
             f"Cannot extract Host/modules/KeelBase/module.xml from {archive_path} "
@@ -414,15 +519,44 @@ def verify_embedded_server_archive(installer_path, expected_sha256,
           f"(sha256={actual_sha256[:16]}...)")
 
 
+def publish_installer(installer_path, target_path, expected_version, expected_server_sha256,
+                      res_type=SERVER_RESOURCE_TYPE, res_id=SERVER_RESOURCE_ID):
+    """Copy Install.exe into an exclusively created unique temp file in target_path's directory,
+    verify its version and embedded server archive directly on that temp file, and atomically publish."""
+    target_path = Path(target_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target_path.parent,
+        prefix=f".{target_path.stem}-",
+        suffix=".exe.tmp",
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    published = False
+    try:
+        shutil.copy2(installer_path, tmp_path)
+        actual_version = file_version(tmp_path)
+        if actual_version != expected_version:
+            raise SystemExit(
+                f"{tmp_path} has version {actual_version}, expected {expected_version}"
+            )
+        verify_embedded_server_archive(
+            tmp_path, expected_server_sha256, res_type=res_type, res_id=res_id
+        )
+        os.replace(tmp_path, target_path)
+        published = True
+    finally:
+        if not published and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return target_path
+
+
 def protect_keelbase(args, msbuild_exe, build_dir):
     """Build the online launcher and activation module and stage just the runtime payload."""
-    tools = (args.workspace / "modules" / "KeelBase" / "tools" / "keelbase_guard").resolve()
-    project = tools / "KeelBaseGuard.vcxproj"
-    pack_script = tools / "pack-online.cjs"
-    if not project.is_file():
-        raise SystemExit(f"Guard MSBuild project does not exist: {project}")
-    if not pack_script.is_file():
-        raise SystemExit(f"Guard packaging script does not exist: {pack_script}")
+    project, pack_script, host_libs, lock_build, vcpkg_root, crt_dir = validate_guard_inputs(args)
     module_xml = args.module_dir / "module.xml"
     module = ElementTree.parse(module_xml).getroot()
     installed_library = module.find("./library")
@@ -436,8 +570,14 @@ def protect_keelbase(args, msbuild_exe, build_dir):
     if node is None:
         raise SystemExit("Node.js is required for protected KeelBase packaging")
     key_tool = [node, str(pack_script), str(args.guard_root_der)]
-    pub_res = subprocess.run([*key_tool, "--print-release-public"], capture_output=True,
-                             encoding="utf-8", errors="replace", timeout=30)
+    try:
+        pub_res = subprocess.run([*key_tool, "--print-release-public"], capture_output=True,
+                                 encoding="utf-8", errors="replace", timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(
+            f"pack-online.cjs --print-release-public timed out after {exc.timeout}s:\n"
+            f"{format_subprocess_output(exc.stdout, exc.stderr)}"
+        ) from exc
     if pub_res.returncode != 0:
         raise SystemExit(
             f"pack-online.cjs --print-release-public failed (exit {pub_res.returncode}):\n"
@@ -446,41 +586,27 @@ def protect_keelbase(args, msbuild_exe, build_dir):
     publisher = pub_res.stdout.strip()
     if not re.fullmatch(r"04[0-9a-f]{128}", publisher):
         raise SystemExit("Invalid public key for the protected release publisher")
-    host_libs = (args.guard_host_lib_dir or (args.host_dir.parent / "Release")).resolve()
-    if not host_libs.is_dir():
-        raise SystemExit(f"KeelHost Release library directory does not exist: {host_libs}")
-    if args.guard_lock_build is not None and not (args.guard_lock_build / "guardpack_commands.lib").is_file():
-        raise SystemExit(
-            f"guardpack_commands.lib not found under --guard-lock-build: {args.guard_lock_build}"
-        )
     tool_dir = (build_dir / "tools").resolve()
     for kind in ("Launcher", "Activation"):
         command = [
             str(msbuild_exe), str(project), "/p:Configuration=Release", "/p:Platform=x64",
             f"/p:GuardTarget={kind}", f"/p:KeelBaseGuardVersion={version}",
-            f"/p:KeelHostBuild={host_libs}", f"/p:OutDir={tool_dir}/",
+            f"/p:KeelHostBuild={host_libs}", f"/p:LibLockBuild={lock_build}",
+            f"/p:GuardVcpkgRoot={vcpkg_root}", f"/p:OutDir={tool_dir}/",
             f"/p:IntDir={(build_dir / kind).resolve()}/", "/m", "/nologo", "/v:minimal",
         ]
         if kind == "Launcher":
             command.append(f"/p:KeelBaseGuardPublisherPublic={publisher}")
         if args.platform_toolset:
             command.append(f"/p:PlatformToolset={args.platform_toolset}")
-        if args.guard_lock_build:
-            command.append(f"/p:LibLockBuild={args.guard_lock_build}")
-        if args.guard_vcpkg_root:
-            command.append(f"/p:GuardVcpkgRoot={args.guard_vcpkg_root}")
         subprocess.run(command, check=True)
 
-    crt_dirs = sorted((args.vc_redist.parent / "x64").glob("Microsoft.VC*.CRT"))
-    if not crt_dirs:
-        raise SystemExit(
-            f"Cannot find x64/Microsoft.VC*.CRT beside vc_redist.x64.exe: {args.vc_redist.parent}"
-        )
+    crt_dlls = collect_crt_dll_names(crt_dir)
     host_input = build_dir / "host-input"
     (host_input / "modules/KeelBase").mkdir(parents=True)
     shutil.copy2(module_xml, host_input / "modules/KeelBase/module.xml")
     for name in ("KeelHost.exe", *GUARD_DEPENDENCIES):
-        source = (crt_dirs[-1] if name in GUARD_CRT_DEPENDENCIES else args.host_dir) / name
+        source = (crt_dir if name in GUARD_CRT_DEPENDENCIES else args.host_dir) / name
         if not source.is_file():
             raise SystemExit(f"Missing protected worker dependency: {source}")
         shutil.copy2(source, host_input / name)
@@ -488,7 +614,7 @@ def protect_keelbase(args, msbuild_exe, build_dir):
     protected = build_dir / "protected"
     launcher = tool_dir / GUARD_LAUNCHER
     engine = args.module_dir / "kh_keelbase.dll"
-    check_protected_engine_imports(engine, host_input)
+    check_protected_engine_imports(engine, host_input, crt_dlls=crt_dlls)
     subprocess.run([
         *key_tool, str(launcher),
         "pack-release-worker", str(host_input), str(protected), str(engine),
@@ -508,7 +634,7 @@ def protect_keelbase(args, msbuild_exe, build_dir):
     files = {GUARD_PREFIX + name: payload / name for name in expected}
     files["Host/modules/KeelBase/module.xml"] = activation_xml
     files["Host/modules/KeelBase/kh_keelbase.dll"] = tool_dir / "kh_keelbase_activation.dll"
-    return files
+    return files, crt_dlls
 
 
 def check_guard_gate(stage_root=STAGE_ROOT):
@@ -614,8 +740,8 @@ def check_module_xml(path, name):
 
 def stage(components, stage_root=STAGE_ROOT):
     stage_root = Path(stage_root)
-    if STAGE_ROOT.exists():
-        shutil.rmtree(STAGE_ROOT)
+    if stage_root.exists():
+        shutil.rmtree(stage_root)
     for component in components:
         root = stage_root / Path(component.archive).stem
         for member, source in component.files.items():
@@ -625,13 +751,16 @@ def stage(components, stage_root=STAGE_ROOT):
     print(f"Staged {sum(len(c.files) for c in components)} files under {stage_root}")
 
 
-def check_imports(components, stage_root=STAGE_ROOT):
+def check_imports(components, stage_root=STAGE_ROOT, guard_crt_dlls=frozenset()):
     """Every DLL a staged binary imports must be found where Windows will look at run time: the
     binary's own directory, Host/ (the KeelHost process loads the module), Windows, or the VC++
-    runtime that Common.7z installs."""
+    runtime that Common.7z installs. Binaries inside Host/modules/KeelBase/guarded/release/ are
+    verified strictly against the guarded payload directory, the selected redist CRT DLLs, and
+    the conservative Windows system DLL allowlist without falling back to outer Host/."""
     stage_root = Path(stage_root)
     system_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     host_dir = stage_root / "KeelBaseServer" / "Host"
+    guard_release_dir = stage_root / "KeelBaseServer" / PureWindowsPath(GUARD_PREFIX)
     deck_dir = stage_root / "KeelDeck" / "Deck"
     problems = []
     for component in components:
@@ -642,6 +771,17 @@ def check_imports(components, stage_root=STAGE_ROOT):
                 # Encrypted payload: plaintext imports were verified by check_protected_engine_imports().
                 continue
             if path.suffix.lower() not in (".exe", ".dll", ".pyd"):
+                continue
+            is_guarded_member = member.lower().startswith(GUARD_PREFIX.lower())
+            if is_guarded_member:
+                search = [path.parent]
+                if guard_release_dir != path.parent:
+                    search.append(guard_release_dir)
+                for name in pe_imports(path):
+                    if not guard_import_is_available(name, search, guard_crt_dlls):
+                        problems.append(
+                            f"{member} imports {name}, which the protected guard payload does not carry"
+                        )
                 continue
             search = [path.parent]
             if member.lower().startswith("host/"):
@@ -729,8 +869,9 @@ def pack(components, seven_zip, stage_root=STAGE_ROOT, protected=False):
         members = sorted({PureWindowsPath(m).parts[0] for m in component.files})
         subprocess.run([str(seven_zip), "a", *SEVEN_ZIP_ARGS, str(temporary), *members],
                        cwd=root, check=True, stdout=subprocess.DEVNULL)
-        listing = subprocess.run([str(seven_zip), "l", "-slt", str(temporary)], capture_output=True,
-                                 encoding="utf-8", errors="replace", check=True).stdout
+        listing = subprocess.run([str(seven_zip), "l", "-slt", "-sccUTF-8", str(temporary)],
+                                 capture_output=True, encoding="utf-8", errors="replace",
+                                 check=True).stdout
         entries = re.findall(r"^Path = (.+)$\n(?:.+\n)*?^Attributes = (\S*)", listing, re.M)
         files = {path.replace("\\", "/").lower() for path, attributes in entries
                  if path != str(temporary) and not attributes.startswith("D")}
@@ -795,9 +936,25 @@ def restore_sources(originals):
         path.write_bytes(raw)
 
 
-def current_version():
-    match = re.search(r'^local _VERSION = "([^"]*)"', INSTALL_LUA.read_text(encoding="utf-8"), re.M)
+def current_version(install_lua=INSTALL_LUA):
+    match = re.search(r'^local _VERSION = "([^"]*)"', Path(install_lua).read_text(encoding="utf-8"), re.M)
     return match.group(1) if match else None
+
+
+def is_valid_version(version):
+    return bool(
+        re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version or "")
+        and all(int(x) <= 65535 for x in version.split("."))
+    )
+
+
+def resolve_version(explicit_version, install_lua=INSTALL_LUA):
+    version = explicit_version if explicit_version is not None else current_version(install_lua)
+    if not is_valid_version(version):
+        raise SystemExit(
+            f"Invalid version {version!r} (expected a.b.c.d with each field 0..65535)"
+        )
+    return version
 
 
 def parse_args(argv=None):
@@ -865,6 +1022,10 @@ def parse_args(argv=None):
             parser.error(f"--guard-host-lib-dir does not exist: {args.guard_host_lib_dir}")
         if args.guard_lock_build is not None and not args.guard_lock_build.is_dir():
             parser.error(f"--guard-lock-build does not exist: {args.guard_lock_build}")
+        if args.guard_vcpkg_root is None:
+            env_vcpkg = os.environ.get("VCPKG_ROOT") or os.environ.get("VcpkgRoot")
+            if env_vcpkg:
+                args.guard_vcpkg_root = Path(env_vcpkg).resolve()
         if args.guard_vcpkg_root is not None and not args.guard_vcpkg_root.is_dir():
             parser.error(f"--guard-vcpkg-root does not exist: {args.guard_vcpkg_root}")
 
@@ -881,8 +1042,9 @@ def parse_args(argv=None):
     args.vc_redist = resolve_opt(args.vc_redist or find_vc_redist())
     if args.vc_redist is None:
         parser.error("cannot find vc_redist.x64.exe in Visual Studio; pass --vc-redist")
-    args.version = args.version or current_version()
-    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", args.version or "") or any(int(x) > 65535 for x in args.version.split(".")):
+    if not args.vc_redist.is_file():
+        parser.error(f"--vc-redist does not exist: {args.vc_redist}")
+    if args.version is not None and not is_valid_version(args.version):
         parser.error("--version must be a.b.c.d with each field 0..65535")
     return args
 
@@ -896,14 +1058,16 @@ def main():
     if msbuild_exe is None or seven_zip is None:
         raise SystemExit("MSBuild and 7-Zip are required (MSBuild from Visual Studio, 7z on PATH)")
     vc_redist_version = file_version(args.vc_redist)
-    print(f"KeelBaseSetup {args.version}: KeelHost {args.host_dir}, KeelBase {args.kbase_bin}, "
-          f"vc_redist {vc_redist_version}")
 
     protected = args.guard_root_der is not None
     stage_root = STAGE_ROOT / ("protected" if protected else "dev")
     with build_lock(BUILD_LOCK_FILE):
+        version = resolve_version(args.version)
+        print(f"KeelBaseSetup {version}: KeelHost {args.host_dir}, KeelBase {args.kbase_bin}, "
+              f"vc_redist {vc_redist_version}")
+
         print("\n== 1. Uninstaller")
-        originals = write_versions(args.version, vc_redist_version)
+        originals = write_versions(version, vc_redist_version)
         try:
             msbuild(msbuild_exe, r"src\UnInstall", args.platform_toolset)
 
@@ -912,14 +1076,17 @@ def main():
             check_module_xml(args.keelsim_dir / "module.xml", "KeelSim")
             check_module_xml(args.keeltrace_dir / "module.xml", "KeelTrace")
             with tempfile.TemporaryDirectory(prefix="keelbase-guard-") as work:
-                files = protect_keelbase(args, msbuild_exe, Path(work)) if protected else None
+                if protected:
+                    files, guard_crt_dlls = protect_keelbase(args, msbuild_exe, Path(work))
+                else:
+                    files, guard_crt_dlls = None, frozenset()
                 components = collect_components(args, files)
                 check_package_definitions(components)
                 check_sources(components)
                 stage(components, stage_root)
 
             print("\n== 3. Check")
-            check_imports(components, stage_root)
+            check_imports(components, stage_root, guard_crt_dlls=guard_crt_dlls)
             check_module_loads(protected, stage_root)
             if protected:
                 check_guard_gate(stage_root)
@@ -935,15 +1102,9 @@ def main():
             restore_sources(originals)
 
         installer = OUTPUT_DIR / "Install.exe"
-        if file_version(installer) != args.version:
-            raise SystemExit(f"{installer} has version {file_version(installer)}, expected {args.version}")
-        verify_embedded_server_archive(installer, archive_hashes[SERVER_ARCHIVE_NAME])
-        args.output_dir.mkdir(parents=True, exist_ok=True)
         suffix = "-dev" if args.development_no_guard else ""
-        target = args.output_dir / f"KeelBaseSetup_{args.version}{suffix}.exe"
-        tmp_target = target.with_suffix(".exe.tmp")
-        shutil.copy2(installer, tmp_target)
-        os.replace(tmp_target, target)
+        target = args.output_dir / f"KeelBaseSetup_{version}{suffix}.exe"
+        publish_installer(installer, target, version, archive_hashes[SERVER_ARCHIVE_NAME])
         print(f"\n=> {target} ({target.stat().st_size // (1024 * 1024)} MiB)")
 
 

@@ -198,10 +198,10 @@ mode, its parent directory must also provide the matching
 protected payload. Use `--development-no-guard` for a local plain-engine
 installer with the `-dev.exe` suffix.
 
-脚本依次：编卸载程序 → 按组件暂存到 `bin\stage\` → 检查每个 exe/dll 的导入（必须在同目录、`Host\`、
-Windows 或随包 VC++ 运行库里）和 `module.xml`，并对暂存的 KeelHost + 模块 + 实例跑
+脚本依次：编卸载程序 → 按组件暂存到 `bin\stage\<protected|dev>\`（两种模式互不覆盖）→ 检查每个 exe/dll 的导入（必须在同目录、`Host\`、
+Windows 或随包 VC++ 运行库里；受保护载荷内层二进制严格按受保护目录、所选 redist 实际 CRT 与标准 Windows 系统库校验，不回退外层 `Host\`）和 `module.xml`，并对暂存的 KeelHost + 模块 + 实例跑
 `KeelHost.exe module check` → 打 `Install\res\*.7z` 并核对包内文件 → 把版本号（以及随包 vc_redist 的版本）
-写进 `Install.lua`、两个 `.rc`，编安装程序后改回 → `bin\x64\Release\KeelBaseSetup_<版本>.exe`。
+写进 `Install.lua`、两个 `.rc`，编安装程序后改回 → 复制到目标目录唯一临时文件校验版本与内嵌 `KeelBaseServer.7z` 后原子发布 `bin\x64\Release\KeelBaseSetup_<版本>.exe`。
 各输入可用 `--host-dir`、`--module-dir`、`--keelsim-dir`、`--keeltrace-dir`、`--python-dir`、
 `--kbase-bin`、`--kbasecli`、`--deck-dir`、`--host-config`、`--opc-dir`、`--vc-redist` 覆盖。
 `--platform-toolset v145` 适用于只安装了 Visual Studio 18 工具集的机器，`--stage-only` 只到组件打包为止。
