@@ -144,29 +144,59 @@ the KeelHost Release libraries from that build. Set `KEELBASE_BUILD_ROOT_DER` to
 the authorized local P-256 SEC1 DER file path. The script verifies the existing
 KeelCon online Root and DEK, derives a separate publisher key for the signed
 release, pins its public key in the launcher (`GuardTarget=Launcher`), and passes
-the signing input and DEK through a local pipe. The installer carries the signed
-launcher payload and the activation RPC module (`GuardTarget=Activation`).
+the DEK (`KEELBASE/ONLINE_DEK/V1`) together with the derived release signing
+private key (`KEELBASE/RELEASE_SIGNER/V1`) through a local stdin pipe to
+`keelbaseguard.exe`, which generates the signing input locally and signs
+`keelbase.lgrun`. The installer carries the signed launcher payload and the
+activation RPC module (`GuardTarget=Activation`).
 
 The installed `Host/modules/KeelBase/kh_keelbase.dll` serves the activation RPCs.
 The encrypted engine is at
 `Host/modules/KeelBase/guarded/release/modules/keelbase/kh_keelbase.dll`.
-`KeelHost.exe` starts the activation worker while the instance has no valid
-KeelCon software dongle. Once activation succeeds, the launcher switches to
-the protected worker. The worker uses the instance directory selected by the
-daemon, including on upgrades.
+`KeelHost.exe` starts the activation worker while the instance does not pass
+strict Guard launch authorization. Once activation succeeds and strict
+authorization passes, the launcher switches to the protected worker. The worker
+uses the instance directory selected by the daemon, including on upgrades.
 
-The protected worker requires the installed machine-bound software dongle,
-`kbase.cert`, `kbase.lic` with the Basic feature, and the DPAPI-sealed
-`kbase.crl.state` anchor. Upgrading pre-Guard installations without
-`kbase.crl.state` requires re-activation with a signed `.kbas` receipt (see
-`modules/KeelBase/tools/keelbase_guard/README.md`). Trial, Edu and Pro continue
-to use the existing online Root and DEK. The build checks that an empty license
-directory is rejected before a protected worker starts (`keelbaseguard.exe check`,
-exit `3`, `Worker created: 0`).
+Protected worker launch enforces full Guard authorization: a valid signed
+release bundle (`keelbase.lgrun` and manifest hashes), a machine-bound software
+dongle (`kbase.dongle`), `kbase.cert`, `kbase.lic` with the `Basic` feature,
+fail-closed offline CRL verification backed by the DPAPI-sealed
+`kbase.crl.state` monotonic floor, and Trial clock rollback/expiry checks.
+Trial, Edu and Pro continue to use the existing online Root and DEK. Before
+packing, the build checks the plaintext `kh_keelbase.dll` PE imports against the
+protected worker's runtime dependencies, checks that an empty license directory
+is rejected before a protected worker starts (`keelbaseguard.exe check`, exit
+`3`, `Worker created: 0`), holds an exclusive cross-process build lock across
+staging/packing/linking, and verifies that `Install.exe`'s embedded
+`KeelBaseServer.7z` resource matches the verified archive from the same build.
+
+#### Migrating pre-Guard software licenses
+
+Existing pre-Guard Windows software licenses without `kbase.crl.state` stay in
+activation mode even if the legacy license is otherwise valid, and plain `.lic`
+updates without an anchor are rejected. For each instance's effective
+`license_dir`:
+
+1. Export a new activation request via activation RPC (`exportLicenseRequest`)
+   or CLI (`keelbaseguard.exe --license-request <license-dir> <out.kbar>`).
+2. Obtain a freshly signed `.kbas` activation receipt (including any applicable
+   online-root CRL) from the KeelCon signing service.
+3. Install the signed `.kbas` receipt via activation RPC (`installLicense`) or
+   CLI (`keelbaseguard.exe --license-install <license-dir> <signed.kbas>`).
+4. Optionally verify readiness with zero-write `keelbaseguard.exe check <license-dir>`
+   (exit `0`, `Worker created: 0`).
+
+See `modules/KeelBase/tools/keelbase_guard/README.md` for full trust-model and
+migration details.
 
 `--guard-host-lib-dir`, `--guard-lock-build`, and `--guard-vcpkg-root` override
-the build library and vcpkg directories. Use `--development-no-guard` for a local
-plain-engine installer with the `-dev.exe` suffix.
+the build library and vcpkg directories (all relative paths are resolved against
+the caller's working directory). When overriding `--vc-redist` in protected
+mode, its parent directory must also provide the matching
+`x64/Microsoft.VC*.CRT` directory used to bundle app-local CRT DLLs into the
+protected payload. Use `--development-no-guard` for a local plain-engine
+installer with the `-dev.exe` suffix.
 
 脚本依次：编卸载程序 → 按组件暂存到 `bin\stage\` → 检查每个 exe/dll 的导入（必须在同目录、`Host\`、
 Windows 或随包 VC++ 运行库里）和 `module.xml`，并对暂存的 KeelHost + 模块 + 实例跑
@@ -197,7 +227,9 @@ lua tests/test_keelbase_setup.lua
 - 同机其他产品的模块要通过 KeelHost 发现 KeelBase 实例时，要指向 KeelBase 的 KeelHost（7820），
   它们不在同一套 KeelHost 里。
 
-## 实测（2026-11-23，Windows Server 2025，本机另有 TaijiMPC6 的 HostVM 服务在跑）
+## 实测（2026-11-23，pre-Guard / `--development-no-guard`，Windows Server 2025，本机另有 TaijiMPC6 的 HostVM 服务在跑）
+
+> 注：以下 2026-11-23 实测记录属于启用 DLL Guard 之前（或 `--development-no-guard` 明文开发包）的行为，新装默认即 `engine_open: true`。正式受保护安装包在未完成软件狗激活与 Guard 严格授权前会停留在激活模式，待安装有效签名 `.kbas` 回执并通过校验后才切换至受保护引擎。
 
 - `/s /path=<测试目录>`（默认服务名 `KeelBase`）：服务以 LocalSystem 运行 `Host\KeelHost.exe`，监听
   7820（TCP、UDP）和 7821，kbase01 的 `/health` 返回 `engine_open: true`，数据在 `Data\kbase01\data`；
