@@ -132,8 +132,41 @@ pwsh tools/package_windows.ps1 -BuildDir bin/x64/Release -Branding ../KeelSetup/
 在 KeelSetup 目录生成安装包。
 
 ```
-python projects/KeelBaseSetup/build_KeelBaseSetup.py --version 3.0.0.6
+python projects/KeelBaseSetup/build_KeelBaseSetup.py --version 3.26.11.12 --guard-root-der $env:KEELBASE_BUILD_ROOT_DER
 ```
+
+### Windows protected release
+
+Use the guard-aware KeelHost build from the same workspace. The build also needs
+Node.js, the `liblock` build containing `guardpack_commands.lib` and `klock.lib`,
+`vcpkg` (`x64-windows-static-md` via `VCPKG_ROOT` or `--guard-vcpkg-root`), and
+the KeelHost Release libraries from that build. Set `KEELBASE_BUILD_ROOT_DER` to
+the authorized local P-256 SEC1 DER file path. The script verifies the existing
+KeelCon online Root and DEK, derives a separate publisher key for the signed
+release, pins its public key in the launcher (`GuardTarget=Launcher`), and passes
+the signing input and DEK through a local pipe. The installer carries the signed
+launcher payload and the activation RPC module (`GuardTarget=Activation`).
+
+The installed `Host/modules/KeelBase/kh_keelbase.dll` serves the activation RPCs.
+The encrypted engine is at
+`Host/modules/KeelBase/guarded/release/modules/keelbase/kh_keelbase.dll`.
+`KeelHost.exe` starts the activation worker while the instance has no valid
+KeelCon software dongle. Once activation succeeds, the launcher switches to
+the protected worker. The worker uses the instance directory selected by the
+daemon, including on upgrades.
+
+The protected worker requires the installed machine-bound software dongle,
+`kbase.cert`, `kbase.lic` with the Basic feature, and the DPAPI-sealed
+`kbase.crl.state` anchor. Upgrading pre-Guard installations without
+`kbase.crl.state` requires re-activation with a signed `.kbas` receipt (see
+`modules/KeelBase/tools/keelbase_guard/README.md`). Trial, Edu and Pro continue
+to use the existing online Root and DEK. The build checks that an empty license
+directory is rejected before a protected worker starts (`keelbaseguard.exe check`,
+exit `3`, `Worker created: 0`).
+
+`--guard-host-lib-dir`, `--guard-lock-build`, and `--guard-vcpkg-root` override
+the build library and vcpkg directories. Use `--development-no-guard` for a local
+plain-engine installer with the `-dev.exe` suffix.
 
 脚本依次：编卸载程序 → 按组件暂存到 `bin\stage\` → 检查每个 exe/dll 的导入（必须在同目录、`Host\`、
 Windows 或随包 VC++ 运行库里）和 `module.xml`，并对暂存的 KeelHost + 模块 + 实例跑

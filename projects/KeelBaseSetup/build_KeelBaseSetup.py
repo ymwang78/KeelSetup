@@ -4,7 +4,7 @@
 Run with Python 3.13 on the build machine, after KeelHost and its KeelBase, KeelSim and KeelTrace
 modules (KeelHost.sln, Release) and the KeelBase tools (kbase.sln, Release) have been built:
 
-    python build_KeelBaseSetup.py --version 3.0.0.1
+    python build_KeelBaseSetup.py --version 3.26.11.12 --guard-root-der <local-root.der>
 
 Steps:
   1. MSBuild the uninstaller (UnInstall.exe goes into the required Common.7z).
@@ -26,6 +26,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path, PureWindowsPath
 from xml.etree import ElementTree
 
@@ -45,6 +46,18 @@ KBASE_PORTS_TEMPLATE = SETUP_ROOT / "dist" / "kbase_server.json.template"
 HOST_CONFIG_SEED = SETUP_ROOT / "dist" / "keelhost.xml"
 DECK_BRANDING = SETUP_ROOT / "dist" / "branding-keelbase.ini"
 DECK_PLUGINS = ("KeelBasePlugin.dll", "KeelSimPlugin.dll", "KeelTracePlugin.dll")
+
+GUARD_PREFIX = "Host/modules/KeelBase/guarded/release/"
+GUARD_LAUNCHER = "keelbaseguard.exe"
+GUARD_ENGINE = "modules/keelbase/kh_keelbase.dll"
+GUARD_CRT_DEPENDENCIES = (
+    "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+)
+GUARD_DEPENDENCIES = (
+    "zce.dll", "libidh.dll", "libpq.dll", "libssl-3-x64.dll",
+    "libcrypto-3-x64.dll", "libintl-9.dll", "libiconv-2.dll", "libwinpthread-1.dll",
+    *GUARD_CRT_DEPENDENCIES,
+)
 
 SEVEN_ZIP_ARGS = ["-t7z", "-mx=5", "-m0=LZMA2", "-md=16m", "-mfb=32", "-ms=64m", "-mmt=on"]
 
@@ -245,7 +258,94 @@ def collect_deck_files(deck_dir):
     return files
 
 
-def collect_components(args):
+def protect_keelbase(args, msbuild_exe, build_dir):
+    """Build the online launcher and activation module and stage just the runtime payload."""
+    tools = args.workspace / "modules" / "KeelBase" / "tools" / "keelbase_guard"
+    project = tools / "KeelBaseGuard.vcxproj"
+    module_xml = args.module_dir / "module.xml"
+    module = ElementTree.parse(module_xml).getroot()
+    installed_library = module.find("./library")
+    if installed_library is None or module.find("./worker_launcher") is not None:
+        raise SystemExit("Expected the original KeelBase module manifest")
+    version = module.get("version") or ""
+    if not re.fullmatch(r"\d+(?:\.\d+){2,3}", version):
+        raise SystemExit("KeelBase module manifest has an invalid version")
+
+    node = shutil.which("node")
+    if node is None:
+        raise SystemExit("Node.js is required for protected KeelBase packaging")
+    key_tool = [node, str(tools / "pack-online.cjs"), str(args.guard_root_der)]
+    publisher = subprocess.run([*key_tool, "--print-release-public"], text=True,
+                               stdout=subprocess.PIPE, check=True).stdout.strip()
+    if not re.fullmatch(r"04[0-9a-f]{128}", publisher):
+        raise SystemExit("Invalid public key for the protected release publisher")
+    host_libs = args.guard_host_lib_dir or args.host_dir.parent / "Release"
+    tool_dir = build_dir / "tools"
+    for kind in ("Launcher", "Activation"):
+        command = [
+            str(msbuild_exe), str(project), "/p:Configuration=Release", "/p:Platform=x64",
+            f"/p:GuardTarget={kind}", f"/p:KeelBaseGuardVersion={version}",
+            f"/p:KeelHostBuild={host_libs}", f"/p:OutDir={tool_dir}/",
+            f"/p:IntDir={build_dir / kind}/", "/m", "/nologo", "/v:minimal",
+        ]
+        if kind == "Launcher":
+            command.append(f"/p:KeelBaseGuardPublisherPublic={publisher}")
+        if args.platform_toolset:
+            command.append(f"/p:PlatformToolset={args.platform_toolset}")
+        if args.guard_lock_build:
+            command.append(f"/p:LibLockBuild={args.guard_lock_build}")
+        if args.guard_vcpkg_root:
+            command.append(f"/p:GuardVcpkgRoot={args.guard_vcpkg_root}")
+        subprocess.run(command, check=True)
+
+    crt_dirs = sorted((args.vc_redist.parent / "x64").glob("Microsoft.VC*.CRT"))
+    if not crt_dirs:
+        raise SystemExit("Cannot find the x64 app-local VC runtime beside vc_redist.x64.exe")
+    host_input = build_dir / "host-input"
+    (host_input / "modules/KeelBase").mkdir(parents=True)
+    shutil.copy2(module_xml, host_input / "modules/KeelBase/module.xml")
+    for name in ("KeelHost.exe", *GUARD_DEPENDENCIES):
+        source = (crt_dirs[-1] if name in GUARD_CRT_DEPENDENCIES else args.host_dir) / name
+        shutil.copy2(source, host_input / name)
+
+    protected = build_dir / "protected"
+    launcher = tool_dir / GUARD_LAUNCHER
+    engine = args.module_dir / "kh_keelbase.dll"
+    subprocess.run([
+        *key_tool, str(launcher),
+        "pack-release-worker", str(host_input), str(protected), str(engine),
+    ], check=True)
+
+    payload = protected / "release"
+    expected = (
+        GUARD_LAUNCHER, "KeelHost.exe", "keelbase.lgrun", "crl.bin", "keelhost.xml",
+        "modules/keelbase/module.xml", GUARD_ENGINE, *GUARD_DEPENDENCIES,
+    )
+    # The manifest at the normal module directory loads the activation RPC module.
+    # Using the same installed name overwrites the previous version's plain DLL.
+    ElementTree.SubElement(module, "worker_launcher",
+                           windows=f"guarded/release/{GUARD_LAUNCHER}")
+    activation_xml = build_dir / "module.xml"
+    ElementTree.ElementTree(module).write(activation_xml, encoding="utf-8")
+    files = {GUARD_PREFIX + name: payload / name for name in expected}
+    files["Host/modules/KeelBase/module.xml"] = activation_xml
+    files["Host/modules/KeelBase/kh_keelbase.dll"] = tool_dir / "kh_keelbase_activation.dll"
+    return files
+
+
+def check_guard_gate():
+    with tempfile.TemporaryDirectory(prefix="keelbase-unlicensed-") as empty:
+        launcher = STAGE_ROOT / "KeelBaseServer" / GUARD_PREFIX / GUARD_LAUNCHER
+        result = subprocess.run([str(launcher), "check", empty], capture_output=True,
+                                text=True, timeout=45)
+        if (result.returncode != 3 or "Worker created: 0" not in result.stderr
+                or "cannot read kbase.dongle" not in result.stderr):
+            raise SystemExit(f"Protected KeelBase did not reject the empty license directory:\n"
+                             f"{result.stdout}{result.stderr}")
+        print("Protected KeelBase launch denied before worker creation without a license")
+
+
+def collect_components(args, guarded_files=None):
     """The archives and what goes into each, with the paths they get under the install path
     (default C:\\KeelCon\\KeelBase): Host\\ is KeelBase's own KeelHost, Tools\\ the command-line
     tools, Redist\\ the runtime installers, Uninstall\\ the uninstaller."""
@@ -266,7 +366,10 @@ def collect_components(args):
         "Host/keelhost.d/020-kbase.xml.template": FRAGMENT_TEMPLATE,
         "Host/kbase_server.json.template": KBASE_PORTS_TEMPLATE,
     })
-    server.update(collect_module_files(module_dir, "KeelBase"))
+    if guarded_files is None:
+        server.update(collect_module_files(module_dir, "KeelBase"))
+    else:
+        server.update(guarded_files)
     tools = {"Tools/kbased.exe": kbase_bin / "kbased.exe"}
     kbasecli = args.kbasecli or kbase_bin / "kbasecli.exe"
     if kbasecli.is_file():
@@ -346,6 +449,8 @@ def check_imports(components):
         root = STAGE_ROOT / Path(component.archive).stem
         for member in component.files:
             path = root / PureWindowsPath(member)
+            if member == GUARD_PREFIX + GUARD_ENGINE:
+                continue  # Verified by the guard packer and its signed payload gate.
             if path.suffix.lower() not in (".exe", ".dll", ".pyd"):
                 continue
             search = [path.parent]
@@ -364,7 +469,7 @@ def check_imports(components):
     print("Import check passed")
 
 
-def check_module_loads():
+def check_module_loads(protected=False):
     """Load the packaged modules and resolve kbase01 without starting the service."""
     check_root = STAGE_ROOT / "_check"
     if check_root.exists():
@@ -383,6 +488,12 @@ def check_module_loads():
             or not all(re.search(rf"^ok\s+{name} ", result.stdout, re.M) for name in modules)
             or not re.search(r"^ok\s+instance kbase01 \(KeelBase\)", result.stdout, re.M)):
         raise SystemExit(f"KeelHost.exe module check failed (exit {result.returncode}):\n{result.stdout}{result.stderr}")
+    if protected:
+        result = subprocess.run([str(host / "KeelHost.exe"), "module", "info", "KeelBase"],
+                                cwd=host, capture_output=True, text=True, timeout=30)
+        selector = f"worker_launcher: guarded/release/{GUARD_LAUNCHER}"
+        if result.returncode != 0 or selector not in result.stdout.splitlines():
+            raise SystemExit("KeelHost was built without the KeelBase guarded worker launcher")
     shutil.rmtree(check_root)
 
 
@@ -481,7 +592,24 @@ def parse_args():
     parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR, help="where KeelBaseSetup_<version>.exe goes")
     parser.add_argument("--platform-toolset", help="override the Visual C++ toolset when building setup")
     parser.add_argument("--stage-only", action="store_true", help="stop after staging, checking and packing the archives")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--guard-root-der", type=Path,
+                      help="authorized local P-256 SEC1 DER input for the protected release")
+    mode.add_argument("--development-no-guard", action="store_true",
+                      help="build a clearly named unprotected development installer")
+    parser.add_argument("--guard-host-lib-dir", type=Path,
+                        help="KeelHost Release import and static library directory")
+    parser.add_argument("--guard-lock-build", type=Path,
+                        help="liblock build directory containing guardpack_commands.lib")
+    parser.add_argument("--guard-vcpkg-root", type=Path,
+                        help="vcpkg root directory with x64-windows-static-md (default: VCPKG_ROOT)")
     args = parser.parse_args()
+    if args.guard_root_der is not None:
+        if args.workspace is None:
+            parser.error("protected packaging requires --workspace")
+        args.guard_root_der = args.guard_root_der.resolve()
+        if not args.guard_root_der.is_file():
+            parser.error("the authorized --guard-root-der input does not exist")
 
     if args.workspace is None and not all((args.host_dir, args.kbase_bin, args.opc_dir, args.deck_dir)):
         parser.error("cannot find the cxxproj workspace above this script; pass --workspace")
@@ -520,17 +648,22 @@ def main():
         msbuild(msbuild_exe, r"src\UnInstall", args.platform_toolset)
 
         print("\n== 2. Stage")
-        components = collect_components(args)
-        check_package_definitions(components)
-        check_sources(components)
         check_module_xml(args.module_dir / "module.xml", "KeelBase")
         check_module_xml(args.keelsim_dir / "module.xml", "KeelSim")
         check_module_xml(args.keeltrace_dir / "module.xml", "KeelTrace")
-        stage(components)
+        protected = args.guard_root_der is not None
+        with tempfile.TemporaryDirectory(prefix="keelbase-guard-") as work:
+            files = protect_keelbase(args, msbuild_exe, Path(work)) if protected else None
+            components = collect_components(args, files)
+            check_package_definitions(components)
+            check_sources(components)
+            stage(components)
 
         print("\n== 3. Check")
         check_imports(components)
-        check_module_loads()
+        check_module_loads(protected)
+        if protected:
+            check_guard_gate()
 
         print("\n== 4. Pack")
         pack(components, seven_zip)
@@ -546,7 +679,8 @@ def main():
     if file_version(installer) != args.version:
         raise SystemExit(f"{installer} has version {file_version(installer)}, expected {args.version}")
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    target = args.output_dir / f"KeelBaseSetup_{args.version}.exe"
+    suffix = "-dev" if args.development_no_guard else ""
+    target = args.output_dir / f"KeelBaseSetup_{args.version}{suffix}.exe"
     shutil.copy2(installer, target)
     print(f"\n=> {target} ({target.stat().st_size // (1024 * 1024)} MiB)")
 
