@@ -24,7 +24,7 @@ KeelBase 用**自己的一份 KeelHost**，与其他产品（TaijiMPC6）安装�
     modules\KeelTrace\       数据采集后端（可选）
     log\
   Data\                      KeelHost 的 projects_dir：kbase01\（kbase_server.json、data\）、subvm.db
-  Deck\                      KeelDeck.exe、Qt 运行时和三项界面插件
+  Deck\                      KeelDeck.exe、Qt 运行时和随包插件
   Tools\                     kbased.exe（构建里有 kbasecli.exe 时一并带上）
   Redist\                    vc_redist.x64.exe、opc\GBDA_Install_Prereq_x64/x86.msi
   Uninstall\UnInstall.exe
@@ -53,13 +53,14 @@ KeelBase 的固定端口统一保留在 `7820–7829`。控制面和事件端口
 | KeelBase.Tools | 161 | KeelBaseTools.7z | `Tools\kbased.exe`（及 kbasecli.exe） |
 | KeelBase.KeelSim | 162 | KeelSim.7z | KeelSim 模块、`keelsim_pyhost.exe`、Python 3.13 运行时 |
 | KeelBase.KeelTrace | 163 | KeelTrace.7z | KeelTrace 模块 |
-| KeelBase.KeelDeck | 164 | KeelDeck.7z | KeelDeck 客户端及 KeelBase、KeelSim、KeelTrace 界面插件 |
+| KeelBase.KeelDeck | 164 | KeelDeck.7z | KeelDeck 客户端及 KeelBase、KeelSim、KeelTrace、KeelTrend 插件 |
 
 首次安装时 KeelSim 和 KeelTrace 默认勾选，可分别取消。选中任一模块会同时选中 Server，让模块与随包的
 KeelHost 一起安装或更新。升级时默认选中上次安装的组件。KeelHost 加载模块后可按需创建相应实例。
 KeelDeck 客户端在首次安装和升级时均默认勾选，可取消或单独安装。安装后可用公共桌面的
 `KeelBase` 快捷方式启动 `Deck\KeelDeck.exe`，新建连接时默认端口为 `7820`。
 完成页的 Run 按钮打开本次安装目录中的客户端。
+KeelTrend 随客户端安装，可在「新建本地工程」中创建，使用 `.ktview` 文件保存。
 
 ## 安装做了什么
 
@@ -123,7 +124,10 @@ UnInstall.exe /s                                               静默卸载
 KeelBase、KeelSim、KeelTrace 模块）和 KeelBase 工具（`modules/KeelBase/kbase.sln`，x64 Release）已编好。
 KeelTrace 应使用支持 `kbase_client.dll` 的版本。打包机需要 Visual Studio、7-Zip 和 Windows x64 Python 3.13。
 
-在 KeelDeck 目录按其 `THIRD_PARTY_RELEASE.md` 准备许可材料和匹配的 Qwt 源码归档，然后部署客户端。
+按 `modules/KeelTrend/README.md` 构建 KeelTrend 的 Windows x64 Release 插件，使用随包的 KeelDeck
+SDK、`keeldeck_core.lib` 和相同的 Qt 版本。将 `KeelTrendPlugin.dll` 复制到
+`apps/KeelDeck/bin/x64/Release/plugins/`。然后在 KeelDeck 目录按其 `THIRD_PARTY_RELEASE.md`
+准备许可材料和匹配的 Qwt 源码归档，并部署客户端。
 
 ```powershell
 pwsh tools/package_windows.ps1 -BuildDir bin/x64/Release -Branding ../KeelSetup/projects/KeelBaseSetup/dist/branding-keelbase.ini -OutDir dist/package/KeelBase

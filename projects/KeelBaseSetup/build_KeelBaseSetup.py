@@ -54,7 +54,12 @@ FRAGMENT_TEMPLATE = SETUP_ROOT / "dist" / "020-kbase.xml.template"
 KBASE_PORTS_TEMPLATE = SETUP_ROOT / "dist" / "kbase_server.json.template"
 HOST_CONFIG_SEED = SETUP_ROOT / "dist" / "keelhost.xml"
 DECK_BRANDING = SETUP_ROOT / "dist" / "branding-keelbase.ini"
-DECK_PLUGINS = ("KeelBasePlugin.dll", "KeelSimPlugin.dll", "KeelTracePlugin.dll")
+DECK_PLUGINS = (
+    "KeelBasePlugin.dll",
+    "KeelSimPlugin.dll",
+    "KeelTracePlugin.dll",
+    "KeelTrendPlugin.dll",
+)
 
 GUARD_PREFIX = "Host/modules/KeelBase/guarded/release/"
 GUARD_LAUNCHER = "keelbaseguard.exe"

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for projects/KeelBaseSetup/build_KeelBaseSetup.py."""
 
+import configparser
 import hashlib
 import importlib.util
 import os
@@ -290,6 +291,25 @@ class ValidateGuardInputsTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     builder.validate_guard_inputs(args)
             self.assertIn("VCPKG_ROOT", str(ctx.exception))
+
+
+class KeelDeckPayloadTest(unittest.TestCase):
+    def test_keeltrend_is_packaged_and_enabled(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            deck_dir = Path(tmpdir)
+            plugin = deck_dir / "plugins" / "KeelTrendPlugin.dll"
+            plugin.parent.mkdir()
+            plugin.touch()
+
+            files = builder.collect_deck_files(deck_dir)
+            self.assertEqual(files["Deck/plugins/KeelTrendPlugin.dll"], plugin)
+
+            branding = configparser.ConfigParser()
+            self.assertEqual(branding.read(files["Deck/branding.ini"], encoding="utf-8"), [
+                str(builder.DECK_BRANDING),
+            ])
+            enabled = [name.strip() for name in branding["Plugins"]["Enabled"].split(",")]
+            self.assertIn("KeelTrendPlugin", enabled)
 
 
 class StageIsolationTest(unittest.TestCase):
