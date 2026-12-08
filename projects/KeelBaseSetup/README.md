@@ -194,6 +194,18 @@ updates without an anchor are rejected. For each instance's effective
 See `modules/KeelBase/tools/keelbase_guard/README.md` for full trust-model and
 migration details.
 
+The protected KeelBase worker refuses a module directory that it, or any ancestor
+directory, lets a non-trusted principal write to, and the packaging check loads the
+staged modules the same way. When the build tree carries such ACEs (sandbox users on
+a shared workspace, for example), pass `--guard-verify-dir <dir>` (or set
+`KEELBASE_PACKAGE_VERIFY_DIR`) to a directory outside it whose DACL and ancestors grant
+write access only to SYSTEM, Administrators and the current user:
+
+```powershell
+New-Item -ItemType Directory D:\KeelBaseBuildVerify
+icacls D:\KeelBaseBuildVerify /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+```
+
 `--guard-host-lib-dir`, `--guard-lock-build`, and `--guard-vcpkg-root` override
 the build library and vcpkg directories (all relative paths are resolved against
 the caller's working directory). When overriding `--vc-redist` in protected
