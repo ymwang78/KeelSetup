@@ -845,10 +845,15 @@ def check_imports(components, stage_root=STAGE_ROOT, guard_crt_dlls=frozenset())
     print("Import check passed")
 
 
-def check_module_loads(protected=False, stage_root=STAGE_ROOT):
-    """Load the packaged modules and resolve kbase01 without starting the service."""
+def check_module_loads(protected=False, stage_root=STAGE_ROOT, verify_dir=None):
+    """Load the packaged modules and resolve kbase01 without starting the service.
+
+    The guarded KeelBase worker refuses a module directory that it, or any ancestor directory,
+    lets a non-trusted principal write to. In protected mode `verify_dir` moves the check out of
+    a build tree that carries such ACEs (sandbox users, for example).
+    """
     stage_root = Path(stage_root)
-    check_root = stage_root / "_check"
+    check_root = (Path(verify_dir) if protected and verify_dir else stage_root) / "_check"
     if check_root.exists():
         shutil.rmtree(check_root)
     shutil.copytree(stage_root / "KeelBaseServer", check_root)
@@ -1036,6 +1041,10 @@ def parse_args(argv=None):
                         help="liblock build directory containing guardpack_commands.lib")
     parser.add_argument("--guard-vcpkg-root", type=Path,
                         help="vcpkg root directory with x64-windows-static-md (default: VCPKG_ROOT)")
+    parser.add_argument("--guard-verify-dir", type=Path,
+                        help="protected mode: directory to run KeelHost.exe module check in, outside a "
+                             "build tree that grants untrusted principals write access (default: "
+                             "KEELBASE_PACKAGE_VERIFY_DIR, else the stage directory)")
     args = parser.parse_args(argv)
 
     def resolve_opt(path):
@@ -1058,6 +1067,9 @@ def parse_args(argv=None):
     args.guard_host_lib_dir = resolve_opt(args.guard_host_lib_dir)
     args.guard_lock_build = resolve_opt(args.guard_lock_build)
     args.guard_vcpkg_root = resolve_opt(args.guard_vcpkg_root)
+    if args.guard_verify_dir is None and os.environ.get("KEELBASE_PACKAGE_VERIFY_DIR"):
+        args.guard_verify_dir = Path(os.environ["KEELBASE_PACKAGE_VERIFY_DIR"])
+    args.guard_verify_dir = resolve_opt(args.guard_verify_dir)
 
     if args.guard_root_der is not None:
         if args.workspace is None:
@@ -1068,6 +1080,8 @@ def parse_args(argv=None):
             parser.error(f"--guard-host-lib-dir does not exist: {args.guard_host_lib_dir}")
         if args.guard_lock_build is not None and not args.guard_lock_build.is_dir():
             parser.error(f"--guard-lock-build does not exist: {args.guard_lock_build}")
+        if args.guard_verify_dir is not None and not args.guard_verify_dir.is_dir():
+            parser.error(f"--guard-verify-dir does not exist: {args.guard_verify_dir}")
         if args.guard_vcpkg_root is None:
             env_vcpkg = os.environ.get("VCPKG_ROOT") or os.environ.get("VcpkgRoot")
             if env_vcpkg:
@@ -1133,7 +1147,7 @@ def main():
 
             print("\n== 3. Check")
             check_imports(components, stage_root, guard_crt_dlls=guard_crt_dlls)
-            check_module_loads(protected, stage_root)
+            check_module_loads(protected, stage_root, args.guard_verify_dir)
             if protected:
                 check_guard_gate(stage_root)
 
