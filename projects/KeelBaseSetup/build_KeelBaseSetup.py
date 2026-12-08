@@ -736,7 +736,9 @@ def collect_components(args, guarded_files=None):
     else:
         print(f"Note: {kbasecli} not found, KeelBaseTools.7z carries kbased.exe only "
               "(pass --kbasecli, or build kbasecli in kbase.sln, to add it)")
-    sim = collect_module_files(args.keelsim_dir, "KeelSim", "keelsim_pyhost.exe")
+    # kh_keelsim.dll imports zlib1.dll (vcpkg, dynamic); the KeelSim module build puts it in
+    # modules\KeelSim\ (KeelHostModuleFiles), and the import check below needs it there.
+    sim = collect_module_files(args.keelsim_dir, "KeelSim", "keelsim_pyhost.exe", "zlib1.dll")
     sim.update(collect_python_files(args.python_dir))
     return [
         Component("Common.7z", 150, common),

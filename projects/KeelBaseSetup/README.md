@@ -51,7 +51,7 @@ KeelBase 的固定端口统一保留在 `7820–7829`。控制面和事件端口
 | Common.OpcCore | 151 | OpcCore.7z | `Redist\opc\` 两个 Graybox OPC 核心组件安装包 |
 | KeelBase.Server | 160 | KeelBaseServer.7z | `Host\` 整个：KeelHost、配置种子、KeelBase 模块、实例片段模板 |
 | KeelBase.Tools | 161 | KeelBaseTools.7z | `Tools\kbased.exe`（及 kbasecli.exe） |
-| KeelBase.KeelSim | 162 | KeelSim.7z | KeelSim 模块、`keelsim_pyhost.exe`、Python 3.13 运行时 |
+| KeelBase.KeelSim | 162 | KeelSim.7z | KeelSim 模块、`keelsim_pyhost.exe`、`zlib1.dll`、Python 3.13 运行时 |
 | KeelBase.KeelTrace | 163 | KeelTrace.7z | KeelTrace 模块 |
 | KeelBase.KeelDeck | 164 | KeelDeck.7z | KeelDeck 客户端及 KeelBase、KeelSim、KeelTrace、KeelTrend 插件 |
 
