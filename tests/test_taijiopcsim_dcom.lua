@@ -48,7 +48,9 @@ installx = {
     RegDeleteValue = function() return true end,
     RegGetValue = function() return nil end,
     ProcessKill = function() return true end,
+    ProcessStopAtPath = function() return true, 0 end,
     FilePathGetSpecialLocation = function() return "C:\\Users\\Public\\Desktop" end,
+    FilePathListFiles = function() return {} end,
     FilePathDelete = function() return true end,
     LogPrint = function() end,
 }

@@ -22,6 +22,7 @@ local _dirExe6FullPath = _dirCompany .. "\\TaiJiMPC6\\TaiJiMPC.exe"
 
 local _bCustomPath = false
 local _installTaiJiDataSvc = false
+local _installWinPy313 = true
 
 local _strResourceCN = {
 	SETUP = "泰极MPC安装程序",
@@ -49,8 +50,69 @@ local _strResourceEN = {
 
 local _strResource = _strResourceCN
 
+local function NormalizePath(path)
+    local value = tostring(path or ""):gsub("/", "\\")
+    local prefix = ""
+    if value:sub(1, 2) == "\\\\" then
+        prefix = "\\\\"
+        value = value:sub(3)
+    end
+    value = value:gsub("\\+", "\\"):gsub("\\+$", "")
+    return prefix .. value
+end
+
+local function SamePath(a, b)
+    if a == nil or b == nil then return false end
+    local pa = tostring(a):gsub('^%s*"(.-)"%s*$', "%1")
+    local pb = tostring(b):gsub('^%s*"(.-)"%s*$', "%1")
+    return NormalizePath(pa):lower() == NormalizePath(pb):lower()
+end
+
+local function IsUnderDir(path, dir)
+    if path == nil or dir == nil then return false end
+    local p = NormalizePath(path):lower()
+    local d = NormalizePath(dir):lower()
+    if d == "" then return false end
+    local prefix = d .. "\\"
+    return p:sub(1, #prefix) == prefix and #p > #prefix
+end
+
+-- Executable path of a Windows service from its ImagePath registry value, or nil when absent.
+local function ServiceExecutable(name)
+    local image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Services\\" .. name, "ImagePath")
+    if type(image) ~= "string" or image == "" then
+        return nil
+    end
+    local quoted = image:match('^%s*"([^"]+)"')
+    if quoted then
+        return quoted
+    end
+    local exe = image:match("^%s*(.-%.[eE][xX][eE])%s") or image:match("^%s*(.-%.[eE][xX][eE])$")
+    if exe then
+        return exe
+    end
+    return image:match("^%s*(%S+)")
+end
+
+local function ServiceActiveUnderDir(serviceName, subdir)
+    local exe = ServiceExecutable(serviceName)
+    if exe == nil or not IsUnderDir(exe, _dirCompany .. "\\" .. subdir) then
+        return false
+    end
+    local state = installx.ServiceState(serviceName)
+    return state ~= nil and state ~= "stopped"
+end
+
+-- True when TaijiMPC6's HostVM service points into <installPath>\HostVM\ and is not stopped.
+-- Its processes hold files in WinPy313 and Common open, so StartSetup skips those directories
+-- when they already exist instead of stopping HostVM.
+function IsTaijiMPC6HostVMRunning()
+    return ServiceActiveUnderDir("HostVM", "HostVM")
+end
+
 function ResetInstallPath(installPath)
-    _dirCompany = installPath
+    _dirCompany = NormalizePath(installPath)
     _dirExeHomeDir = _dirCompany .. "\\TaiJiMPC5"
     _dirExeFullPath = _dirCompany .. "\\TaiJiMPC5\\TaiJiMPC.exe"
     _dirExe6HomeDir = _dirCompany .. "\\TaiJiMPC6"
@@ -140,7 +202,8 @@ function OnUnzipProgress(nNotifyID, nTotalFileNum, nCurFileIndex, nTotalSize, nC
 	local percent
 
 	if nNotifyID == RES.SOFT1 then
-		percent = 5 + math.floor(11 * nCurFileIndex / nTotalFileNum)
+		local span = _installWinPy313 and 11 or 85
+		percent = 5 + math.floor(span * nCurFileIndex / nTotalFileNum)
 	elseif nNotifyID == RES.SOFT2 then
 		percent = 16 + math.floor(74 * nCurFileIndex / nTotalFileNum)
 	elseif nNotifyID == RES.SOFT3 then
@@ -190,16 +253,18 @@ function KillProcesses()
 	installx.LogPrint("KillProcesses TaiJiOPCSim.exe ...")
     installx.ProcessKill("TaiJiOPCSim.exe")
 
-	installx.LogPrint("KillProcesses TaiJiMPC.exe ...")
-    installx.ProcessKill("TaiJiMPC.exe")
+	installx.LogPrint("Stop TaiJiMPC5 client: " .. _dirExeFullPath)
+    installx.ProcessStopAtPath(_dirExeFullPath)
 
-	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" --stop HostVM")
-	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service stop HostVM")
-	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" --uninstall HostVM")
-	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service remove HostVM")
+	local hostvm5Exe = _dirCompany .. "\\HostVM5\\HostVM.exe"
+	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --stop HostVM5")
+	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service stop HostVM5")
+	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --uninstall HostVM5")
+	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service remove HostVM5")
+	installx.LogPrint("Stop HostVM5 process: " .. hostvm5Exe)
+    installx.ProcessStopAtPath(hostvm5Exe)
 
-	installx.LogPrint("KillProcesses HostVM.exe ...")
-    installx.ProcessKill("HostVM.exe")
+	installx.LogPrint("Leave TaijiMPC6 HostVM.exe running")
 
 end
 
@@ -236,19 +301,50 @@ function StartSetup()
 	local _dirTaiJiDataSvc = _dirCompany .. "\\TaiJiDataSvc"
 	_installTaiJiDataSvc = not installx.FilePathExists(_dirTaiJiDataSvc)
 
-	local resourceIDs = {RES.SOFT1, RES.SOFT2}
-	local skipPrefixes = nil
+	local hostvm6Running = IsTaijiMPC6HostVMRunning()
+	local dataCollectorRunning = ServiceActiveUnderDir("TaiJiDataCollector", "TaiJiDataClient")
+	local pySimRunning = ServiceActiveUnderDir("TaiJiOPCSim", "TaiJiPYSim")
+	local _dirWinPy313 = _dirCompany .. "\\WinPy313"
+	local _dirCommon = _dirCompany .. "\\Common"
+	local _dirDataClient = _dirCompany .. "\\TaiJiDataClient"
+	local _dirPYSim = _dirCompany .. "\\TaiJiPYSim"
+	local skipWinPy313 = (hostvm6Running or dataCollectorRunning) and installx.FilePathExists(_dirWinPy313)
+	local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
+	local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
+	local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
+	_installWinPy313 = not skipWinPy313
+
+	local resourceIDs = {RES.SOFT1}
+	local skipPrefixes = {}
+	if _installWinPy313 then
+		table.insert(resourceIDs, RES.SOFT2)
+	else
+		table.insert(skipPrefixes, "WinPy313")
+		installx.LogPrint("Skip WinPy313.7z, shared service is running and directory already exists: " .. _dirWinPy313)
+	end
+	if skipCommon then
+		table.insert(skipPrefixes, "Common")
+		installx.LogPrint("Skip Common entries, HostVM service is running and directory already exists: " .. _dirCommon)
+	end
+	if skipDataClient then
+		table.insert(skipPrefixes, "TaiJiDataClient")
+		installx.LogPrint("Skip TaiJiDataClient entries, TaiJiDataCollector service is running: " .. _dirDataClient)
+	end
+	if skipPYSim then
+		table.insert(skipPrefixes, "TaiJiPYSim")
+		installx.LogPrint("Skip TaiJiPYSim entries, TaiJiOPCSim service is running: " .. _dirPYSim)
+	end
 	if _installTaiJiDataSvc then
 		installx.LogPrint("Include Resource ID " .. RES.SOFT3 .. " (TaiJiDataSvc.7z)...")
 		table.insert(resourceIDs, RES.SOFT3)
 	else
-		skipPrefixes = {"TaiJiDataSvc"}
+		table.insert(skipPrefixes, "TaiJiDataSvc")
 		installx.LogPrint("Skip TaiJiDataSvc.7z, directory already exists: " .. _dirTaiJiDataSvc)
 		installx.LogPrint("Skip TaiJiDataSvc entries from bundled archives as well")
 	end
 
 	installx.LogPrint("Unzip selected resources in one pass...")
-	installx.FilePathUnzip(resourceIDs, _dirCompany, skipPrefixes)
+	installx.FilePathUnzip(resourceIDs, _dirCompany, #skipPrefixes > 0 and skipPrefixes or nil)
 end
 
 -- OPC core components come in two Graybox packages, one per bitness, and each carries what the
@@ -465,28 +561,37 @@ function PostSetup()
 
     InstallHaspRuntime()
 
-	RunBatchFile(_dirCompany .. "\\HostVM\\install_python_env.bat", 10)
+	-- Do not run HostVM5\install_python_env.bat: the bundled script targets the removed WinPy312
+	-- directory and ends with pause (leaving a visible cmd window open). watchdog 6.0.0 is
+	-- already bundled in WinPy313, and PythonEnv is written directly to the registry below.
 	if _installTaiJiDataSvc then
 		RunBatchFile(_dirCompany .. "\\TaiJiDataSvc\\install_TaiJiDataSvc.bat", 30)
 	else
 		installx.LogPrint("Skip install_TaiJiDataSvc.bat, TaiJiDataSvc already exists")
 	end
 	RunBatchFile(_dirCompany .. "\\TaiJiDataClient\\install_TaiJiDataClient.bat", 30)
-	RunBatchFile(_dirCompany .. "\\TaijiPYSim\\install_taijiopcsim.bat", 30)
+	if installx.ServiceState("TaiJiOPCSim") == nil then
+		RunBatchFile(_dirCompany .. "\\TaijiPYSim\\install_taijiopcsim.bat", 30)
+	else
+		installx.LogPrint("Skip install_taijiopcsim.bat, TaiJiOPCSim service already exists")
+	end
 
 	local percent = 97
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
 
+    local pythonDir = _dirCompany .. "\\WinPy313\\python"
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl", "InstallPath", _dirCompany)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC5", "APPPath", _dirExeFullPath)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC5", "Version", _VERSION)
-    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "InstallPath", _dirCompany .. "\\WinPy313\\python")
+    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "InstallPath", pythonDir)
+    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "PythonPath", pythonDir)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "Version", "3.13")
 
 	installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl", "InstallPath", _dirCompany)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\TaiJiMPC5", "APPPath", _dirExeFullPath)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\TaiJiMPC5", "Version", _VERSION)
-    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "InstallPath", _dirCompany .. "\\WinPy313\\python")
+    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "InstallPath", pythonDir)
+    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "PythonPath", pythonDir)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "Version", "3.13")
 
     local desktopDir = installx.FilePathGetSpecialLocation(CSIDL.COMMON_DESKTOPDIRECTORY)
@@ -508,8 +613,8 @@ function PostSetup()
 
 	local percent = 98
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service install HostVM")
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service start HostVM")
+    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service install HostVM5")
+    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service start HostVM5")
 
 	local percent = 99
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
@@ -537,7 +642,10 @@ function _FinishInstall()
     if (runOnStartSelected) then
         installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "TaijiMPC", _dirExeFullPath)
     else
-        installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "TaijiMPC")
+        local currentRun = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "TaijiMPC")
+        if currentRun == nil or SamePath(currentRun, _dirExeFullPath) then
+            installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "TaijiMPC")
+        end
     end
 
     local setPyEnv = installx.DuiOptionSelect("pyenvbtn")

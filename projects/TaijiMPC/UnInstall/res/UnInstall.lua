@@ -30,11 +30,77 @@ local _strResourceEN = {
 
 local _strResource = _strResourceCN
 
+local function cleanPath(path)
+    local value = tostring(path or ""):gsub("/", "\\")
+    local prefix = ""
+    if value:sub(1, 2) == "\\\\" then
+        prefix = "\\\\"
+        value = value:sub(3)
+    end
+    value = value:gsub("\\+", "\\"):gsub("\\+$", "")
+    return prefix .. value
+end
+
+local function normalizePath(path)
+    return cleanPath(path):lower()
+end
+
+local function samePath(a, b)
+    if a == nil or b == nil then return false end
+    local pa = tostring(a):gsub('^%s*"(.-)"%s*$', "%1")
+    local pb = tostring(b):gsub('^%s*"(.-)"%s*$', "%1")
+    return normalizePath(pa) == normalizePath(pb)
+end
+
+local function isUnderDir(path, dir)
+    if path == nil or dir == nil then return false end
+    local p = normalizePath(path)
+    local d = normalizePath(dir)
+    if d == "" then return false end
+    local prefix = d .. "\\"
+    return p:sub(1, #prefix) == prefix and #p > #prefix
+end
+
+local function serviceExecutable(name)
+    local image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Services\\" .. name, "ImagePath")
+    if type(image) ~= "string" or image == "" then
+        return nil
+    end
+    local quoted = image:match('^%s*"([^"]+)"')
+    if quoted then
+        return quoted
+    end
+    local exe = image:match("^%s*(.-%.[eE][xX][eE])%s") or image:match("^%s*(.-%.[eE][xX][eE])$")
+    if exe then
+        return exe
+    end
+    return image:match("^%s*(%S+)")
+end
+
+-- True when TaijiMPC6 is present in the same install root: its client exists, the HostVM service
+-- points into <installPath>\HostVM\, or TaijiMPC6 is registered and its uninstaller lives here
+-- (for component-only installs such as DataService or TaijiSim).
+function HasTaijiMPC6()
+    if installx.FilePathExists(_dirCompany .. "\\TaiJiMPC6\\TaiJiMPC.exe") then
+        return true
+    end
+    local hostvmExe = serviceExecutable("HostVM")
+    if hostvmExe ~= nil and isUnderDir(hostvmExe, _dirCompany .. "\\HostVM") then
+        return true
+    end
+    if installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC6", "") ~= nil
+        and installx.FilePathExists(_dirCompany .. "\\Uninstall\\UnInstall.exe") then
+        return true
+    end
+    return false
+end
+
 local function resetInstallPath(installPath)
     if installPath == nil or installPath == "" then
         installPath = DEFAULT_INSTALL_PATH
     end
-    _dirCompany = installPath
+    _dirCompany = cleanPath(installPath)
     _dirExeHome = _dirCompany .. "\\TaiJiMPC5"
 end
 
@@ -46,19 +112,24 @@ local function deleteIfExists(path)
     return true
 end
 
+-- Remove a directory only when it has no files or subdirectories left.
+local function removeEmptyDir(path)
+    if path == nil or path == "" or not installx.FilePathExists(path) then
+        return
+    end
+    local files = installx.FilePathListFiles(path)
+    if files ~= nil and #files == 0 then
+        installx.LogPrint("Remove empty directory if empty: " .. path)
+        installx.ProcessExecute('cmd.exe /c rmdir "' .. path .. '"', true, 10)
+    end
+end
+
 -- Run an uninstall batch file only if it exists (safe no-op otherwise).
 local function runUninstallBatch(batchPath, waitSec)
     if installx.FilePathExists(batchPath) then
         installx.LogPrint("RunUninstallBatch: " .. batchPath)
         RunBatchFile(batchPath, waitSec)
     end
-end
-
-local function normalizePath(path)
-    local value = tostring(path or "")
-    value = value:gsub("/", "\\")
-    value = value:gsub("\\+$", "")
-    return value:lower()
 end
 
 -- Remove the given entries from the system PATH (reverse of Install SysPathAdd).
@@ -100,75 +171,113 @@ end
 function PreSetup()
     installx.LogPrint("UnInstall PreSetup begin")
 
-    -- 1. Stop running applications.
-    installx.ProcessKill("TaiJiMPC.exe")
-    installx.ProcessKill("TaiJiOPCSim.exe")
+    local keepShared = HasTaijiMPC6()
+    if keepShared then
+        installx.LogPrint("TaijiMPC6 or HostVM service detected under " .. _dirCompany .. "; keeping shared directories and registry")
+    end
 
-    -- 2. Stop and remove the HostVM Windows service (installed in Install.lua PostSetup).
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service stop HostVM", true, 15)
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service remove HostVM", true, 15)
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" --uninstall HostVM", true, 15)
-    installx.ProcessKill("HostVM.exe")
+    -- 1. Stop running applications (only TaiJiMPC5's own executable, never TaiJiMPC6's).
+    installx.ProcessStopAtPath(_dirExeHome .. "\\TaiJiMPC.exe")
+    if not keepShared then
+        installx.ProcessKill("TaiJiOPCSim.exe")
+    end
+
+    -- 2. Stop and remove the HostVM5 Windows service (installed in Install.lua PostSetup).
+    local hostvm5Exe = _dirCompany .. "\\HostVM5\\HostVM.exe"
+    installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service stop HostVM5", true, 15)
+    installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service remove HostVM5", true, 15)
+    installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --uninstall HostVM5", true, 15)
+    installx.ProcessStopAtPath(hostvm5Exe)
 
     -- 3. Unregister the OPC simulator COM server (registered with -RegServer).
-    if installx.FilePathExists(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe") then
+    if not keepShared and installx.FilePathExists(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe") then
         installx.ProcessExecute("\"" .. _dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe\" -UnRegServer", false, 10)
     end
 
     -- 4. Uninstall the HASP runtime driver (reverse of haspdinst.exe -install).
-    if installx.FilePathExists(_dirCompany .. "\\Common\\hasp\\haspdinst.exe") then
+    if not keepShared and installx.FilePathExists(_dirCompany .. "\\Common\\hasp\\haspdinst.exe") then
         installx.ProcessExecute("\"" .. _dirCompany .. "\\Common\\hasp\\haspdinst.exe\" -r -kp -nomsg", true, 30)
     end
 
     -- 5. Run uninstall counterparts of the install_*.bat scripts, when present.
-    runUninstallBatch(_dirCompany .. "\\TaiJiDataSvc\\uninstall_TaiJiDataSvc.bat", 30)
-    runUninstallBatch(_dirCompany .. "\\TaiJiDataClient\\uninstall_TaiJiDataClient.bat", 30)
-    runUninstallBatch(_dirCompany .. "\\TaijiPYSim\\uninstall_taijiopcsim.bat", 30)
-    runUninstallBatch(_dirCompany .. "\\HostVM\\uninstall_python_env.bat", 10)
+    if not keepShared then
+        runUninstallBatch(_dirCompany .. "\\TaiJiDataSvc\\uninstall_TaiJiDataSvc.bat", 30)
+        runUninstallBatch(_dirCompany .. "\\TaiJiDataClient\\uninstall_TaiJiDataClient.bat", 30)
+        runUninstallBatch(_dirCompany .. "\\TaijiPYSim\\uninstall_taijiopcsim.bat", 30)
+        runUninstallBatch(_dirCompany .. "\\HostVM5\\uninstall_python_env.bat", 10)
+    end
 
     -- 6. Remove TaiJiOPCSim's COM class (32-bit view) and its DCOM identity (AppID keys, shared by
     --    both views), written by RegisterTaiJiOPCSim() in Install.lua.
-    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
-        "SOFTWARE\\Classes\\WOW6432Node\\CLSID", "{A48A6241-A024-4f99-B105-5DF8CCEA66BA}")
-    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
-        "SOFTWARE\\Classes\\AppID", "{A48A6241-A024-4F99-B105-5DF8CCEA66BA}")
-    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
-        "SOFTWARE\\Classes\\AppID", "TaiJiOPCSim.exe")
+    if not keepShared then
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Classes\\WOW6432Node\\CLSID", "{A48A6241-A024-4f99-B105-5DF8CCEA66BA}")
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Classes\\AppID", "{A48A6241-A024-4F99-B105-5DF8CCEA66BA}")
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Classes\\AppID", "TaiJiOPCSim.exe")
+    end
 
-    -- 7. Remove all product registry trees (InstallPath / TaiJiMPC5 / PythonEnv).
-    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software", "TaijiControl")
-    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node", "TaijiControl")
+    -- 7. Remove product registry entries. Keep Software\TaijiControl (InstallPath / PythonEnv /
+    --    TaiJiMPC6 / KeelBase) when TaijiMPC6 or another product shares the tree.
+    local hasTaijiMPC6Reg = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC6", "") ~= nil
+    local hasKeelBaseReg = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\KeelBase", "") ~= nil
+    if keepShared or hasTaijiMPC6Reg then
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl", "TaiJiMPC5")
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl", "TaiJiMPC5")
+    elseif hasKeelBaseReg then
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl", "TaiJiMPC5")
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl", "PythonEnv")
+        installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl", "InstallPath")
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node", "TaijiControl")
+    else
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software", "TaijiControl")
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node", "TaijiControl")
+    end
 
-    -- 8. Remove autostart entry and the Add/Remove-Programs uninstall entry.
-    installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE,
+    -- 8. Remove autostart entry (unless it belongs to TaiJiMPC6) and the Add/Remove-Programs entry.
+    local runValue = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "TaijiMPC")
+    if samePath(runValue, _dirExeHome .. "\\TaiJiMPC.exe") or (not keepShared and not hasTaijiMPC6Reg) then
+        installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run", "TaijiMPC")
+    end
     installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
         "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "TaiJiMPC5")
 
     -- 9. Remove the Python environment changes (reverse of _FinishInstall).
-    removePathEntries(_dirCompany .. "\\WinPy313\\python", _dirCompany .. "\\WinPy313\\python\\Scripts")
-    installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE,
-        "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", "PYTHONHOME")
+    if not keepShared then
+        removePathEntries(_dirCompany .. "\\WinPy313\\python", _dirCompany .. "\\WinPy313\\python\\Scripts")
+        installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", "PYTHONHOME")
+    end
 
-    -- 10. Remove desktop and start-menu shortcuts.
+    -- 10. Remove desktop and start-menu shortcuts; remove Programs\TaijiControl when now empty.
     local desktopDir = installx.FilePathGetSpecialLocation(CSIDL.COMMON_DESKTOPDIRECTORY)
-    deleteIfExists(desktopDir .. "\\TaiJiMPC5.lnk")
-    deleteIfExists(desktopDir .. "\\TaiJiMPC6.lnk")
+    if desktopDir ~= nil and desktopDir ~= "" then
+        deleteIfExists(desktopDir .. "\\TaiJiMPC5.lnk")
+    end
 
     local startMenuDir = installx.FilePathGetSpecialLocation(CSIDL.COMMON_STARTMENU)
-    deleteIfExists(startMenuDir .. "\\Programs\\TaijiControl")
+    if startMenuDir ~= nil and startMenuDir ~= "" then
+        local menuGroupDir = startMenuDir .. "\\Programs\\TaijiControl"
+        deleteIfExists(menuGroupDir .. "\\TaiJiMPC5.lnk")
+        removeEmptyDir(menuGroupDir)
+    end
 
     -- 11. Delete every install sub-directory except the one the running
     --      UnInstall.exe lives in (_dirExeHome); the native host removes that one.
-    deleteIfExists(_dirCompany .. "\\TaiJiMPC6")
-    deleteIfExists(_dirCompany .. "\\WinPy313")
-    deleteIfExists(_dirCompany .. "\\Win32")
-    deleteIfExists(_dirCompany .. "\\TaiJiDataSvc")
-    deleteIfExists(_dirCompany .. "\\TaiJiDataClient")
-    deleteIfExists(_dirCompany .. "\\TaijiPYSim")
-    deleteIfExists(_dirCompany .. "\\TaiJiOPCSim")
-    deleteIfExists(_dirCompany .. "\\HostVM")
-    deleteIfExists(_dirCompany .. "\\Common")
+    --      When TaijiMPC6 or its HostVM service shares _dirCompany, keep the shared directories.
+    deleteIfExists(_dirCompany .. "\\HostVM5")
+    if not keepShared then
+        deleteIfExists(_dirCompany .. "\\WinPy313")
+        deleteIfExists(_dirCompany .. "\\Win32")
+        deleteIfExists(_dirCompany .. "\\TaiJiDataSvc")
+        deleteIfExists(_dirCompany .. "\\TaiJiDataClient")
+        deleteIfExists(_dirCompany .. "\\TaijiPYSim")
+        deleteIfExists(_dirCompany .. "\\TaiJiOPCSim")
+        deleteIfExists(_dirCompany .. "\\Common")
+    end
 
     installx.LogPrint("UnInstall PreSetup done, exe home left for native cleanup: " .. _dirExeHome)
 end
