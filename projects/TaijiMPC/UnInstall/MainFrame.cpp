@@ -9,6 +9,7 @@
 #include "Utility/Utility.h"
 #include <Utility/DirUtility.h>
 #include <InstallXpress/LuaExtention.h>
+#include <InstallXpress/ProcessPath.h>
 #include <Utility/ResourceHandler.h>
 
 #define  WMPROGRESS_TIMER WM_USER+1000
@@ -346,43 +347,24 @@ void CUninstallMainFrame::DeleteAllFile(std::wstring &strFile, int &nCurUnInstal
 
 void CUninstallMainFrame::KillProcess()
 {
-	ProcessPrivilege(true);
-	//创建进程快照;
-	HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-	if (hSnapshot != INVALID_HANDLE_VALUE)
-	{
-		PROCESSENTRY32 pe32 = { 0 };
-		pe32.dwSize = sizeof(pe32);
-
-		//拿到第一个进程信息;
-		if (!Process32First(hSnapshot, &pe32))
-		{
-			CloseHandle(hSnapshot);
-			return;
-		}
-		do
-		{
-			CDuiString strKillProcess = APPEXENAME;
-
-			CDuiString strRunProcess = _T("");
-			strRunProcess.Format(_T("%s"), pe32.szExeFile);
-			if (strKillProcess.GetLength() != strRunProcess.GetLength())
-			{
-				continue;
-			}
-			if (_tcsicmp(strKillProcess.GetData(), strRunProcess.GetData()) == 0)
-			{
-				HANDLE hProcess = OpenProcess(PROCESS_ALL_ACCESS, FALSE, pe32.th32ProcessID);
-				if (hProcess)
-				{
-					TerminateProcess(hProcess, 0);//关闭进程;
-					CloseHandle(hProcess);
-				}
-			}
-
-		} while (Process32Next(hSnapshot, &pe32));
+	// Only terminate the TaiJiMPC.exe inside this uninstaller's own directory so a
+	// coexisting TaiJiMPC6\TaiJiMPC.exe is left untouched.
+	wchar_t modulePath[MAX_PATH] = { 0 };
+	DWORD len = GetModuleFileNameW(NULL, modulePath, MAX_PATH);
+	std::wstring dir;
+	if (len > 0 && len < MAX_PATH) {
+		dir.assign(modulePath, len);
+		size_t slash = dir.find_last_of(L"\\/");
+		dir = (slash == std::wstring::npos) ? L"" : dir.substr(0, slash);
 	}
-	CloseHandle(hSnapshot);
+	else {
+		dir = CTypeConvertUtil::StringToWstring(m_strUnInstallDir);
+		while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/'))
+			dir.pop_back();
+	}
+	if (!dir.empty()) {
+		stopProcessAtPath(dir + L"\\" APPEXENAME);
+	}
 }
 
 BOOL CUninstallMainFrame::ProcessPrivilege(BOOL bEnable)
