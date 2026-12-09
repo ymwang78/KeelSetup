@@ -105,10 +105,9 @@ function PreSetup()
     installx.ProcessKill("TaiJiOPCSim.exe")
 
     -- 2. Stop and remove the HostVM Windows service (installed in Install.lua PostSetup).
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service stop HostVM", true, 15)
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service remove HostVM", true, 15)
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" --uninstall HostVM", true, 15)
-    installx.ProcessKill("HostVM.exe")
+    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service stop HostVM5", true, 15)
+    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service remove HostVM5", true, 15)
+    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" --uninstall HostVM5", true, 15)
 
     -- 3. Unregister the OPC simulator COM server (registered with -RegServer).
     if installx.FilePathExists(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe") then
@@ -124,7 +123,7 @@ function PreSetup()
     runUninstallBatch(_dirCompany .. "\\TaiJiDataSvc\\uninstall_TaiJiDataSvc.bat", 30)
     runUninstallBatch(_dirCompany .. "\\TaiJiDataClient\\uninstall_TaiJiDataClient.bat", 30)
     runUninstallBatch(_dirCompany .. "\\TaijiPYSim\\uninstall_taijiopcsim.bat", 30)
-    runUninstallBatch(_dirCompany .. "\\HostVM\\uninstall_python_env.bat", 10)
+    runUninstallBatch(_dirCompany .. "\\HostVM5\\uninstall_python_env.bat", 10)
 
     -- 6. Remove TaiJiOPCSim's COM class (32-bit view) and its DCOM identity (AppID keys, shared by
     --    both views), written by RegisterTaiJiOPCSim() in Install.lua.
@@ -153,21 +152,19 @@ function PreSetup()
     -- 10. Remove desktop and start-menu shortcuts.
     local desktopDir = installx.FilePathGetSpecialLocation(CSIDL.COMMON_DESKTOPDIRECTORY)
     deleteIfExists(desktopDir .. "\\TaiJiMPC5.lnk")
-    deleteIfExists(desktopDir .. "\\TaiJiMPC6.lnk")
 
     local startMenuDir = installx.FilePathGetSpecialLocation(CSIDL.COMMON_STARTMENU)
-    deleteIfExists(startMenuDir .. "\\Programs\\TaijiControl")
+    deleteIfExists(startMenuDir .. "\\Programs\\TaijiControl\\TaiJiMPC5.lnk")
 
     -- 11. Delete every install sub-directory except the one the running
     --      UnInstall.exe lives in (_dirExeHome); the native host removes that one.
-    deleteIfExists(_dirCompany .. "\\TaiJiMPC6")
     deleteIfExists(_dirCompany .. "\\WinPy313")
     deleteIfExists(_dirCompany .. "\\Win32")
     deleteIfExists(_dirCompany .. "\\TaiJiDataSvc")
     deleteIfExists(_dirCompany .. "\\TaiJiDataClient")
     deleteIfExists(_dirCompany .. "\\TaijiPYSim")
     deleteIfExists(_dirCompany .. "\\TaiJiOPCSim")
-    deleteIfExists(_dirCompany .. "\\HostVM")
+    deleteIfExists(_dirCompany .. "\\HostVM5")
     deleteIfExists(_dirCompany .. "\\Common")
 
     installx.LogPrint("UnInstall PreSetup done, exe home left for native cleanup: " .. _dirExeHome)

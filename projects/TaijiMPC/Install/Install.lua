@@ -193,13 +193,12 @@ function KillProcesses()
 	installx.LogPrint("KillProcesses TaiJiMPC.exe ...")
     installx.ProcessKill("TaiJiMPC.exe")
 
-	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" --stop HostVM")
-	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service stop HostVM")
-	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" --uninstall HostVM")
-	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service remove HostVM")
+	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" --stop HostVM5")
+	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service stop HostVM5")
+	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" --uninstall HostVM5")
+	installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service remove HostVM5")
 
-	installx.LogPrint("KillProcesses HostVM.exe ...")
-    installx.ProcessKill("HostVM.exe")
+	installx.LogPrint("Leave TaijiMPC6 HostVM.exe running")
 
 end
 
@@ -465,7 +464,7 @@ function PostSetup()
 
     InstallHaspRuntime()
 
-	RunBatchFile(_dirCompany .. "\\HostVM\\install_python_env.bat", 10)
+	RunBatchFile(_dirCompany .. "\\HostVM5\\install_python_env.bat", 10)
 	if _installTaiJiDataSvc then
 		RunBatchFile(_dirCompany .. "\\TaiJiDataSvc\\install_TaiJiDataSvc.bat", 30)
 	else
@@ -508,8 +507,8 @@ function PostSetup()
 
 	local percent = 98
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service install HostVM")
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service start HostVM")
+    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service install HostVM5")
+    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service start HostVM5")
 
 	local percent = 99
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
