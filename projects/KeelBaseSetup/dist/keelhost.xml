@@ -3,7 +3,7 @@
          Install.lua copies it to keelhost.xml only on a first install; from then on keelhost.xml
          belongs to the site and upgrades keep it.
          Ports: 7820 (KeelHost control/mesh, TCP; log collector, UDP) and 7821 (events, TCP), apart
-         from the 22500/22501 of the HostVM service other products (TaijiMPC6) install, and from
+         from the 22500/22501 of the KeelHost/HostVM service other products (TaijiMPC6) install, and from
          7890/7891, the default proxy ports of Clash. Instance homes and their data go to ..\Data,
          which the uninstaller keeps. The instance itself is declared in keelhost.d\020-kbase.xml. -->
     <hostvm_info threadnum="2" loglevel="0" keepdays="3" metadb_path="../Data/subvm.db" projects_dir="../Data"

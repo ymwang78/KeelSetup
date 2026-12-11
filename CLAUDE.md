@@ -83,8 +83,15 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 | `FilePathMkdir(path)` | Create directories recursively |
 | `FilePathDelete(path)` | Delete file or directory; read-only files are deleted too; a junction or link in the tree is removed itself, never followed |
 | `FilePathSecure(path, usersCanRead[, privateSubdirs])` | Create `path` as needed and make it a directory only SYSTEM and Administrators can change (owner Administrators, protected DACL, Users read & execute when `usersCanRead`), for a LocalSystem service to run from; the names in `privateSubdirs` (e.g. `{"Data"}`) give Users no access at any point; refuses a junction on the way or inside, a directory another user owns, and in an existing path any file or directory another user owns: `false, path, win32Error` |
-| `FilePathCopy(src, dst, overwrite)` | Copy file |
-| `HostVMInfoAttribute(path, name)` | An attribute of hostvm.xml's `hostvm_info` element (e.g. `projects_dir`) as written there; `false` when the element lacks it, nil when the file cannot be read or is not a main config |
+| `FilePathCopy(src, dst, overwrite)` | Copy file (returns `ok, win32Error`) |
+| `FilePathMove(src, dst)` | Move/rename a file or directory without following symlinks (returns `ok, win32Error`) |
+| `FilePathListFiles(dir)` | List immediate file names in `dir` (excluding subdirectories) |
+| `FilePathListDirs(dir)` | List immediate subdirectory names in `dir` |
+| `FileReadText(path)` | Read a UTF-8 text file (at most 4 MiB) into a string, or `nil, win32Error` (`ERROR_FILE_TOO_LARGE` when over limit) |
+| `FileWriteText(path, content)` | Atomically write a UTF-8 text file (same-directory temp file + `FlushFileBuffers` + `MoveFileExW` replace), returning `true, 0` or `false, win32Error` |
+| `HostVMSubvmNames(path, isFragment)` | List active `<subvm_info vmname="..."/>` names (ignores XML comments), or `nil` |
+| `HostVMPyVmPaths(path, isFragment)` | List active `<subvm_info vmtype="py" vmpath="..."/>` values (ignores XML comments), or `nil` |
+| `HostVMInfoAttribute(path, name[, element])` | An attribute of `keelhost.xml`/`hostvm.xml`'s `hostvm_info` (or specified `element`, e.g. `logcollector_info`) element as written there; `false` when the element lacks it, `nil` when the file cannot be read or is not a main config |
 | `FilePathChoose(title, default)` | Browse folder dialog |
 | `FilePathCreateShortCut(lnk, target, workdir, desc)` | Create shell shortcut |
 | `FilePathGetSpecialLocation(csidl)` | Get special folder path |

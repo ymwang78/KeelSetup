@@ -33,6 +33,7 @@ local UNINSTALL_KEY = "software\\microsoft\\windows\\currentversion\\uninstall\\
 local ENV_KEY = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
 
 local files, registry, args, commands, ui, unzipped, failed, errors, serviceStates, subvms, freeBytes, missing
+local failServiceConfig
 local unsafePaths    -- lowercased paths installx.FilePathSecure refuses
 local stopErrors     -- executable path -> Win32 error
 local hostSeedAttributes
@@ -146,6 +147,18 @@ installx = {
         local verb, name = command:match("\" service (%a+) ([%w%._%-]+)$")
         if verb == "start" then serviceStates[name], startedAtMs = startedState, sleptMs end
         if verb == "stop" then serviceStates[name] = "stopped" end
+        if not failServiceConfig then
+            local exe, svc = command:match('^"([^"]+)"%s+service%s+install%s+([%w%._%-]+)$')
+            if exe and svc then
+                setReg("SYSTEM\\CurrentControlSet\\Services\\" .. svc, "ImagePath", '"' .. exe .. '" daemon ' .. svc)
+            else
+                local scSvc, scBin = command:match('^sc%.exe%s+config%s+([%w%._%-]+)%s+binPath=%s+"(.+)"$')
+                if scSvc and scBin then
+                    scBin = scBin:gsub('\\"', '"')
+                    setReg("SYSTEM\\CurrentControlSet\\Services\\" .. scSvc, "ImagePath", scBin)
+                end
+            end
+        end
         return 0
     end,
     ProcessStopAtPath = function(path)
@@ -172,6 +185,24 @@ installx = {
         if failIfExists and files[lower(destination)] then return false, 80 end
         table.insert(commands, "copy " .. source .. " -> " .. destination)
         addFile(destination)
+        return true, 0
+    end,
+    FilePathMove = function(source, destination)
+        if not exists(source) then return false, 2 end
+        table.insert(commands, "move " .. source .. " -> " .. destination)
+        local srcKey = lower(source)
+        local moved = {}
+        for k, orig in pairs(files) do
+            if k == srcKey then
+                moved[k] = destination
+            elseif k:sub(1, #srcKey + 1) == srcKey .. "\\" then
+                moved[k] = destination .. orig:sub(#source + 1)
+            end
+        end
+        for k, newPath in pairs(moved) do
+            files[k] = nil
+            addFile(newPath)
+        end
         return true, 0
     end,
     HostVMInfoAttribute = function(path, name)
@@ -216,6 +247,7 @@ local function reset(options)
     files, registry, args, commands = {}, {}, options.args or {}, {}
     hostSeedAttributes = options.hostSeedAttributes or {projects_dir = "../Data", vmport = "7820"}
     unzipped, failed, errors, serviceStates, subvms, missing = nil, nil, {}, {}, {}, {}
+    failServiceConfig = options.failServiceConfig == true
     unsafePaths, startedState = {}, options.startedState or "running"
     stopErrors = options.stopErrors or {}
     for _, path in ipairs(options.unsafe or {}) do unsafePaths[lower(path)] = true end
@@ -403,9 +435,9 @@ check(commandAt("service install KeelBase2") and commandAt("service start KeelBa
 check(commandAt("service stop") == nil, "the other KeelBase service untouched")
 check(getReg(PRODUCT_KEY, "ServiceName") == "KeelBase2", "service name recorded")
 
--- First install next to TaijiMPC6's HostVM service, which this setup does not care about:
+-- First install next to TaijiMPC6's KeelHost/HostVM service, which this setup does not care about:
 -- KeelBase's own service is created, then started; config seeded, fragment created.
-install({services = {HostVM = {"running", ROOT .. "\\HostVM\\HostVM.exe"}}})
+install({services = {KeelHost = {"running", ROOT .. "\\KeelHost\\KeelHost.exe"}}})
 check(runSetup() == true, "first install completes")
 check(ui.text["starusebtn"] == nil, "finish button uses the artwork without a text overlay")
 OnButtonClick("starusebtn")
@@ -413,7 +445,7 @@ check(commandAt('exec "' .. INSTALL .. '\\Deck\\KeelDeck.exe"'), "finish button 
 local installAt, startAt = commandAt("service install KeelBase"), commandAt("service start KeelBase")
 check(installAt and startAt and installAt < startAt, "service installed, then started")
 check(commandAt(HOST .. "\\KeelHost.exe\" service install KeelBase"), "service runs KeelBase's own KeelHost")
-check(commandAt("HostVM") == nil, "nothing of TaijiMPC6's HostVM touched")
+check(commandAt("KeelHost\\KeelHost.exe") == nil, "nothing of TaijiMPC6's KeelHost touched")
 check(commandAt("copy " .. HOST .. "\\keelhost.default.xml -> " .. HOST .. "\\keelhost.xml"), "keelhost.xml seeded")
 check(commandAt("copy " .. HOST .. "\\keelhost.d\\020-kbase.xml.template -> " .. HOST .. "\\keelhost.d\\020-kbase.xml"),
       "instance fragment created")
@@ -534,10 +566,54 @@ check(runSetup() == true and sleptMs - before >= 5000, "a service that stays up 
 ----------------------------------------------------------------------------------------------------
 -- KeelHost config and the instance fragment
 
--- hostvm.xml is a main config too: no keelhost.xml next to it (KeelHost refuses both).
+-- Legacy Host\hostvm.xml (and Host\hostvm.d\*.xml) are migrated to keelhost.xml / keelhost.d\ and
+-- moved to safe backup names (R1-07) so KeelHost.exe never refuses to start without discarding site files.
 install()
 addFile(HOST .. "\\hostvm.xml")
-check(runSetup() == true and commandAt("keelhost.xml") == nil, "hostvm.xml kept, no keelhost.xml")
+addFile(HOST .. "\\HostVM.exe")
+addFile(HOST .. "\\hostvm.d\\010-site.xml")
+addFile(HOST .. "\\hostvm.d\\notes.txt")
+check(runSetup() == true, "legacy hostvm.xml and hostvm.d migrated cleanly")
+check(commandAt("copy " .. HOST .. "\\hostvm.xml -> " .. HOST .. "\\keelhost.xml"), "hostvm.xml migrated to keelhost.xml")
+check(commandAt("copy " .. HOST .. "\\hostvm.d\\010-site.xml -> " .. HOST .. "\\keelhost.d\\010-site.xml"),
+      "hostvm.d fragment migrated to keelhost.d")
+check(not exists(HOST .. "\\hostvm.xml") and not exists(HOST .. "\\HostVM.exe") and not exists(HOST .. "\\hostvm.d"),
+      "legacy hostvm.xml, HostVM.exe, and hostvm.d cleared from active names")
+check(exists(HOST .. "\\legacy-backup-hostvm.xml") and exists(HOST .. "\\legacy-backup-hostvm.d\\notes.txt"),
+      "R1-07: legacy hostvm.xml and hostvm.d preserved under safe backup names")
+-- When keelhost.xml already exists alongside a stray legacy hostvm.xml, keelhost.xml is kept and hostvm.xml is backed up.
+install()
+addFile(HOST .. "\\keelhost.xml")
+addFile(HOST .. "\\hostvm.xml")
+check(runSetup() == true and commandAt("copy " .. HOST .. "\\hostvm.xml") == nil
+      and not exists(HOST .. "\\hostvm.xml") and exists(HOST .. "\\legacy-backup-hostvm.xml"),
+      "existing keelhost.xml kept and stray hostvm.xml moved to backup")
+-- R1-06: Legacy service pointing to Host\HostVM.exe is reconfigured in place via sc.exe config (no delete/recreate).
+install({installed = {"Common.Runtime", "KeelBase.Server"}, recorded = {"Common.Runtime", "KeelBase.Server"},
+         services = {KeelBase = {"running", HOST .. "\\HostVM.exe"}}})
+addFile(HOST .. "\\HostVM.exe")
+addFile(HOST .. "\\keelhost.xml")
+addFile(HOST .. "\\keelhost.d\\020-kbase.xml")
+check(runSetup() == true
+      and commandAt('HostVM.exe" service stop KeelBase')
+      and commandAt('sc.exe config KeelBase binPath= "\\"' .. HOST .. '\\KeelHost.exe\\" daemon KeelBase"')
+      and commandAt("service remove KeelBase") == nil
+      and commandAt("service install KeelBase") == nil
+      and commandAt("service start KeelBase"),
+      "R1-06: legacy HostVM.exe service reconfigured in place to KeelHost.exe")
+-- R1-06: Failed sc.exe config read-back fails PostSetup closed without starting the service.
+install({installed = {"Common.Runtime", "KeelBase.Server"}, recorded = {"Common.Runtime", "KeelBase.Server"},
+         services = {KeelBase = {"running", HOST .. "\\HostVM.exe"}}, failServiceConfig = true})
+addFile(HOST .. "\\keelhost.xml")
+addFile(HOST .. "\\keelhost.d\\020-kbase.xml")
+check(runSetup() == false and errors[#errors]:find("KeelBase", 1, true) ~= nil
+      and commandAt("service start KeelBase") == nil,
+      "R1-06: failed sc.exe config read-back fails PostSetup closed")
+-- R1-06: Failed fresh service install read-back also fails PostSetup closed.
+install({failServiceConfig = true})
+check(runSetup() == false and errors[#errors]:find("KeelBase", 1, true) ~= nil
+      and commandAt("service start KeelBase") == nil,
+      "R1-06: failed service install read-back fails PostSetup closed")
 -- The site declared kbase01 in keelhost.xml already: no fragment, no error.
 install()
 addFile(HOST .. "\\keelhost.xml")

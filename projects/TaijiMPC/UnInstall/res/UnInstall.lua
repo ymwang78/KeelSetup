@@ -78,15 +78,21 @@ local function serviceExecutable(name)
     return image:match("^%s*(%S+)")
 end
 
--- True when TaijiMPC6 is present in the same install root: its client exists, the HostVM service
--- points into <installPath>\HostVM\, or TaijiMPC6 is registered and its uninstaller lives here
+-- True when TaijiMPC6 is present in the same install root: its client exists, its host service
+-- ("KeelHost" under KeelHost\, migrated "HostVM" under KeelHost\, or legacy "HostVM" under
+-- HostVM\) points into <installPath>, or TaijiMPC6 is registered and its uninstaller lives here
 -- (for component-only installs such as DataService or TaijiSim).
 function HasTaijiMPC6()
     if installx.FilePathExists(_dirCompany .. "\\TaiJiMPC6\\TaiJiMPC.exe") then
         return true
     end
+    local keelhostExe = serviceExecutable("KeelHost")
+    if keelhostExe ~= nil and isUnderDir(keelhostExe, _dirCompany .. "\\KeelHost") then
+        return true
+    end
     local hostvmExe = serviceExecutable("HostVM")
-    if hostvmExe ~= nil and isUnderDir(hostvmExe, _dirCompany .. "\\HostVM") then
+    if hostvmExe ~= nil and (isUnderDir(hostvmExe, _dirCompany .. "\\KeelHost")
+                             or isUnderDir(hostvmExe, _dirCompany .. "\\HostVM")) then
         return true
     end
     if installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC6", "") ~= nil
@@ -94,6 +100,15 @@ function HasTaijiMPC6()
         return true
     end
     return false
+end
+
+-- True when the HostVM5 Windows service points to this install root's HostVM5\KeelHost.exe
+-- (current) or HostVM5\HostVM.exe (legacy).
+function HostVM5ServiceIsOurs()
+    local exe = serviceExecutable("HostVM5")
+    if exe == nil then return false end
+    return samePath(exe, _dirCompany .. "\\HostVM5\\KeelHost.exe")
+        or samePath(exe, _dirCompany .. "\\HostVM5\\HostVM.exe")
 end
 
 local function resetInstallPath(installPath)
@@ -173,7 +188,7 @@ function PreSetup()
 
     local keepShared = HasTaijiMPC6()
     if keepShared then
-        installx.LogPrint("TaijiMPC6 or HostVM service detected under " .. _dirCompany .. "; keeping shared directories and registry")
+        installx.LogPrint("TaijiMPC6 or KeelHost/HostVM service detected under " .. _dirCompany .. "; keeping shared directories and registry")
     end
 
     -- 1. Stop running applications (only TaiJiMPC5's own executable, never TaiJiMPC6's).
@@ -182,12 +197,42 @@ function PreSetup()
         installx.ProcessKill("TaiJiOPCSim.exe")
     end
 
-    -- 2. Stop and remove the HostVM5 Windows service (installed in Install.lua PostSetup).
-    local hostvm5Exe = _dirCompany .. "\\HostVM5\\HostVM.exe"
-    installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service stop HostVM5", true, 15)
-    installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service remove HostVM5", true, 15)
-    installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --uninstall HostVM5", true, 15)
-    installx.ProcessStopAtPath(hostvm5Exe)
+    -- 2. Stop and remove the HostVM5 Windows service only when its ImagePath belongs to this
+    --    install root's HostVM5\KeelHost.exe or legacy HostVM5\HostVM.exe.
+    local hostvm5Keel = _dirCompany .. "\\HostVM5\\KeelHost.exe"
+    local hostvm5Legacy = _dirCompany .. "\\HostVM5\\HostVM.exe"
+    local regExe = serviceExecutable("HostVM5")
+    if regExe ~= nil then
+        if HostVM5ServiceIsOurs() then
+            local ctrlExe
+            if installx.FilePathExists(regExe) then
+                ctrlExe = regExe
+            elseif installx.FilePathExists(hostvm5Keel) then
+                ctrlExe = hostvm5Keel
+            elseif installx.FilePathExists(hostvm5Legacy) then
+                ctrlExe = hostvm5Legacy
+            end
+            if ctrlExe then
+                if samePath(ctrlExe, hostvm5Legacy) then
+                    installx.ProcessExecute("\"" .. ctrlExe .. "\" --stop HostVM5", true, 15)
+                end
+                installx.ProcessExecute("\"" .. ctrlExe .. "\" service stop HostVM5", true, 15)
+                installx.ProcessExecute("\"" .. ctrlExe .. "\" service remove HostVM5", true, 15)
+                if samePath(ctrlExe, hostvm5Legacy) then
+                    installx.ProcessExecute("\"" .. ctrlExe .. "\" --uninstall HostVM5", true, 15)
+                end
+            else
+                installx.ProcessExecute("net.exe stop HostVM5", true, 30)
+                installx.ProcessExecute("sc.exe delete HostVM5", true, 15)
+            end
+        else
+            installx.LogPrint("Skip HostVM5 service: belongs to another installation (" .. regExe .. ")")
+        end
+    end
+    installx.ProcessStopAtPath(hostvm5Keel)
+    if installx.FilePathExists(hostvm5Legacy) or (regExe ~= nil and samePath(regExe, hostvm5Legacy)) then
+        installx.ProcessStopAtPath(hostvm5Legacy)
+    end
 
     -- 3. Unregister the OPC simulator COM server (registered with -RegServer).
     if not keepShared and installx.FilePathExists(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe") then
@@ -204,7 +249,6 @@ function PreSetup()
         runUninstallBatch(_dirCompany .. "\\TaiJiDataSvc\\uninstall_TaiJiDataSvc.bat", 30)
         runUninstallBatch(_dirCompany .. "\\TaiJiDataClient\\uninstall_TaiJiDataClient.bat", 30)
         runUninstallBatch(_dirCompany .. "\\TaijiPYSim\\uninstall_taijiopcsim.bat", 30)
-        runUninstallBatch(_dirCompany .. "\\HostVM5\\uninstall_python_env.bat", 10)
     end
 
     -- 6. Remove TaiJiOPCSim's COM class (32-bit view) and its DCOM identity (AppID keys, shared by

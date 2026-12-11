@@ -1,6 +1,7 @@
 ﻿#include <gtest/gtest.h>
 #include <filesystem>
 #include <fstream>
+#include "../libsrc/InstallXpress/FileTextIO.h"
 #include "../libsrc/InstallXpress/HostVMConfig.h"
 
 class HostVMConfigTest : public ::testing::Test {
@@ -76,6 +77,102 @@ TEST_F(HostVMConfigTest, RejectsDTD) {
     std::vector<std::wstring> names;
     EXPECT_FALSE(parse("<!DOCTYPE hostvm_server [<!ENTITY x 'hostpy'>]>"
                        "<hostvm_server><subvm_info vmname='&x;'/></hostvm_server>", L"hostvm_server", names));
+}
+TEST_F(HostVMConfigTest, ReadsPyVmPathsAndIgnoresCommentsAndNonPy) {
+    std::ofstream file(path, std::ios::binary);
+    file << "<hostvm_fragment>"
+         << "<!-- <subvm_info vmtype='py' vmname='commented' vmpath='old.py'/> -->"
+         << "<subvm_info vmtype='PY' vmname='main' vmpath='start_tjmpc5.py'/>"
+         << "<subvm_info vmtype='ident' vmname='id' vmpath='ident'/>"
+         << "<subvm_info vmtype='py' vmname='hostpy' vmpath='scripts/start_hostpy.py'/>"
+         << "</hostvm_fragment>";
+    file.close();
+    std::vector<std::wstring> paths;
+    ASSERT_TRUE(readHostVMPyVmPaths(path.wstring(), L"hostvm_fragment", paths));
+    ASSERT_EQ(paths, (std::vector<std::wstring>{L"start_tjmpc5.py", L"scripts/start_hostpy.py"}));
+}
+TEST_F(HostVMConfigTest, ReadsElementAttributeOnLogCollector) {
+    std::ofstream file(path, std::ios::binary);
+    file << "<hostvm_server><hostvm_info projects_dir='../P'/>"
+         << "<logcollector_info log_path='custom_logs'/></hostvm_server>";
+    file.close();
+    std::wstring value;
+    bool found = false;
+    ASSERT_TRUE(readHostVMElementAttribute(path.wstring(), L"logcollector_info", L"log_path", value, found));
+    EXPECT_TRUE(found);
+    EXPECT_EQ(value, L"custom_logs");
+}
+
+TEST_F(HostVMConfigTest, AtomicWriteReplacesFileAndLeavesNoTempArtifacts) {
+    std::filesystem::path dir = path.parent_path() / (path.filename().wstring() + L"_io_\u4e2d\u6587");
+    std::filesystem::create_directories(dir);
+    struct Guard {
+        std::filesystem::path d;
+        ~Guard() { std::error_code ec; std::filesystem::remove_all(d, ec); }
+    } cleanup{ dir };
+
+    std::filesystem::path target = dir / L"keelhost.xml";
+    DWORD err = ERROR_SUCCESS;
+    const std::string v1 = "<hostvm_server><hostvm_info projects_dir='../P1'/></hostvm_server>";
+    ASSERT_TRUE(installx_io::writeFileTextAtomic(target.wstring(), v1.data(), v1.size(), err));
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS));
+
+    std::string readBack;
+    ASSERT_TRUE(installx_io::readFileTextUtf8(target.wstring(), readBack, err));
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS));
+    EXPECT_EQ(readBack, v1);
+
+    const std::string v2 = "<hostvm_server><hostvm_info projects_dir='../HostVM/P2'/></hostvm_server>";
+    ASSERT_TRUE(installx_io::writeFileTextAtomic(target.wstring(), v2.data(), v2.size(), err));
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS));
+    ASSERT_TRUE(installx_io::readFileTextUtf8(target.wstring(), readBack, err));
+    EXPECT_EQ(readBack, v2);
+
+    // No stray .tmp.* files left in the directory.
+    int count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        (void)entry;
+        ++count;
+    }
+    EXPECT_EQ(count, 1);
+
+    // Replacing a directory fails cleanly and leaves no temp file behind.
+    std::filesystem::path subdir = dir / L"existing_dir";
+    std::filesystem::create_directory(subdir);
+    EXPECT_FALSE(installx_io::writeFileTextAtomic(subdir.wstring(), v2.data(), v2.size(), err));
+    EXPECT_NE(err, static_cast<DWORD>(ERROR_SUCCESS));
+    count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        (void)entry;
+        ++count;
+    }
+    EXPECT_EQ(count, 2);
+}
+
+TEST_F(HostVMConfigTest, ReadFileTextHandlesEmptyMissingAndSizeLimit) {
+    DWORD err = ERROR_SUCCESS;
+    std::string content = "stale";
+    EXPECT_FALSE(installx_io::readFileTextUtf8(path.wstring() + L".missing", content, err));
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_FILE_NOT_FOUND));
+    EXPECT_TRUE(content.empty());
+
+    // Empty file succeeds with empty content.
+    ASSERT_TRUE(installx_io::writeFileTextAtomic(path.wstring(), "", 0, err));
+    ASSERT_TRUE(installx_io::readFileTextUtf8(path.wstring(), content, err));
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS));
+    EXPECT_TRUE(content.empty());
+
+    // Exceeding maxBytes returns ERROR_FILE_TOO_LARGE.
+    const std::string payload(64, 'A');
+    ASSERT_TRUE(installx_io::writeFileTextAtomic(path.wstring(), payload.data(), payload.size(), err));
+    EXPECT_FALSE(installx_io::readFileTextUtf8(path.wstring(), content, err, 32));
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_FILE_TOO_LARGE));
+    EXPECT_TRUE(content.empty());
+
+    // Exact boundary succeeds.
+    ASSERT_TRUE(installx_io::readFileTextUtf8(path.wstring(), content, err, 64));
+    EXPECT_EQ(err, static_cast<DWORD>(ERROR_SUCCESS));
+    EXPECT_EQ(content, payload);
 }
 #ifndef USE_GTEST_MAIN
 int main(int argc, char** argv) {

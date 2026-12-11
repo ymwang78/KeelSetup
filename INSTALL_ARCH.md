@@ -135,7 +135,7 @@ rootKey 枚举：0=HKCR, 1=HKCU, 2=HKLM, 3=HKU, 4=HKCC
 用户点击"开始安装"
     │
     ├─ RunAsAdmin()              # UAC 提权
-    ├─ KillProcesses()           # 停止并卸载 HostVM/HostPy 服务，杀掉 MPC/OPCSim 进程
+    ├─ KillProcesses()           # 停止已有 KeelHost / HostVM / HostVM5 服务，杀掉 MPC/OPCSim 进程
     ├─ CheckDiskSpace()          # 系统盘 >10MB，安装盘 >500MB
     ├─ FilePathMkdir(destDir)    # 确保安装目录存在
     │
@@ -146,18 +146,17 @@ rootKey 枚举：0=HKCR, 1=HKCU, 2=HKLM, 3=HKU, 4=HKCC
     │               完成后 PostMessage → HandleCustomMessage → PostSetup()
     │
     └─ PostSetup()
-            ├─      装 HostVM 时删掉旧版本留下、新包已经不带的文件（RemoveStaleHostVMFiles()：HostVM\modules\py\zcepy.dll，现在随 zce.dll 放在 HostVM\，旧的那份会先被 py 模块加载；HostVM\zcepy.dll 在时才删，旧布局的包里它是唯一的一份；删不掉就安装失败）
+            ├─      装 KeelHost 时删掉旧版本留下、新包已经不带的文件（RemoveStaleHostFiles()：KeelHost\modules\py\zcepy.dll、KeelHost\ 下旧名 HostVM.exe/hostctrl.exe；共享 WinPy313 中的 pyhostvm 及其 dist-info/egg-info/.pth 仅在确认无未升级共存产品 HostVM/HostVM5 且无迁移脚本仍导入 pyhostvm 时才清理，否则保留共存并提示；删不掉就安装失败）
             ├─      System32 没有 icu.dll 时，把 Common\icu 的 icu.dll、icuuc.dll 拷进 TaiJiMPC6\（InstallIcuFallback()；拷不进去且目标不存在就安装失败）；System32 有 icu.dll 时删掉 TaiJiMPC6\icu.dll（以前的后备或手工放的，会盖住系统那份；删不掉就安装失败）
             ├─ 94%  vc_redist.x64.exe /install /quiet /norestart（InstallVcRuntime()：已装的 x64 运行库不低于随包版本才跳过；装完仍低就安装失败）
             ├─ 94%  GBDA_Install_Prereq_x86.msi（OPC DA，注册表判断跳过）
             ├─ 95%  GBDA_Install_Prereq_x64.msi（OPC DA x64，注册表判断跳过）
             ├─ 96%  TaiJiOPCSim.exe -RegServer + 手动写 COM 类别与 DCOM 身份（AppID，RunAs=Interactive User）注册表（RegisterTaiJiOPCSim()；没装 TaiJiOPCSim 就跳过）
             ├─ 96%  haspdinst.exe -install -nomsg（Sentinel LDK 运行时，已装版本低于 10.33 或读不到才安装）
-            ├─ 96%  install_python_env.bat（Python 虚拟环境初始化）
             ├─ 97%  写注册表（InstallPath、APPPath、Version、PythonEnv）× HKLM + WOW6432Node
             ├─ 97%  创建桌面快捷方式（TaiJiMPC5.lnk、TaiJiMPC6.lnk）
             ├─ 97%  创建开始菜单快捷方式
-            ├─ 98%  HostVM/HostPy 服务 install + start
+            ├─ 98%  KeelHost 服务注册/原地切换（新装注册 KeelHost；老现场升级保 HostVM 服务名并通过 sc.exe config 原地切到 KeelHost\KeelHost.exe 并读回校验）+ start；MPC5 为 HostVM5 服务（HostVM5\KeelHost.exe）
             ├─ 99%  写卸载注册表（Uninstall\TaiJiMPC5）
             └─ 100% 完成
 ```
@@ -282,10 +281,10 @@ installx.FilePathUnzip("C:\\path\\to\\file.7z", destDir, 0)
 C:\TaijiControl\               ← _dirCompany（可自定义）
     TaiJiMPC5\TaiJiMPC.exe     ← _dirExeFullPath
     TaiJiMPC6\TaiJiMPC.exe     ← _dirExe6FullPath
-    WinPy312\python\           ← Python 解释器
-    WinPy312\python\Scripts\
-    HostVM\HostVM.exe          ← Windows 服务（HostVM）
-    HostPy\HostPy.exe          ← Windows 服务（HostPy）
+    WinPy313\python\           ← Python 解释器（含 pykeelhost）
+    WinPy313\python\Scripts\
+    KeelHost\KeelHost.exe      ← Windows 服务（新装为 KeelHost；老现场升级保留 HostVM 服务名）
+    HostVM5\KeelHost.exe       ← TaijiMPC5 独立 Windows 服务（HostVM5）
     TaiJiOPCSim\bin\TaiJiOPCSim.exe
     Common\
         opc\GBDA_Install_Prereq_x86.msi
@@ -301,8 +300,8 @@ HKLM\Software\TaijiControl
     InstallPath = _dirCompany
     TaiJiMPC5\APPPath = ...\TaiJiMPC5\TaiJiMPC.exe
     TaiJiMPC5\Version = 5.2.41.1
-    PythonEnv\InstallPath = ...\WinPy312\python
-    PythonEnv\Version = 3.12
+    PythonEnv\InstallPath = ...\WinPy313\python
+    PythonEnv\Version = 3.13
 
 HKLM\Software\WOW6432Node\TaijiControl   ← 32位兼容副本
 
@@ -331,6 +330,14 @@ VC++ 运行库的门槛是 `Install.lua` 里的 `VC_REDIST_VERSION`，由 `apps/
 Sentinel 运行时门槛是 `Install.lua` 里的 `HASP_RUNTIME_VERSION`，必须与随包的 `Common\hasp\haspdinst.exe` 版本一致，换安装器时一起改。tjonlinelib v3/v4 套了 Sentinel Envelope，需要 10.33 以上的运行时。`DrvPkgVersion` 读不到或不是点分数字时按需要安装处理；haspdinst 自己不会把更新的运行时降级（8.41 安装器在 10.31 机器上运行时，`aksdrvsetup.log` 记录 `New Version == bigger` 后没有安装）。
 
 haspdinst 10.33 的开关（`haspdinst.exe -?` 输出）：必选 `-install (i)`、`-remove (r)`、`-fremove (fr)`、`-info`、`-help (h)`；可选（仅配合 `-i`/`-r`/`-fr`）`-killprocess (kp)`、`-nomsg`、`-criticalmsg (cm)`、`-fi`、`-fss`、`-chkllm`、`-ld`；开关前缀也可以用 `/`。安装用 `-install -nomsg`，卸载（`UnInstall.lua`）用 `-r -kp -nomsg`。
+
+### 共享 `WinPy313` 共存契约（`pykeelhost` / `pyhostvm`）
+
+TaijiMPC6 与 TaijiMPC5 共享同一目录 `<InstallPath>\WinPy313`：
+
+- `pykeelhost` 与 `pyhostvm` 为两个独立的顶层包，可安全并存。安装包中的 `WinPy313.7z` 不再携带 `pyhostvm`，但安装器校验共享 `WinPy313` 是否满足新宿主运行条件时**仅检查 `pykeelhost\tj010_start.py` 是否存在**，不因并存 `pyhostvm` 而拒绝安装。
+- MPC5 安装器因检测到运行中的 TaijiMPC6 宿主或 `TaiJiDataCollector` 而跳过 `WinPy313.7z` 时，会在**停服（`KillProcesses`）与锁界面之前**执行 `pykeelhost` 预检；缺失时直接失败返回，不中断运行中的 `HostVM5`，并保持窗口可关闭。
+- 仅当确认同安装根下**已无任何未升级的旧产品或旧脚本依赖 `pyhostvm`**（无 `HostVM5\HostVM.exe` / 指向它的老 `HostVM5` 服务、无 `HostVM\HostVM.exe` / 指向它的老 `HostVM` 服务，且 `KeelHost\`/`HostVM5\` 中无仍导入 `pyhostvm` 的 `*.py` 脚本）时，才一并清理共享 `WinPy313\python\Lib\site-packages\` 下的 `pyhostvm/`、`pyhostvm*.dist-info`、`pyhostvm*.egg-info`、`pyhostvm.py`、`pyhostvm*.pth` 与 `pyhostvm*.egg-link`；否则保留 `pyhostvm` 并记录共存提示，避免破坏未升级的另一端产品或已迁移的自定义脚本。
 
 ---
 

@@ -76,8 +76,8 @@ GUARD_DEPENDENCIES = (
 SEVEN_ZIP_ARGS = ["-t7z", "-mx=5", "-m0=LZMA2", "-md=16m", "-mfb=32", "-ms=64m", "-mmt=on"]
 
 # KeelHost and what zce.dll needs (libpq and its OpenSSL / gettext / iconv / winpthread). The
-# import check below fails the build when this list misses a DLL. KeelBase's KeelHost is new, so
-# it carries only the new name, KeelHost.exe, not the HostVM.exe copy older sites still start.
+# import check below fails the build when this list misses a DLL. Legacy HostVM binaries/configs
+# are strictly forbidden in KeelBaseServer.7z (KeelHost refuses to start with hostvm.xml/hostvm.d).
 HOST_FILES = (
     "KeelHost.exe",
     "zce.dll",
@@ -89,6 +89,10 @@ HOST_FILES = (
     "libiconv-2.dll",
     "libwinpthread-1.dll",
 )
+FORBIDDEN_LEGACY_SEGMENT_RE = re.compile(r"(?:py)?hostvm|hostctrl", re.I)
+FORBIDDEN_LEGACY_EXACT_SEGMENTS = frozenset({
+    "install_python_env.bat",
+})
 
 # DLLs the VC++ runtime component (vc_redist.x64.exe) installs into System32.
 VC_RUNTIME_DLLS = re.compile(r"^(msvcp140(_\d+|_atomic_wait|_codecvt_ids)?|vcruntime140(_1|_threads)?|concrt140|vccorlib140|vcomp140)\.dll$", re.I)
@@ -518,8 +522,25 @@ def validate_guard_inputs(args):
     return project, pack_script, host_libs, lock_build, vcpkg_root, crt_dir
 
 
-def verify_server_archive(archive_path, seven_zip, protected):
-    """Verify KeelBaseServer.7z contains the expected module.xml and payload structure for the mode."""
+def check_forbidden_host_members(members, context="KeelBaseServer.7z"):
+    """Fail closed if any path segment anywhere in the archive matches legacy HostVM/hostctrl/
+    pyhostvm naming (case-insensitive) or carries install_python_env.bat."""
+    leaked = []
+    for member in members:
+        parts = PureWindowsPath(member.replace("/", "\\")).parts
+        for part in parts:
+            if FORBIDDEN_LEGACY_SEGMENT_RE.search(part) or part.lower() in FORBIDDEN_LEGACY_EXACT_SEGMENTS:
+                leaked.append(member)
+                break
+    if leaked:
+        raise SystemExit(f"{context}: forbidden legacy HostVM entries present: {sorted(set(leaked))}")
+
+
+def verify_server_archive(archive_path, seven_zip, protected, members=None):
+    """Verify KeelBaseServer.7z contains no forbidden legacy HostVM files and has the expected
+    module.xml and payload structure for the mode."""
+    if members is not None:
+        check_forbidden_host_members(members, context=str(archive_path))
     try:
         result = subprocess.run(
             [str(seven_zip), "e", "-so", str(archive_path), "Host/modules/KeelBase/module.xml"],
@@ -729,6 +750,7 @@ def collect_components(args, guarded_files=None):
         server.update(collect_module_files(module_dir, "KeelBase"))
     else:
         server.update(guarded_files)
+    check_forbidden_host_members(server.keys(), context=SERVER_ARCHIVE_NAME)
     tools = {"Tools/kbased.exe": kbase_bin / "kbased.exe"}
     kbasecli = args.kbasecli or kbase_bin / "kbasecli.exe"
     if kbasecli.is_file():
@@ -933,8 +955,10 @@ def pack(components, seven_zip, stage_root=STAGE_ROOT, protected=False):
             temporary.unlink()
             raise SystemExit(f"{component.archive}: members {sorted(files)} differ from {sorted(expected)}")
         if component.archive == SERVER_ARCHIVE_NAME:
+            all_entries = {path.replace("\\", "/").lower() for path, _ in entries
+                           if path != str(temporary)}
             try:
-                verify_server_archive(temporary, seven_zip, protected)
+                verify_server_archive(temporary, seven_zip, protected, members=all_entries)
             except BaseException:
                 if temporary.exists():
                     temporary.unlink()
@@ -1015,7 +1039,7 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", help="release version a.b.c.d (default: the one in Install.lua)")
     parser.add_argument("--workspace", type=Path, default=workspace, help="the cxxproj workspace (default: found above this script)")
-    parser.add_argument("--host-dir", type=Path, help="KeelHost Release output (default: <workspace>/hosts/KeelHost/bin/x64/HostVM)")
+    parser.add_argument("--host-dir", type=Path, help="KeelHost Release output (default: <workspace>/hosts/KeelHost/bin/x64/KeelHost)")
     parser.add_argument("--module-dir", type=Path, help="the KeelBase module (default: <host-dir>/modules/KeelBase)")
     parser.add_argument("--keelsim-dir", type=Path, help="the KeelSim module (default: <host-dir>/modules/KeelSim)")
     parser.add_argument("--keeltrace-dir", type=Path, help="the KeelTrace module (default: <host-dir>/modules/KeelTrace)")
@@ -1094,7 +1118,7 @@ def parse_args(argv=None):
     if args.workspace is None and not all((args.host_dir, args.kbase_bin, args.opc_dir, args.deck_dir)):
         parser.error("cannot find the cxxproj workspace above this script; pass --workspace")
     ws = args.workspace
-    args.host_dir = (args.host_dir or ws / "hosts" / "KeelHost" / "bin" / "x64" / "HostVM").resolve()
+    args.host_dir = (args.host_dir or ws / "hosts" / "KeelHost" / "bin" / "x64" / "KeelHost").resolve()
     args.module_dir = (args.module_dir or args.host_dir / "modules" / "KeelBase").resolve()
     args.keelsim_dir = (args.keelsim_dir or args.host_dir / "modules" / "KeelSim").resolve()
     args.keeltrace_dir = (args.keeltrace_dir or args.host_dir / "modules" / "KeelTrace").resolve()

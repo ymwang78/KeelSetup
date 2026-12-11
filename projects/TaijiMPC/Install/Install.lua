@@ -32,7 +32,11 @@ local _strResourceCN = {
 	SPACE_HINT = "系统空间不足，需要500M以上空间，请另外选择安装位置",
 	MKDIR_FAILED = "创建目录失败: ",
 	LOADING = "正在加载",
-	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 HostVM 无法启动。请重启计算机后以管理员身份运行 %s",
+	HOSTVM5_CONFIG_FAILED = "无法迁移或生成 HostVM5 配置文件: ",
+	HOSTVM5_STALE_FAILED = "无法删除旧版本留下的 HostVM5 文件: ",
+	HOSTVM5_SERVICE_FAILED = "HostVM5 服务配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
+	WINPY_MISSING_PYKEELHOST = "检测到 TaijiMPC6 宿主或数据采集服务正在运行而跳过 WinPy313，但当前 WinPy313 缺少 pykeelhost，无法启动 HostVM5。请先升级 TaijiMPC6 的 WinPy313，或停止相关服务后重试",
+	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 HostVM5 无法启动。请重启计算机后以管理员身份运行 %s",
 	VC_RUNTIME_NONE = "未安装",
 }
 
@@ -44,7 +48,11 @@ local _strResourceEN = {
 	SPACE_HINT = "System space is not enough, need more than 500M, please choose another install path",
 	MKDIR_FAILED = "Make dir failed: ",
 	LOADING = "Loading",
-	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and HostVM need %s or newer to start. Restart the computer and run %s as administrator",
+	HOSTVM5_CONFIG_FAILED = "Failed to migrate or create the HostVM5 config: ",
+	HOSTVM5_STALE_FAILED = "Failed to delete a legacy HostVM5 file: ",
+	HOSTVM5_SERVICE_FAILED = "HostVM5 service configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
+	WINPY_MISSING_PYKEELHOST = "Skipped WinPy313 because TaijiMPC6 host or TaiJiDataCollector is running, but the installed WinPy313 lacks pykeelhost. Upgrade TaijiMPC6 WinPy313 or stop those services and retry",
+	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and HostVM5 need %s or newer to start. Restart the computer and run %s as administrator",
 	VC_RUNTIME_NONE = "not installed",
 }
 
@@ -104,11 +112,23 @@ local function ServiceActiveUnderDir(serviceName, subdir)
     return state ~= nil and state ~= "stopped"
 end
 
--- True when TaijiMPC6's HostVM service points into <installPath>\HostVM\ and is not stopped.
--- Its processes hold files in WinPy313 and Common open, so StartSetup skips those directories
--- when they already exist instead of stopping HostVM.
+-- True when TaijiMPC6's host service (new "KeelHost" under KeelHost\, migrated legacy "HostVM"
+-- under KeelHost\, or un-migrated legacy "HostVM" under HostVM\) is not stopped. Its processes
+-- hold files in WinPy313 and Common open, so StartSetup skips those directories when they already
+-- exist instead of stopping TaijiMPC6's host.
 function IsTaijiMPC6HostVMRunning()
-    return ServiceActiveUnderDir("HostVM", "HostVM")
+    return ServiceActiveUnderDir("KeelHost", "KeelHost")
+        or ServiceActiveUnderDir("HostVM", "KeelHost")
+        or ServiceActiveUnderDir("HostVM", "HostVM")
+end
+
+-- True when the HostVM5 Windows service points to this install root's HostVM5\KeelHost.exe
+-- (current) or HostVM5\HostVM.exe (legacy pre-KeelHost MPC5 installation).
+function HostVM5ServiceIsOurs()
+    local exe = ServiceExecutable("HostVM5")
+    if exe == nil then return false end
+    return SamePath(exe, _dirCompany .. "\\HostVM5\\KeelHost.exe")
+        or SamePath(exe, _dirCompany .. "\\HostVM5\\HostVM.exe")
 end
 
 function ResetInstallPath(installPath)
@@ -256,15 +276,45 @@ function KillProcesses()
 	installx.LogPrint("Stop TaiJiMPC5 client: " .. _dirExeFullPath)
     installx.ProcessStopAtPath(_dirExeFullPath)
 
-	local hostvm5Exe = _dirCompany .. "\\HostVM5\\HostVM.exe"
-	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --stop HostVM5")
-	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service stop HostVM5")
-	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --uninstall HostVM5")
-	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service remove HostVM5")
-	installx.LogPrint("Stop HostVM5 process: " .. hostvm5Exe)
-    installx.ProcessStopAtPath(hostvm5Exe)
+	local hostvm5Keel = _dirCompany .. "\\HostVM5\\KeelHost.exe"
+	local hostvm5Legacy = _dirCompany .. "\\HostVM5\\HostVM.exe"
+	local regExe = ServiceExecutable("HostVM5")
+	if regExe ~= nil then
+		if HostVM5ServiceIsOurs() then
+			-- Stop the owned HostVM5 service without deleting it so site-configured service account,
+			-- recovery policy, startup type and description are preserved (in-place sc.exe config in PostSetup).
+			local ctrlExe
+			if installx.FilePathExists(regExe) then
+				ctrlExe = regExe
+			elseif installx.FilePathExists(hostvm5Keel) then
+				ctrlExe = hostvm5Keel
+			elseif installx.FilePathExists(hostvm5Legacy) then
+				ctrlExe = hostvm5Legacy
+			end
+			if ctrlExe then
+				if SamePath(ctrlExe, hostvm5Legacy) then
+					installx.ProcessExecute("\"" .. ctrlExe .. "\" --stop HostVM5")
+				end
+				installx.ProcessExecute("\"" .. ctrlExe .. "\" service stop HostVM5")
+			else
+				local state = installx.ServiceState("HostVM5")
+				if state ~= nil and state ~= "stopped" then
+					installx.ProcessExecute("net.exe stop HostVM5", true, 30)
+				end
+			end
+		else
+			installx.LogPrint("Skip HostVM5 service: belongs to another installation (" .. regExe .. ")")
+		end
+	end
 
-	installx.LogPrint("Leave TaijiMPC6 HostVM.exe running")
+	installx.LogPrint("Stop HostVM5 process: " .. hostvm5Keel)
+    installx.ProcessStopAtPath(hostvm5Keel)
+	if installx.FilePathExists(hostvm5Legacy) or (regExe ~= nil and SamePath(regExe, hostvm5Legacy)) then
+		installx.LogPrint("Stop legacy HostVM5 process: " .. hostvm5Legacy)
+		installx.ProcessStopAtPath(hostvm5Legacy)
+	end
+
+	installx.LogPrint("Leave TaijiMPC6 KeelHost/HostVM running")
 
 end
 
@@ -273,19 +323,44 @@ function StartSetup()
 	installx.LogPrint("Require Admin Promote ...")
     isAdmin = installx.RunAsAdmin()
 
-    KillProcesses()
+	-- Preflight shared WinPy313 BEFORE stopping any running HostVM5/MPC5 processes or locking the
+	-- UI: if a coexisting TaijiMPC6 / DataCollector service forces us to skip WinPy313.7z, the
+	-- existing WinPy313 MUST already contain pykeelhost (coexisting legacy pyhostvm is tolerated).
+	local _dirTaiJiDataSvc = _dirCompany .. "\\TaiJiDataSvc"
+	local hostvm6Running = IsTaijiMPC6HostVMRunning()
+	local dataCollectorRunning = ServiceActiveUnderDir("TaiJiDataCollector", "TaiJiDataClient")
+	local pySimRunning = ServiceActiveUnderDir("TaiJiOPCSim", "TaiJiPYSim")
+	local _dirWinPy313 = _dirCompany .. "\\WinPy313"
+	local _dirCommon = _dirCompany .. "\\Common"
+	local _dirDataClient = _dirCompany .. "\\TaiJiDataClient"
+	local _dirPYSim = _dirCompany .. "\\TaiJiPYSim"
+	local skipWinPy313 = (hostvm6Running or dataCollectorRunning) and installx.FilePathExists(_dirWinPy313)
+	if skipWinPy313 then
+		local pykeelhostEntry = _dirCompany .. "\\WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py"
+		if not installx.FilePathExists(pykeelhostEntry) then
+			local msg = _strResource.WINPY_MISSING_PYKEELHOST
+			installx.LogPrint(msg)
+			ErrorHint(msg)
+			if installx.SysGetArg and installx.SysGetArg("s") then
+				installx.SetupFailed(msg)
+			end
+			return false
+		end
+	end
 
 	installx.LogPrint("CheckDiskSpace ...")
     if ( not CheckDiskSpace() ) then 
-        return
+        return false
     end
+
+    KillProcesses()
 
 	installx.LogPrint("Check Exists " .. _dirCompany .. " ...")
 	if not installx.FilePathExists(_dirCompany) then
 		installx.LogPrint("Makedir " .. _dirCompany .. " ...")
 		if (not installx.FilePathMkdir(_dirCompany)) then
 			ErrorHint(_strResource.MKDIR_FAILED .. _dirCompany)
-			return
+			return false
 		end
 	end
 
@@ -298,22 +373,15 @@ function StartSetup()
     installx.DuiVisible("sureportlayout", false)
     installx.DuiVisible("installprogress", true)
 
-	local _dirTaiJiDataSvc = _dirCompany .. "\\TaiJiDataSvc"
 	_installTaiJiDataSvc = not installx.FilePathExists(_dirTaiJiDataSvc)
-
-	local hostvm6Running = IsTaijiMPC6HostVMRunning()
-	local dataCollectorRunning = ServiceActiveUnderDir("TaiJiDataCollector", "TaiJiDataClient")
-	local pySimRunning = ServiceActiveUnderDir("TaiJiOPCSim", "TaiJiPYSim")
-	local _dirWinPy313 = _dirCompany .. "\\WinPy313"
-	local _dirCommon = _dirCompany .. "\\Common"
-	local _dirDataClient = _dirCompany .. "\\TaiJiDataClient"
-	local _dirPYSim = _dirCompany .. "\\TaiJiPYSim"
-	local skipWinPy313 = (hostvm6Running or dataCollectorRunning) and installx.FilePathExists(_dirWinPy313)
 	local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
 	local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
 	local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
 	_installWinPy313 = not skipWinPy313
 
+	-- Product config HostVM5\keelhost.xml is always refreshed from Win32.7z on install and upgrade
+	-- (matching origin/main and TaijiMPC5#95). Legacy HostVM5\hostvm.xml / hostvm.d\ are backed up
+	-- and cleaned in PostSetup().
 	local resourceIDs = {RES.SOFT1}
 	local skipPrefixes = {}
 	if _installWinPy313 then
@@ -324,7 +392,7 @@ function StartSetup()
 	end
 	if skipCommon then
 		table.insert(skipPrefixes, "Common")
-		installx.LogPrint("Skip Common entries, HostVM service is running and directory already exists: " .. _dirCommon)
+		installx.LogPrint("Skip Common entries, TaijiMPC6 host service is running and directory already exists: " .. _dirCommon)
 	end
 	if skipDataClient then
 		table.insert(skipPrefixes, "TaiJiDataClient")
@@ -542,11 +610,424 @@ function InstallVcRuntime()
     return true
 end
 
+-- Moves a legacy file or directory inside `parentDir` to a non-conflicting backup name
+-- (`legacy-backup-<baseName>[-N]`) so KeelHost never refuses to start and no user file is lost.
+local function MoveToLegacyBackup(path, parentDir, baseName)
+    if not installx.FilePathExists(path) then
+        return true
+    end
+    local candidate = parentDir .. "\\legacy-backup-" .. baseName
+    if installx.FilePathExists(candidate) then
+        local idx = 1
+        while installx.FilePathExists(candidate .. "-" .. idx) do
+            idx = idx + 1
+        end
+        candidate = candidate .. "-" .. idx
+    end
+    if installx.FilePathMove then
+        local ok, moveErr = installx.FilePathMove(path, candidate)
+        if ok then
+            installx.LogPrint("Backed up legacy HostVM5 entry: " .. path .. " -> " .. candidate)
+            return true
+        end
+        installx.LogPrint("Failed to move legacy HostVM5 entry " .. path .. " -> " .. candidate .. ": ", moveErr)
+        return false
+    end
+    installx.FilePathCopy(path, candidate, true)
+    return installx.FilePathDelete(path) == true
+end
+
+-- Legacy files in HostVM5\ (binaries, old VC CRT DLLs, obsolete scripts, stale libraries) that
+-- earlier copytree-based Win32.7z packages shipped and the strict TaijiMPC5#95 whitelist removed.
+-- App-local VC CRT DLLs (e.g. 14.40) would shadow System32's newer vc_redist runtime.
+local HOSTVM5_LEGACY_DELETE_FILES = {
+    "HostVM.exe",
+    "hostctrl.exe",
+    "hostvm.default.xml",
+    "xds_client.dll",
+    "openblas_xoptcon.dll",
+    "install_python_env.bat",
+    "uninstall_python_env.bat",
+    "msvcp140.dll",
+    "msvcp140_1.dll",
+    "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll",
+    "msvcp140_codecvt_ids.dll",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "vcruntime140_threads.dll",
+    "concrt140.dll",
+    "vcomp140.dll",
+    "vccorlib140.dll",
+}
+
+local HOSTVM5_LEGACY_EXTRA_MODULES = {
+    "TaijiMPC", "KeelBase", "FrontSensor", "ident", "coin", "fgw", "rto",
+    "KeelSim", "KeelTrace", "KeelTask",
+}
+
+local function IsAppLocalVcCrtDll(name)
+    local low = tostring(name or ""):lower()
+    return low:match("^msvcp140.*%.dll$") ~= nil
+        or low:match("^vcruntime140.*%.dll$") ~= nil
+        or low == "concrt140.dll"
+        or low == "vcomp140.dll"
+        or low == "vccorlib140.dll"
+end
+
+-- True when Python source text depends on `pyhostvm` (static imports / code references or
+-- dynamic `import_module("pyhostvm...")` / `__import__("pyhostvm...")`).
+-- Strips a leading UTF-8 BOM, performs a single-pass lexical scan covering `#` comments, single/
+-- double-quoted strings, and triple-quoted strings (with backslash escape handling), detects
+-- dynamic imports while scanning string literals, masks all comments and string contents to spaces,
+-- and conservatively matches standalone identifier `pyhostvm` in the masked code stream.
+function ScriptImportsPyHostVM(body)
+    if type(body) ~= "string" then
+        return false
+    end
+    body = body:gsub("^\239\187\191", "")
+    if not body:lower():find("pyhostvm", 1, true) then
+        return false
+    end
+
+    local code = {}
+    local i, n = 1, #body
+    local mode = "code"
+    local delim = nil
+    local strBuf = nil
+
+    local function codeEndsWithDynImport()
+        local tail = table.concat(code, "", math.max(1, #code - 64), #code)
+        return tail:match("import_module%s*%(%s*[rRuUbBfF]?[rRuUbBfF]?$") ~= nil
+            or tail:match("__import__%s*%(%s*[rRuUbBfF]?[rRuUbBfF]?$") ~= nil
+    end
+
+    while i <= n do
+        local ch = body:sub(i, i)
+        if mode == "code" then
+            if ch == "#" then
+                mode = "comment"
+                table.insert(code, " ")
+                i = i + 1
+            elseif ch == "'" or ch == '"' then
+                local c3 = body:sub(i, i + 2)
+                if c3 == "'''" or c3 == '"""' then
+                    delim = c3
+                    i = i + 3
+                else
+                    delim = ch
+                    i = i + 1
+                end
+                mode = "str"
+                strBuf = codeEndsWithDynImport() and {} or nil
+                table.insert(code, " ")
+            else
+                table.insert(code, ch)
+                i = i + 1
+            end
+        elseif mode == "comment" then
+            if ch == "\n" or ch == "\r" then
+                mode = "code"
+                table.insert(code, ch)
+            else
+                table.insert(code, " ")
+            end
+            i = i + 1
+        else
+            if ch == "\\" and i < n then
+                if strBuf then
+                    table.insert(strBuf, ch)
+                    table.insert(strBuf, body:sub(i + 1, i + 1))
+                end
+                i = i + 2
+            elseif #delim == 3 and body:sub(i, i + 2) == delim then
+                if strBuf then
+                    local s = table.concat(strBuf)
+                    if s == "pyhostvm" or s:sub(1, 9) == "pyhostvm." then
+                        return true
+                    end
+                end
+                mode, delim, strBuf = "code", nil, nil
+                i = i + 3
+            elseif #delim == 1 and ch == delim then
+                if strBuf then
+                    local s = table.concat(strBuf)
+                    if s == "pyhostvm" or s:sub(1, 9) == "pyhostvm." then
+                        return true
+                    end
+                end
+                mode, delim, strBuf = "code", nil, nil
+                i = i + 1
+            elseif #delim == 1 and (ch == "\n" or ch == "\r") then
+                mode, delim, strBuf = "code", nil, nil
+                table.insert(code, ch)
+                i = i + 1
+            else
+                if strBuf then table.insert(strBuf, ch) end
+                if ch == "\n" or ch == "\r" then table.insert(code, ch) end
+                i = i + 1
+            end
+        end
+    end
+
+    local maskedCode = table.concat(code)
+    return maskedCode:find("%f[%w_]pyhostvm%f[^%w_]") ~= nil
+end
+
+-- Returns true (and reason) when another un-upgraded product or Python script under _dirCompany
+-- still requires the legacy `pyhostvm` package in shared WinPy313.
+local function HasLegacyPyHostVMConsumer()
+    local legacyMpc6Dir = _dirCompany .. "\\HostVM"
+    local legacyMpc6Exe = legacyMpc6Dir .. "\\HostVM.exe"
+    if installx.FilePathExists(legacyMpc6Exe) then
+        return true, "un-upgraded TaijiMPC6 binary " .. legacyMpc6Exe
+    end
+    local hostvmSvcExe = ServiceExecutable("HostVM")
+    if hostvmSvcExe ~= nil and IsUnderDir(hostvmSvcExe, legacyMpc6Dir) then
+        return true, "un-upgraded TaijiMPC6 service HostVM -> " .. hostvmSvcExe
+    end
+    if installx.FileReadText then
+        for _, dir in ipairs({_dirCompany .. "\\KeelHost", _dirCompany .. "\\HostVM5"}) do
+            if installx.FilePathExists(dir) then
+                local files = installx.FilePathListFiles(dir)
+                if files then
+                    table.sort(files)
+                    for _, name in ipairs(files) do
+                        if name:lower():match("%.py$") then
+                            local p = dir .. "\\" .. name
+                            local body = installx.FileReadText(p)
+                            if ScriptImportsPyHostVM(body) then
+                                return true, "script " .. p .. " still imports pyhostvm"
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false, nil
+end
+
+-- Removes legacy pyhostvm package and metadata (pyhostvm/, pyhostvm*.dist-info, pyhostvm*.egg-info,
+-- pyhostvm.py, pyhostvm*.pth, pyhostvm*.egg-link) from shared WinPy313 site-packages ONLY when no
+-- coexisting un-upgraded product or script still needs pyhostvm.
+local function CleanupLegacyPyHostVMInSitePackages()
+    local sitePkgs = _dirCompany .. "\\WinPy313\\python\\Lib\\site-packages"
+    local targets, seen = {}, {}
+    local function addTarget(path)
+        local key = NormalizePath(path):lower()
+        if not seen[key] and installx.FilePathExists(path) then
+            seen[key] = true
+            table.insert(targets, path)
+        end
+    end
+    addTarget(sitePkgs .. "\\pyhostvm")
+    addTarget(sitePkgs .. "\\pyhostvm.py")
+    if installx.FilePathListDirs then
+        local dirs = installx.FilePathListDirs(sitePkgs)
+        if dirs then
+            table.sort(dirs)
+            for _, name in ipairs(dirs) do
+                local lower = name:lower()
+                if lower == "pyhostvm"
+                   or lower:match("^pyhostvm[%._%-].*%.dist%-info$")
+                   or lower:match("^pyhostvm[%._%-].*%.egg%-info$") then
+                    addTarget(sitePkgs .. "\\" .. name)
+                end
+            end
+        end
+    end
+    if installx.FilePathListFiles then
+        local files = installx.FilePathListFiles(sitePkgs)
+        if files then
+            table.sort(files)
+            for _, name in ipairs(files) do
+                local lower = name:lower()
+                if lower == "pyhostvm.py"
+                   or lower:match("^pyhostvm.*%.pth$")
+                   or lower:match("^pyhostvm.*%.egg%-link$") then
+                    addTarget(sitePkgs .. "\\" .. name)
+                end
+            end
+        end
+    end
+    if #targets == 0 then
+        return true
+    end
+    local keep, reason = HasLegacyPyHostVMConsumer()
+    if keep then
+        installx.LogPrint("Keep legacy pyhostvm in shared WinPy313 (coexistence): " .. tostring(reason))
+        return true
+    end
+    for _, path in ipairs(targets) do
+        if not installx.FilePathDelete(path) then
+            ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. path)
+            return false
+        end
+        installx.LogPrint("Removed legacy pyhostvm entry from WinPy313: " .. path)
+    end
+    return true
+end
+
+-- Prepares HostVM5\ for KeelHost.exe:
+--   1. Ensures HostVM5\keelhost.xml exists (Win32.7z ships it as product config; seeds from
+--      keelhost.default.xml if absent).
+--   2. Backs up legacy HostVM5\hostvm.xml -> HostVM5\legacy-backup-hostvm.xml (so KeelHost.exe
+--      never refuses to start while preserving operator history).
+--   3. Migrates any *.xml fragments from HostVM5\hostvm.d\ into HostVM5\keelhost.d\ without
+--      overwriting existing files, then moves HostVM5\hostvm.d\ to legacy-backup-hostvm.d.
+--   4. Deletes all legacy HostVM5 binaries, app-local VC CRT DLLs, stale modules\py\zcepy.dll
+--      (when HostVM5\zcepy.dll is present), extra module dirs under modules\ besides py, and
+--      legacy pyhostvm inside WinPy313\ (when WinPy313 was upgraded).
+function PrepareHostVM5Config()
+    local dir = _dirCompany .. "\\HostVM5"
+    local siteConfig = dir .. "\\keelhost.xml"
+    local defaultConfig = dir .. "\\keelhost.default.xml"
+    local legacyConfig = dir .. "\\hostvm.xml"
+    local legacyFragmentDir = dir .. "\\hostvm.d"
+    local fragmentDir = dir .. "\\keelhost.d"
+
+    if not installx.FilePathExists(siteConfig) and installx.FilePathExists(defaultConfig) then
+        if not installx.FilePathCopy(defaultConfig, siteConfig, true) then
+            ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. siteConfig)
+            return false
+        end
+        installx.LogPrint("Created HostVM5 config from " .. defaultConfig)
+    end
+
+    if installx.FilePathExists(legacyConfig) then
+        if not MoveToLegacyBackup(legacyConfig, dir, "hostvm.xml") then
+            ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. legacyConfig)
+            return false
+        end
+    end
+
+    if installx.FilePathExists(legacyFragmentDir) then
+        local legacyFiles = installx.FilePathListFiles(legacyFragmentDir)
+        if legacyFiles == nil then
+            ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. legacyFragmentDir)
+            return false
+        end
+        table.sort(legacyFiles)
+        for _, name in ipairs(legacyFiles) do
+            if name:lower():match("%.xml$") then
+                if not installx.FilePathExists(fragmentDir) then
+                    installx.FilePathMkdir(fragmentDir)
+                end
+                local dst = fragmentDir .. "\\" .. name
+                if not installx.FilePathExists(dst) then
+                    local ok, copyErr = installx.FilePathCopy(legacyFragmentDir .. "\\" .. name, dst, true)
+                    if not ok and copyErr ~= 80 and copyErr ~= 183 then
+                        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. dst)
+                        return false
+                    end
+                    if ok then
+                        installx.LogPrint("Migrated legacy HostVM5 fragment: " .. dst)
+                    end
+                end
+            end
+        end
+        if not MoveToLegacyBackup(legacyFragmentDir, dir, "hostvm.d") then
+            ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. legacyFragmentDir)
+            return false
+        end
+    end
+
+    -- Delete known legacy binaries, scripts, libraries, and app-local VC CRT DLLs.
+    local toDelete, seenDelete = {}, {}
+    local function queueDelete(path)
+        local key = NormalizePath(path):lower()
+        if not seenDelete[key] then
+            seenDelete[key] = true
+            table.insert(toDelete, path)
+        end
+    end
+    for _, entry in ipairs(HOSTVM5_LEGACY_DELETE_FILES) do
+        queueDelete(dir .. "\\" .. entry)
+    end
+    if installx.FilePathExists(dir) then
+        local rootFiles = installx.FilePathListFiles(dir)
+        if rootFiles then
+            for _, name in ipairs(rootFiles) do
+                if IsAppLocalVcCrtDll(name) then
+                    queueDelete(dir .. "\\" .. name)
+                end
+            end
+        end
+    end
+    for _, path in ipairs(toDelete) do
+        if installx.FilePathExists(path) then
+            if not installx.FilePathDelete(path) then
+                ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. path)
+                return false
+            end
+            installx.LogPrint("Removed legacy HostVM5 file: " .. path)
+        end
+    end
+
+    -- Stale HostVM5\modules\py\zcepy.dll shadows HostVM5\zcepy.dll (KeelHost#81).
+    local staleZcepy = dir .. "\\modules\\py\\zcepy.dll"
+    if installx.FilePathExists(staleZcepy) and installx.FilePathExists(dir .. "\\zcepy.dll") then
+        if not installx.FilePathDelete(staleZcepy) then
+            ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. staleZcepy)
+            return false
+        end
+        installx.LogPrint("Removed stale HostVM5\\modules\\py\\zcepy.dll")
+    end
+
+    -- Remove every module directory under HostVM5\modules\ except "py" (TaijiMPC5#95).
+    local modulesDir = dir .. "\\modules"
+    if installx.FilePathExists(modulesDir) then
+        local extraMods, seenMod = {}, {}
+        if installx.FilePathListDirs then
+            local subdirs = installx.FilePathListDirs(modulesDir)
+            if subdirs then
+                table.sort(subdirs)
+                for _, name in ipairs(subdirs) do
+                    if name:lower() ~= "py" and not seenMod[name:lower()] then
+                        seenMod[name:lower()] = true
+                        table.insert(extraMods, name)
+                    end
+                end
+            end
+        end
+        for _, name in ipairs(HOSTVM5_LEGACY_EXTRA_MODULES) do
+            if not seenMod[name:lower()] and installx.FilePathExists(modulesDir .. "\\" .. name) then
+                seenMod[name:lower()] = true
+                table.insert(extraMods, name)
+            end
+        end
+        for _, name in ipairs(extraMods) do
+            local modPath = modulesDir .. "\\" .. name
+            if installx.FilePathExists(modPath) then
+                if not installx.FilePathDelete(modPath) then
+                    ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. modPath)
+                    return false
+                end
+                installx.LogPrint("Removed extra legacy module from HostVM5: " .. modPath)
+            end
+        end
+    end
+
+    -- Clean leftover pyhostvm only when this run upgraded WinPy313 and no legacy consumer remains.
+    if _installWinPy313 then
+        if not CleanupLegacyPyHostVMInSitePackages() then
+            return false
+        end
+    end
+
+    return true
+end
+
 function PostSetup()
 
 	local percent = 94
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
     if not InstallVcRuntime() then
+        return false
+    end
+
+    if not PrepareHostVM5Config() then
         return false
     end
 
@@ -613,8 +1094,33 @@ function PostSetup()
 
 	local percent = 98
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service install HostVM5")
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service start HostVM5")
+	local hostvm5Exe = _dirCompany .. "\\HostVM5\\KeelHost.exe"
+	local regExe = ServiceExecutable("HostVM5")
+	if regExe == nil then
+		installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service install HostVM5")
+		if installx.FilePathExists(hostvm5Exe) then
+			local verified = ServiceExecutable("HostVM5")
+			if not SamePath(verified, hostvm5Exe) then
+				ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(verified), hostvm5Exe))
+				return false
+			end
+		end
+		installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service start HostVM5")
+	elseif HostVM5ServiceIsOurs() then
+		if not SamePath(regExe, hostvm5Exe) then
+			-- Update binPath in place (UPGRADING.md C.3) to preserve service account and recovery policy.
+			local binPath = '\\"' .. hostvm5Exe .. '\\" daemon HostVM5'
+			installx.ProcessExecute('sc.exe config HostVM5 binPath= "' .. binPath .. '"', true, 60)
+			local verified = ServiceExecutable("HostVM5")
+			if not SamePath(verified, hostvm5Exe) then
+				ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(verified), hostvm5Exe))
+				return false
+			end
+		end
+		installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service start HostVM5")
+	else
+		installx.LogPrint("Skip HostVM5 service registration: belongs to another installation (" .. regExe .. ")")
+	end
 
 	local percent = 99
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
