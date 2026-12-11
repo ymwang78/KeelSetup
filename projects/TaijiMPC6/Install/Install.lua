@@ -1520,9 +1520,13 @@ local function RewriteMigratedRelativePaths(sourceConfig, siteConfig)
         return false, false
     end
     updated = updated:gsub("\1COMMENT_(%d+)\2", function(idx) return comments[tonumber(idx)] end)
-    -- Validate the rewritten XML on a staging file before atomically replacing siteConfig.
     local stageConfig = siteConfig .. ".migrating.tmp"
     if not installx.FileWriteText(stageConfig, updated) then
+        ErrorHint(string.format(_strResource.RELATIVE_PATH_MIGRATE_FAILED, rewrites[1].attr, rewrites[1].old))
+        return false, false
+    end
+    if installx.HostVMSubvmNames(stageConfig, false) == nil then
+        installx.FilePathDelete(stageConfig)
         ErrorHint(string.format(_strResource.RELATIVE_PATH_MIGRATE_FAILED, rewrites[1].attr, rewrites[1].old))
         return false, false
     end
@@ -1551,10 +1555,107 @@ local function IsForbiddenLegacyScriptName(name)
     return low:find("hostvm", 1, true) ~= nil or low:find("hostctrl", 1, true) ~= nil
 end
 
+-- True when Python source text contains a real import of `pyhostvm` (static `import pyhostvm`,
+-- `from pyhostvm...`, or dynamic `import_module("pyhostvm...")` / `__import__("pyhostvm...")`).
+-- Strips triple-quoted strings, inline comments, and regular string literals (for static checks)
+-- so diagnostic strings such as official start_tjmpc6.py's "legacy pyhostvm is no longer supported"
+-- never cause false positives.
+function ScriptImportsPyHostVM(body)
+    if type(body) ~= "string" or not body:lower():find("pyhostvm", 1, true) then
+        return false
+    end
+    -- Strip triple-quoted strings while keeping line breaks so comments/lines stay aligned.
+    local cleaned = {}
+    local i, n = 1, #body
+    local inTriple = nil
+    while i <= n do
+        if inTriple then
+            if body:sub(i, i + 2) == inTriple then
+                inTriple = nil
+                i = i + 3
+            elseif body:sub(i, i) == "\\" then
+                i = i + 2
+            else
+                if body:sub(i, i) == "\n" then table.insert(cleaned, "\n") end
+                i = i + 1
+            end
+        else
+            local c3 = body:sub(i, i + 2)
+            if c3 == '"""' or c3 == "'''" then
+                inTriple = c3
+                table.insert(cleaned, '""')
+                i = i + 3
+            else
+                local c = body:sub(i, i)
+                table.insert(cleaned, c)
+                i = i + 1
+            end
+        end
+    end
+    local text = table.concat(cleaned)
+
+    for line in (text .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+        -- Strip inline comment and build a string-masked copy of the line.
+        local rawChars, codeChars = {}, {}
+        local q = nil
+        local j, len = 1, #line
+        while j <= len do
+            local ch = line:sub(j, j)
+            if q then
+                table.insert(rawChars, ch)
+                if ch == "\\" and j < len then
+                    j = j + 1
+                    table.insert(rawChars, line:sub(j, j))
+                elseif ch == q then
+                    q = nil
+                    table.insert(codeChars, '""')
+                end
+            else
+                if ch == "#" then
+                    break
+                elseif ch == '"' or ch == "'" then
+                    q = ch
+                    table.insert(rawChars, ch)
+                else
+                    table.insert(rawChars, ch)
+                    table.insert(codeChars, ch)
+                end
+            end
+            j = j + 1
+        end
+        local rawLine = table.concat(rawChars)
+        local codeLine = table.concat(codeChars)
+        -- Dynamic imports: importlib.import_module("pyhostvm...") or __import__("pyhostvm...")
+        if rawLine:match("import_module%s*%(%s*[\"']pyhostvm[\"']")
+           or rawLine:match("import_module%s*%(%s*[\"']pyhostvm%.")
+           or rawLine:match("__import__%s*%(%s*[\"']pyhostvm[\"']")
+           or rawLine:match("__import__%s*%(%s*[\"']pyhostvm%.") then
+            return true
+        end
+        -- Static imports: split by semicolon to handle compound single-line statements.
+        for stmt in (codeLine .. ";"):gmatch("([^;]*);") do
+            local s = stmt:match("^%s*(.-)%s*$")
+            if s:match("^from%s+pyhostvm[%s%.]") then
+                return true
+            end
+            local impTail = s:match("^import%s+(.+)$")
+            if impTail then
+                for item in (impTail .. ","):gmatch("([^,]*),") do
+                    local mod = item:match("^%s*([%w_%.]+)")
+                    if mod == "pyhostvm" or (mod ~= nil and mod:sub(1, 9) == "pyhostvm.") then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
 local function RecordPyHostVMReferenceIfAny(dst)
     if not installx.FileReadText then return end
     local body = installx.FileReadText(dst)
-    if type(body) == "string" and body:lower():find("pyhostvm", 1, true) then
+    if ScriptImportsPyHostVM(body) then
         local leaf = dst:match("([^\\]+)$") or dst
         local already = false
         for _, item in ipairs(_pyhostvmMigratedScripts) do
@@ -1703,14 +1804,32 @@ function InstallHostConfig()
 
     local resumingMigration = installx.FilePathExists(migrationPending)
     local siteExists = installx.FilePathExists(siteConfig)
+    local hasLegacyMain = installx.FilePathExists(legacyKeelHostConfig) or installx.FilePathExists(legacyHostVMConfig)
+
+    -- R3-02: On resume with .keelhost-migration.pending, validate that any existing keelhost.xml
+    -- is complete and parseable via XmlLite; if truncated or malformed, remove it and re-migrate
+    -- cleanly from HostVM\ instead of accepting a broken config.
+    if siteExists and resumingMigration then
+        if installx.HostVMSubvmNames(siteConfig, false) == nil then
+            installx.LogPrint("Resuming migration found unreadable/truncated " .. siteConfig .. "; re-migrating from legacy HostVM")
+            if not installx.FilePathDelete(siteConfig) then
+                ErrorHint(_strResource.KEELHOST_CONFIG_FAILED .. siteConfig)
+                return false
+            end
+            siteExists = false
+        end
+    end
+
     if siteExists and not resumingMigration then
         installx.LogPrint("Keep existing KeelHost config: " .. siteConfig)
     elseif siteExists and resumingMigration then
-        -- Resume interrupted legacy migration: ensure relative paths were rewritten and py scripts
-        -- + companion helpers were migrated (all operations are idempotent).
-        local ok = RewriteMigratedRelativePaths(siteConfig, siteConfig)
-        if not ok then
-            return false
+        -- Resume interrupted legacy migration: ensure relative paths were rewritten (only when
+        -- legacy HostVM main config exists) and py scripts + companion helpers were migrated.
+        if hasLegacyMain then
+            local ok = RewriteMigratedRelativePaths(siteConfig, siteConfig)
+            if not ok then
+                return false
+            end
         end
         if not MigratePyScriptsForXml(siteConfig, false) then
             return false
@@ -1745,10 +1864,28 @@ function InstallHostConfig()
                 return false
             end
             if not wrote then
-                -- No relative-path rewrite needed: copy legacy config directly.
-                if not installx.FilePathCopy(source, siteConfig, true) then
-                    ErrorHint(_strResource.KEELHOST_CONFIG_FAILED .. siteConfig)
+                -- R3-02: Even when no relative-path rewrite is needed, validate the legacy XML via
+                -- XmlLite and write siteConfig atomically via FileWriteText (never non-atomic copy).
+                if installx.HostVMSubvmNames(source, false) == nil then
+                    ErrorHint(_strResource.KEELHOST_CONFIG_FAILED .. source)
                     return false
+                end
+                local rawContent = installx.FileReadText and installx.FileReadText(source) or nil
+                if type(rawContent) == "string" and installx.FileWriteText then
+                    if not installx.FileWriteText(siteConfig, rawContent) then
+                        ErrorHint(_strResource.KEELHOST_CONFIG_FAILED .. siteConfig)
+                        return false
+                    end
+                    if installx.HostVMSubvmNames(siteConfig, false) == nil then
+                        installx.FilePathDelete(siteConfig)
+                        ErrorHint(_strResource.KEELHOST_CONFIG_FAILED .. siteConfig)
+                        return false
+                    end
+                else
+                    if not installx.FilePathCopy(source, siteConfig, true) then
+                        ErrorHint(_strResource.KEELHOST_CONFIG_FAILED .. siteConfig)
+                        return false
+                    end
                 end
             end
             installx.LogPrint("Created KeelHost config " .. siteConfig .. " from " .. label)
@@ -2072,17 +2209,18 @@ local function HasLegacyPyHostVMConsumer()
         return true, "migrated scripts still import pyhostvm (" .. table.concat(_pyhostvmMigratedScripts, ", ") .. ")"
     end
     if installx.FileReadText and installx.FilePathListFiles then
-        local keelhostDir = _dirCompany .. "\\KeelHost"
-        if installx.FilePathExists(keelhostDir) then
-            local files = installx.FilePathListFiles(keelhostDir)
-            if type(files) == "table" then
-                table.sort(files)
-                for _, name in ipairs(files) do
-                    if name:lower():match("%.py$") then
-                        local p = keelhostDir .. "\\" .. name
-                        local body = installx.FileReadText(p)
-                        if type(body) == "string" and body:lower():find("pyhostvm", 1, true) then
-                            return true, "script " .. p .. " still imports pyhostvm"
+        for _, dir in ipairs({_dirCompany .. "\\KeelHost", _dirCompany .. "\\HostVM5"}) do
+            if installx.FilePathExists(dir) then
+                local files = installx.FilePathListFiles(dir)
+                if type(files) == "table" then
+                    table.sort(files)
+                    for _, name in ipairs(files) do
+                        if name:lower():match("%.py$") then
+                            local p = dir .. "\\" .. name
+                            local body = installx.FileReadText(p)
+                            if ScriptImportsPyHostVM(body) then
+                                return true, "script " .. p .. " still imports pyhostvm"
+                            end
                         end
                     end
                 end

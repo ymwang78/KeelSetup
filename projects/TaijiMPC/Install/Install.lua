@@ -675,6 +675,97 @@ local function IsAppLocalVcCrtDll(name)
         or low == "vccorlib140.dll"
 end
 
+-- True when Python source text contains a real import of `pyhostvm` (static `import pyhostvm`,
+-- `from pyhostvm...`, or dynamic `import_module("pyhostvm...")` / `__import__("pyhostvm...")`).
+-- Ignores comments, triple-quoted docstrings, and diagnostic strings such as start_tjmpc6.py's
+-- "legacy pyhostvm is no longer supported".
+function ScriptImportsPyHostVM(body)
+    if type(body) ~= "string" or not body:lower():find("pyhostvm", 1, true) then
+        return false
+    end
+    local cleaned = {}
+    local i, n = 1, #body
+    local inTriple = nil
+    while i <= n do
+        if inTriple then
+            if body:sub(i, i + 2) == inTriple then
+                inTriple = nil
+                i = i + 3
+            elseif body:sub(i, i) == "\\" then
+                i = i + 2
+            else
+                if body:sub(i, i) == "\n" then table.insert(cleaned, "\n") end
+                i = i + 1
+            end
+        else
+            local c3 = body:sub(i, i + 2)
+            if c3 == '"""' or c3 == "'''" then
+                inTriple = c3
+                table.insert(cleaned, '""')
+                i = i + 3
+            else
+                table.insert(cleaned, body:sub(i, i))
+                i = i + 1
+            end
+        end
+    end
+    local text = table.concat(cleaned)
+
+    for line in (text .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+        local rawChars, codeChars = {}, {}
+        local q = nil
+        local j, len = 1, #line
+        while j <= len do
+            local ch = line:sub(j, j)
+            if q then
+                table.insert(rawChars, ch)
+                if ch == "\\" and j < len then
+                    j = j + 1
+                    table.insert(rawChars, line:sub(j, j))
+                elseif ch == q then
+                    q = nil
+                    table.insert(codeChars, '""')
+                end
+            else
+                if ch == "#" then
+                    break
+                elseif ch == '"' or ch == "'" then
+                    q = ch
+                    table.insert(rawChars, ch)
+                else
+                    table.insert(rawChars, ch)
+                    table.insert(codeChars, ch)
+                end
+            end
+            j = j + 1
+        end
+        local rawLine = table.concat(rawChars)
+        local codeLine = table.concat(codeChars)
+        if rawLine:match("import_module%s*%(%s*[\"']pyhostvm[\"']")
+           or rawLine:match("import_module%s*%(%s*[\"']pyhostvm%.")
+           or rawLine:match("__import__%s*%(%s*[\"']pyhostvm[\"']")
+           or rawLine:match("__import__%s*%(%s*[\"']pyhostvm%.") then
+            return true
+        end
+        for stmt in (codeLine .. ";"):gmatch("([^;]*);") do
+            local s = stmt:match("^%s*(.-)%s*$")
+            if s:match("^from%s+pyhostvm[%s%.]") then
+                return true
+            end
+            local impTail = s:match("^import%s+(.+)$")
+            if impTail then
+                for item in (impTail .. ","):gmatch("([^,]*),") do
+                    local mod = item:match("^%s*([%w_%.]+)")
+                    if mod == "pyhostvm" or (mod ~= nil and mod:sub(1, 9) == "pyhostvm.") then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
 -- Returns true (and reason) when another un-upgraded product or Python script under _dirCompany
 -- still requires the legacy `pyhostvm` package in shared WinPy313.
 local function HasLegacyPyHostVMConsumer()
@@ -697,7 +788,7 @@ local function HasLegacyPyHostVMConsumer()
                         if name:lower():match("%.py$") then
                             local p = dir .. "\\" .. name
                             local body = installx.FileReadText(p)
-                            if type(body) == "string" and body:lower():find("pyhostvm", 1, true) then
+                            if ScriptImportsPyHostVM(body) then
                                 return true, "script " .. p .. " still imports pyhostvm"
                             end
                         end

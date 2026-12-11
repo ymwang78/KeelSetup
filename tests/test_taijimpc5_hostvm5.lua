@@ -930,6 +930,94 @@ do
 end
 
 ----------------------------------------------------------------------------------------------------
+-- 8g. Install: R3-01 — Official start_tjmpc6.py / start_tjmpc5.py mentioning "legacy pyhostvm is no
+--     longer supported" in an error string must NOT block pyhostvm cleanup, while real dynamic
+--     importlib.import_module("pyhostvm") in KeelHost\ MUST preserve pyhostvm
+----------------------------------------------------------------------------------------------------
+do
+    local officialScript = [[
+import os, sys, zce
+try:
+    from pykeelhost import tj010_start
+except ModuleNotFoundError as exc:
+    raise ImportError("pykeelhost is required (legacy pyhostvm is no longer supported)") from exc
+tj010_start.RegistMeta()
+]]
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {
+            "C:\\TaijiControl",
+            "C:\\TaijiControl\\KeelHost",
+            "C:\\TaijiControl\\KeelHost\\KeelHost.exe",
+            "C:\\TaijiControl\\KeelHost\\start_tjmpc6.py",
+            "C:\\TaijiControl\\HostVM5",
+            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
+            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+            "C:\\TaijiControl\\HostVM5\\start_tjmpc5.py",
+            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm",
+            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm-1.2.3.dist-info",
+        },
+        fileText = {
+            ["C:\\TaijiControl\\KeelHost\\start_tjmpc6.py"] = officialScript,
+            ["C:\\TaijiControl\\HostVM5\\start_tjmpc5.py"] = officialScript,
+        },
+        dirFiles = {
+            ["C:\\TaijiControl\\KeelHost"] = {"start_tjmpc6.py"},
+            ["C:\\TaijiControl\\HostVM5"] = {"start_tjmpc5.py"},
+        },
+        dirSubdirs = {
+            ["C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages"] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
+        },
+        registry = {
+            ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
+                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+            },
+            ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
+                DrvPkgVersion = "10.33",
+            },
+        },
+    })
+    env.StartSetup()
+    assert(env.PostSetup() ~= false)
+    assert(not state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm")],
+           "R3-01: official start_tjmpc6/5 error strings must NOT block pyhostvm cleanup")
+    assert(not state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm-1.2.3.dist-info")])
+    count = count + 1
+
+    local env2, state2 = loadScript(INSTALL_SCRIPT, {
+        files = {
+            "C:\\TaijiControl",
+            "C:\\TaijiControl\\KeelHost",
+            "C:\\TaijiControl\\KeelHost\\custom_worker.py",
+            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
+            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm",
+        },
+        fileText = {
+            ["C:\\TaijiControl\\KeelHost\\custom_worker.py"] = 'import importlib\nmod = importlib.import_module("pyhostvm.tj010_start")\n',
+        },
+        dirFiles = {
+            ["C:\\TaijiControl\\KeelHost"] = {"custom_worker.py"},
+        },
+        dirSubdirs = {
+            ["C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages"] = {"pyhostvm", "pykeelhost"},
+        },
+        registry = {
+            ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
+                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+            },
+            ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
+                DrvPkgVersion = "10.33",
+            },
+        },
+    })
+    env2.StartSetup()
+    assert(env2.PostSetup() ~= false)
+    assert(state2.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm")] == true,
+           "R3-01: dynamic importlib.import_module('pyhostvm...') in KeelHost\\ must preserve pyhostvm")
+    count = count + 1
+end
+
+----------------------------------------------------------------------------------------------------
 -- 9. Install: _FinishInstall leaves TaiJiMPC6 autostart intact when bootstartbtn is unchecked
 ----------------------------------------------------------------------------------------------------
 do

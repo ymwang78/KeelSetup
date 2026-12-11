@@ -149,6 +149,7 @@ installx = {
         if failWritePath and lower(path) == lower(failWritePath) then
             return false, 5
         end
+        table.insert(commands, "write " .. path)
         fileText[lower(path)] = content
         files[lower(path)] = true
         return true, 0
@@ -207,7 +208,15 @@ installx = {
         files[key] = true
         return true
     end,
-    HostVMSubvmNames = function() return {} end,
+    HostVMSubvmNames = function(path, isFragment)
+        local body = fileText[lower(path)]
+        if type(body) == "string" and not isFragment then
+            -- Mirror XmlLite validation for tests that supply XML text: reject truncated/malformed XML.
+            local closed = body:match("</hostvm_server>") or body:match("</hostvm>")
+            if not closed then return nil end
+        end
+        return {}
+    end,
 }
 
 local function registerService(name, state, imagePath)
@@ -1127,5 +1136,167 @@ check(files[lower(sitePkgs .. "\\pyhostvm")] == true, "R2-02: pyhostvm kept beca
 check(ui.visible["errortiplab"] == true
       and ui.text["errortiplab"]:find("start_legacy_worker.py", 1, true) ~= nil,
       "R2-03: prominent migration warning banner shown on completion page")
+
+----------------------------------------------------------------------------------------------------
+-- Round 3 review coverage (R3-01, R3-02)
+----------------------------------------------------------------------------------------------------
+
+-- R3-01: Real upstream official start_tjmpc6.py content (error string mentions "legacy pyhostvm")
+-- must NOT trigger false positives, while real static/dynamic imports MUST be detected.
+local OFFICIAL_START_TJMPC6 = [[
+# TaijiMPC controller entrypoint
+import os, sys, numpy, scipy, zce
+
+try:
+    from pykeelhost import tj010_start
+except ModuleNotFoundError as exc:
+    if exc.name != "pykeelhost":
+        raise
+    raise ImportError(
+        "pykeelhost is required (legacy pyhostvm is no longer supported); "
+        "install pykeelhost via pip (see UPGRADING.md)."
+    ) from exc
+
+tj010_start.RegistMeta()
+]]
+check(ScriptImportsPyHostVM(OFFICIAL_START_TJMPC6) == false, "R3-01: official start_tjmpc6.py must not match pyhostvm import")
+check(ScriptImportsPyHostVM('# import pyhostvm\n"""from pyhostvm import x"""\nimport my_pyhostvm\n') == false,
+      "R3-01: comments, docstrings, and unrelated module names must not match")
+for _, snippet in ipairs({
+    "import pyhostvm\n",
+    "import os, pyhostvm as ph\n",
+    "import pyhostvm.tj010_start\n",
+    "    from pyhostvm import tj010_start\n",
+    "from pyhostvm.sub import helper\n",
+    'm = importlib.import_module("pyhostvm")\n',
+    "m = importlib.import_module('pyhostvm.tj010_start')\n",
+    'm = __import__("pyhostvm")\n',
+    "m = __import__('pyhostvm.foo')\n",
+}) do
+    check(ScriptImportsPyHostVM(snippet) == true, "R3-01: real pyhostvm import must match: " .. snippet)
+end
+
+-- R3-01 end-to-end: Clean TaijiMPC6 upgrade with real official KeelHost\start_tjmpc6.py cleans
+-- pyhostvm + dist-info and shows NO false warning banner on completion page.
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    files = {
+        ROOT .. "\\HostVM\\HostVM.exe",
+        ROOT .. "\\HostVM\\hostvm.xml",
+        ROOT .. "\\KeelHost",
+        ROOT .. "\\KeelHost\\start_tjmpc6.py",
+        sitePkgs .. "\\pyhostvm",
+        sitePkgs .. "\\pyhostvm-1.2.3.dist-info",
+    },
+    fileText = {
+        [ROOT .. "\\KeelHost\\start_tjmpc6.py"] = OFFICIAL_START_TJMPC6,
+    },
+    dirFiles = {
+        [ROOT .. "\\KeelHost"] = {"start_tjmpc6.py"},
+    },
+    dirSubdirs = {
+        [sitePkgs] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "R3-01: upgrade with official start_tjmpc6.py succeeds")
+check(not files[lower(sitePkgs .. "\\pyhostvm")]
+      and not files[lower(sitePkgs .. "\\pyhostvm-1.2.3.dist-info")],
+      "R3-01: official start_tjmpc6.py does not block pyhostvm cleanup")
+check(ui.visible["errortiplab"] ~= true, "R3-01: no false warning banner for official start_tjmpc6.py")
+
+-- R3-01 end-to-end: TaijiMPC6 also scans HostVM5\*.py so a legacy script still importing pyhostvm
+-- inside HostVM5\ preserves shared pyhostvm (aligning with INSTALL_ARCH.md and PR contract).
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {
+        ROOT .. "\\HostVM\\HostVM.exe",
+        ROOT .. "\\HostVM\\hostvm.xml",
+        ROOT .. "\\HostVM5",
+        ROOT .. "\\HostVM5\\KeelHost.exe",
+        ROOT .. "\\HostVM5\\start_tjmpc5.py",
+        sitePkgs .. "\\pyhostvm",
+    },
+    fileText = {
+        [ROOT .. "\\HostVM5\\start_tjmpc5.py"] = "from pyhostvm import tj010_start\ntj010_start.RegistMeta()\n",
+    },
+    dirFiles = {
+        [ROOT .. "\\HostVM5"] = {"start_tjmpc5.py"},
+    },
+    dirSubdirs = {
+        [sitePkgs] = {"pyhostvm", "pykeelhost"},
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "R3-01: upgrade alongside HostVM5 script importing pyhostvm succeeds")
+check(files[lower(sitePkgs .. "\\pyhostvm")] == true,
+      "R3-01: TaijiMPC6 preserves pyhostvm when HostVM5\\*.py still imports pyhostvm")
+
+-- R3-02: No-rewrite legacy main config migration STILL writes KeelHost\keelhost.xml atomically via
+-- FileWriteText (never non-atomic FilePathCopy), and validates XML via XmlLite.
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    files = {ROOT .. "\\HostVM\\HostVM.exe"},
+    fileText = {
+        [ROOT .. "\\HostVM\\hostvm.xml"] =
+            '<hostvm_server>\n  <hostvm_info projects_dir="../TaiJiMPC_Projects" metadb_path="../TaiJiMPC_Projects/subvm.db" />\n</hostvm_server>\n',
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "R3-02: no-rewrite migration succeeds")
+check(hasCommand("write " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+      "R3-02: no-rewrite main config written atomically via FileWriteText")
+check(not hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.xml -> " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+      "R3-02: no-rewrite main config does not use non-atomic FilePathCopy")
+
+-- R3-02: Resuming migration when KeelHost\keelhost.xml is truncated/malformed alongside
+-- .keelhost-migration.pending deletes the broken file, re-migrates cleanly from HostVM\hostvm.xml
+-- via atomic FileWriteText, clears the pending marker, and succeeds!
+local validLegacyXml =
+    '<hostvm_server>\n  <hostvm_info projects_dir="../TaiJiMPC_Projects" metadb_path="../TaiJiMPC_Projects/subvm.db" />\n</hostvm_server>\n'
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    files = {
+        ROOT .. "\\HostVM\\HostVM.exe",
+        ROOT .. "\\KeelHost\\keelhost.d\\.keelhost-migration.pending",
+    },
+    fileText = {
+        [ROOT .. "\\HostVM\\hostvm.xml"] = validLegacyXml,
+        [ROOT .. "\\KeelHost\\keelhost.xml"] = "<hostvm_server><hostvm_in",
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "R3-02: resume recovers truncated keelhost.xml from legacy HostVM\\hostvm.xml")
+check(hasCommand("delete " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+      "R3-02: deleted truncated keelhost.xml before re-migrating")
+check(hasCommand("write " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+      "R3-02: rewrote keelhost.xml atomically on resume")
+check(fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")] == validLegacyXml,
+      "R3-02: recovered keelhost.xml matches full valid legacy config")
+check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\.keelhost-migration.pending")],
+      "R3-02: pending marker cleared after successful recovery")
 
 print("Component selection: " .. count .. " cases passed")
