@@ -146,7 +146,7 @@ rootKey 枚举：0=HKCR, 1=HKCU, 2=HKLM, 3=HKU, 4=HKCC
     │               完成后 PostMessage → HandleCustomMessage → PostSetup()
     │
     └─ PostSetup()
-            ├─      装 KeelHost 时删掉旧版本留下、新包已经不带的文件（RemoveStaleHostFiles()：KeelHost\modules\py\zcepy.dll、KeelHost\ 下旧名 HostVM.exe/hostctrl.exe 及 WinPy313 中遗留的 pyhostvm 目录；删不掉就安装失败）
+            ├─      装 KeelHost 时删掉旧版本留下、新包已经不带的文件（RemoveStaleHostFiles()：KeelHost\modules\py\zcepy.dll、KeelHost\ 下旧名 HostVM.exe/hostctrl.exe；共享 WinPy313 中的 pyhostvm 及其 dist-info/egg-info/.pth 仅在确认无未升级共存产品 HostVM/HostVM5 且无迁移脚本仍导入 pyhostvm 时才清理，否则保留共存并提示；删不掉就安装失败）
             ├─      System32 没有 icu.dll 时，把 Common\icu 的 icu.dll、icuuc.dll 拷进 TaiJiMPC6\（InstallIcuFallback()；拷不进去且目标不存在就安装失败）；System32 有 icu.dll 时删掉 TaiJiMPC6\icu.dll（以前的后备或手工放的，会盖住系统那份；删不掉就安装失败）
             ├─ 94%  vc_redist.x64.exe /install /quiet /norestart（InstallVcRuntime()：已装的 x64 运行库不低于随包版本才跳过；装完仍低就安装失败）
             ├─ 94%  GBDA_Install_Prereq_x86.msi（OPC DA，注册表判断跳过）
@@ -330,6 +330,14 @@ VC++ 运行库的门槛是 `Install.lua` 里的 `VC_REDIST_VERSION`，由 `apps/
 Sentinel 运行时门槛是 `Install.lua` 里的 `HASP_RUNTIME_VERSION`，必须与随包的 `Common\hasp\haspdinst.exe` 版本一致，换安装器时一起改。tjonlinelib v3/v4 套了 Sentinel Envelope，需要 10.33 以上的运行时。`DrvPkgVersion` 读不到或不是点分数字时按需要安装处理；haspdinst 自己不会把更新的运行时降级（8.41 安装器在 10.31 机器上运行时，`aksdrvsetup.log` 记录 `New Version == bigger` 后没有安装）。
 
 haspdinst 10.33 的开关（`haspdinst.exe -?` 输出）：必选 `-install (i)`、`-remove (r)`、`-fremove (fr)`、`-info`、`-help (h)`；可选（仅配合 `-i`/`-r`/`-fr`）`-killprocess (kp)`、`-nomsg`、`-criticalmsg (cm)`、`-fi`、`-fss`、`-chkllm`、`-ld`；开关前缀也可以用 `/`。安装用 `-install -nomsg`，卸载（`UnInstall.lua`）用 `-r -kp -nomsg`。
+
+### 共享 `WinPy313` 共存契约（`pykeelhost` / `pyhostvm`）
+
+TaijiMPC6 与 TaijiMPC5 共享同一目录 `<InstallPath>\WinPy313`：
+
+- `pykeelhost` 与 `pyhostvm` 为两个独立的顶层包，可安全并存。安装包中的 `WinPy313.7z` 不再携带 `pyhostvm`，但安装器校验共享 `WinPy313` 是否满足新宿主运行条件时**仅检查 `pykeelhost\tj010_start.py` 是否存在**，不因并存 `pyhostvm` 而拒绝安装。
+- MPC5 安装器因检测到运行中的 TaijiMPC6 宿主或 `TaiJiDataCollector` 而跳过 `WinPy313.7z` 时，会在**停服（`KillProcesses`）与锁界面之前**执行 `pykeelhost` 预检；缺失时直接失败返回，不中断运行中的 `HostVM5`，并保持窗口可关闭。
+- 仅当确认同安装根下**已无任何未升级的旧产品或旧脚本依赖 `pyhostvm`**（无 `HostVM5\HostVM.exe` / 指向它的老 `HostVM5` 服务、无 `HostVM\HostVM.exe` / 指向它的老 `HostVM` 服务，且 `KeelHost\`/`HostVM5\` 中无仍导入 `pyhostvm` 的 `*.py` 脚本）时，才一并清理共享 `WinPy313\python\Lib\site-packages\` 下的 `pyhostvm/`、`pyhostvm*.dist-info`、`pyhostvm*.egg-info`、`pyhostvm.py`、`pyhostvm*.pth` 与 `pyhostvm*.egg-link`；否则保留 `pyhostvm` 并记录共存提示，避免破坏未升级的另一端产品或已迁移的自定义脚本。
 
 ---
 

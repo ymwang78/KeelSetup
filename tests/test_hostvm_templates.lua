@@ -180,16 +180,27 @@ check(true, 1)
 assert(fs[directory .. "\\100-ident.xml"] == "file" and fs[directory .. "\\200-site.xml"] == "file")
 assert(not fs[migrationPending], "migration pending marker cleared on retry completion")
 
--- R1-03: Migrated fragment referencing relative vmtype="py" scripts copies missing scripts from
--- HostVM\ to KeelHost\ (preserving scripts already shipped in KeelHost\, skipping traversal paths,
--- and logging a warning when a migrated custom script imports pyhostvm).
+-- R1-03 + R2-03: Migrated fragment referencing relative vmtype="py" scripts copies missing entry
+-- scripts AND sibling helper modules (*.py / *.ptl, e.g. py_file_monitor.py, mcp_launcher.py) from
+-- HostVM\ to KeelHost\ (preserving scripts already shipped in KeelHost\, skipping forbidden legacy
+-- names and traversal paths, and recording a visible migration notice for pyhostvm imports).
 reset()
+_migrationNotices = {}
+fs[ROOT .. "\\HostVM"] = "dir"
 fs[legacyHostvmD] = "dir"
 fs[legacyHostvmD .. "\\200-custom.xml"] = "file"
 fs[ROOT .. "\\HostVM\\start_custom.py"] = "file"
-fileText[ROOT .. "\\HostVM\\start_custom.py"] = "import pyhostvm\nprint('legacy')\n"
+fileText[ROOT .. "\\HostVM\\start_custom.py"] = "import pyhostvm\nimport py_file_monitor\nimport mcp_launcher\n"
+fs[ROOT .. "\\HostVM\\py_file_monitor.py"] = "file"
+fileText[ROOT .. "\\HostVM\\py_file_monitor.py"] = "def start_monitoring(): pass\n"
+fs[ROOT .. "\\HostVM\\mcp_launcher.py"] = "file"
+fileText[ROOT .. "\\HostVM\\mcp_launcher.py"] = "def launch(): pass\n"
+fs[ROOT .. "\\HostVM\\helper.ptl"] = "file"
+fs[ROOT .. "\\HostVM\\pyhostvm_shim.py"] = "file"   -- forbidden legacy name, must NOT copy
+fs[ROOT .. "\\HostVM\\scripts"] = "dir"
 fs[ROOT .. "\\HostVM\\scripts\\worker.py"] = "file"
 fileText[ROOT .. "\\HostVM\\scripts\\worker.py"] = "import pykeelhost\n"
+fs[ROOT .. "\\HostVM\\scripts\\worker_util.py"] = "file"
 fs[ROOT .. "\\HostVM\\start_hostpy.py"] = "file"
 fs[ROOT .. "\\KeelHost\\start_hostpy.py"] = "file"  -- already shipped in KeelHost\
 pyVmPaths[directory .. "\\200-custom.xml"] = {
@@ -199,11 +210,19 @@ pyVmPaths[directory .. "\\200-custom.xml"] = {
     "../escape.py",
     "C:\\Abs\\tool.py",
 }
-check(true, 3)  -- 1 fragment + 2 migrated scripts (start_custom.py, scripts\worker.py)
+-- 1 fragment + start_custom.py + scripts\worker.py + scripts\worker_util.py + py_file_monitor.py + mcp_launcher.py + helper.ptl = 7
+check(true, 7)
 assert(fs[ROOT .. "\\KeelHost\\start_custom.py"] == "file")
+assert(fs[ROOT .. "\\KeelHost\\py_file_monitor.py"] == "file", "R2-03: sibling py_file_monitor.py migrated")
+assert(fs[ROOT .. "\\KeelHost\\mcp_launcher.py"] == "file", "R2-03: sibling mcp_launcher.py migrated")
+assert(fs[ROOT .. "\\KeelHost\\helper.ptl"] == "file", "R2-03: sibling .ptl migrated")
 assert(fs[ROOT .. "\\KeelHost\\scripts\\worker.py"] == "file")
+assert(fs[ROOT .. "\\KeelHost\\scripts\\worker_util.py"] == "file", "R2-03: subdir companion script migrated")
+assert(not fs[ROOT .. "\\KeelHost\\pyhostvm_shim.py"], "R2-03: forbidden legacy script name skipped")
 assert(not fs[ROOT .. "\\escape.py"], "relative traversal vmpath must not be copied")
 assert(logged("still imports 'pyhostvm'"), "warning logged for custom script importing pyhostvm")
+assert(#_migrationNotices >= 1 and _migrationNotices[1]:find("start_custom.py", 1, true),
+       "R2-03: visible migration notice recorded for pyhostvm import")
 
 -- Priority: HostVM\keelhost.d\ wins over HostVM\hostvm.d\ on same filename.
 reset()

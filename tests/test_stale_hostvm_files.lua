@@ -11,8 +11,11 @@ local ROOT = "C:\\Test path\\中文"
 local KEELHOST = ROOT .. "\\KeelHost\\"
 local LEGACY = ROOT .. "\\HostVM\\"
 local STALE = KEELHOST .. "modules\\py\\zcepy.dll"
-local PYHOSTVM = ROOT .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm"
-local fs, deletes, moves, errors, logs, calls, failDelete, failMove
+local SITE_PKGS = ROOT .. "\\WinPy313\\python\\Lib\\site-packages"
+local PYHOSTVM = SITE_PKGS .. "\\pyhostvm"
+local PYHOSTVM_DIST = SITE_PKGS .. "\\pyhostvm-1.2.3.dist-info"
+local PYHOSTVM_PTH = SITE_PKGS .. "\\pyhostvm.pth"
+local fs, siteDirs, siteFiles, deletes, moves, errors, logs, calls, failDelete, failMove
 
 -- Everything PostSetup() might call past the KeelHost checks is recorded, so a case can tell that
 -- the setup stopped before it.
@@ -33,18 +36,30 @@ installx = setmetatable({
         fs[src] = nil
         return true, 0
     end,
+    FilePathListDirs = function(dir)
+        if dir == SITE_PKGS then return siteDirs end
+        return {}
+    end,
+    FilePathListFiles = function(dir)
+        if dir == SITE_PKGS then return siteFiles end
+        return {}
+    end,
+    RegGetValue = function() return nil end,
+    FileReadText = function() return nil, 2 end,
     LogPrint = function(message) table.insert(logs, message) end,
 }, {
     __index = function(_, name)
         return function() table.insert(calls, name) end
     end,
 })
+HRootKey = {HKEY_LOCAL_MACHINE = 2}
 ErrorHint = function(message) table.insert(errors, message) end
 assert(loadfile("projects/TaijiMPC6/Install/Install.lua"))()
 ResetInstallPath(ROOT)
 
 local function reset()
     deletes, moves, errors, logs, calls, failDelete, failMove = {}, {}, {}, {}, {}, false, false
+    siteDirs, siteFiles = {}, {}
     fs = {
         [KEELHOST .. "zce.dll"] = "zce",
         [KEELHOST .. "zcepy.dll"] = "zcepy",
@@ -89,13 +104,26 @@ end
 assert(fs[KEELHOST .. "legacy-backup-hostvm.xml"] == "legacy")
 assert(fs[KEELHOST .. "legacy-backup-hostvm.d"] == "legacy")
 
--- R1-02: Legacy WinPy313 pyhostvm package directory is deleted so old modules never linger.
+-- R2-02: Legacy WinPy313 pyhostvm package + dist-info + .pth are deleted when no legacy consumer remains.
 reset()
 fs[PYHOSTVM] = "legacy pyhostvm"
+fs[PYHOSTVM_DIST] = "legacy dist-info"
+fs[PYHOSTVM_PTH] = "legacy pth"
+siteDirs = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"}
+siteFiles = {"pyhostvm.pth"}
 check(true)
-assert(fs[PYHOSTVM] == nil and #deletes == 1 and deletes[1] == PYHOSTVM)
+assert(fs[PYHOSTVM] == nil and fs[PYHOSTVM_DIST] == nil and fs[PYHOSTVM_PTH] == nil and #deletes == 3)
 
--- Failure deleting legacy pyhostvm fails setup.
+-- R2-02 coexistence: when un-upgraded HostVM5\HostVM.exe exists, pyhostvm & metadata MUST stay!
+reset()
+fs[ROOT .. "\\HostVM5\\HostVM.exe"] = "legacy mpc5 host"
+fs[PYHOSTVM] = "legacy pyhostvm"
+fs[PYHOSTVM_DIST] = "legacy dist-info"
+siteDirs = {"pyhostvm", "pyhostvm-1.2.3.dist-info"}
+check(true)
+assert(fs[PYHOSTVM] == "legacy pyhostvm" and fs[PYHOSTVM_DIST] == "legacy dist-info" and #deletes == 0)
+
+-- Failure deleting legacy pyhostvm fails setup when no consumer remains.
 reset()
 fs[PYHOSTVM] = "locked pyhostvm"
 failDelete = true

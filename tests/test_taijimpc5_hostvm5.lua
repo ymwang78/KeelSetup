@@ -81,6 +81,7 @@ local function makeState(opts)
 
     local state = {
         files = files,
+        fileText = opts.fileText or {},
         dirFiles = dirFiles,
         dirSubdirs = dirSubdirs,
         registry = registry,
@@ -88,6 +89,8 @@ local function makeState(opts)
         options = options,
         args = args,
         failServiceConfig = opts.failServiceConfig == true,
+        uiEnabled = {},
+        uiVisible = {},
         killed = {},
         stoppedAtPath = {},
         executed = {},
@@ -212,8 +215,15 @@ local function makeState(opts)
         RunAsAdmin = function() return true end,
         DiskFreeSpace = function() return 10 * 1024 * 1024 * 1024 end,
         DuiText = function() return true end,
-        DuiVisible = function() return false end,
-        DuiEnable = function() return true end,
+        DuiVisible = function(ctrl, visible)
+            if visible == nil then return state.uiVisible[ctrl] == true end
+            state.uiVisible[ctrl] = visible
+            return true
+        end,
+        DuiEnable = function(ctrl, enabled)
+            state.uiEnabled[ctrl] = enabled
+            return true
+        end,
         DuiWindowPos = function() return true end,
         DuiSetBkImage = function() return true end,
         DuiProgress = function(ctrl, pct, text)
@@ -238,6 +248,12 @@ local function makeState(opts)
         end,
         FilePathListDirs = function(path)
             return state.dirSubdirs[norm(path)] or {}
+        end,
+        FileReadText = function(path)
+            for k, v in pairs(state.fileText) do
+                if norm(k) == norm(path) then return v, 0 end
+            end
+            return nil, 2
         end,
         FilePathCreateShortCut = function(lnk, target, workdir, desc)
             table.insert(state.shortcuts, {lnk = lnk, target = target, workdir = workdir, desc = desc})
@@ -413,31 +429,62 @@ for _, spec in ipairs({
 end
 
 ----------------------------------------------------------------------------------------------------
--- 3b. R1-02: Coexisting TaijiMPC6 skipping WinPy313 fails closed if pykeelhost is missing or
---     legacy pyhostvm still exists (prevents ModuleNotFoundError in start_tjmpc5.py)
+-- 3b. R2-01 + R2-02: Coexisting TaijiMPC6 skipping WinPy313 fails closed BEFORE KillProcesses or
+--     locking the UI when pykeelhost is missing; coexisting pyhostvm alongside pykeelhost is allowed
 ----------------------------------------------------------------------------------------------------
 do
+    -- Non-silent install with running legacy HostVM + running HostVM5: must NOT stop HostVM5 or
+    -- disable closebtn / hide starinstallbtn when pykeelhost is missing!
     local env, state = loadScript(INSTALL_SCRIPT, {
-        args = {s = true},
         files = {
             "C:\\TaijiControl",
             "C:\\TaijiControl\\WinPy313",
+            "C:\\TaijiControl\\HostVM5\\HostVM.exe",
         },
         registry = {
             ["SYSTEM\\CurrentControlSet\\Services\\HostVM"] = {
                 ImagePath = "\"C:\\TaijiControl\\HostVM\\HostVM.exe\" daemon HostVM",
             },
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+                ImagePath = "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" daemon HostVM5",
+            },
         },
-        services = {HostVM = "running"},
+        services = {HostVM = "running", HostVM5 = "running"},
     })
-    assert(env.StartSetup() == false, "must fail closed when skipped WinPy313 lacks pykeelhost")
-    assert(#state.unzipCalls == 0, "must abort before extraction")
+    assert(env.StartSetup() == false, "R2-01: must fail closed when skipped WinPy313 lacks pykeelhost")
+    assert(#state.unzipCalls == 0, "R2-01: must abort before extraction")
+    assert(#state.executed == 0, "R2-01: must NOT stop HostVM5 before pykeelhost preflight")
+    assert(#state.stoppedAtPath == 0 and #state.killed == 0, "R2-01: must NOT kill any process before preflight")
+    assert(state.uiEnabled["closebtn"] ~= false, "R2-01: close button must stay enabled")
+    assert(state.uiVisible["starinstallbtn"] ~= false, "R2-01: install button must not be hidden")
     assert(state.errorHint and state.errorHint:find("pykeelhost", 1, true))
-    assert(state.setupFailed and state.setupFailed:find("pykeelhost", 1, true))
     count = count + 1
 
-    local env2, state2 = loadScript(INSTALL_SCRIPT, {
+    -- Silent mode also calls SetupFailed and does not stop HostVM5.
+    local envSilent, stateSilent = loadScript(INSTALL_SCRIPT, {
         args = {s = true},
+        files = {
+            "C:\\TaijiControl",
+            "C:\\TaijiControl\\WinPy313",
+            "C:\\TaijiControl\\HostVM5\\HostVM.exe",
+        },
+        registry = {
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM"] = {
+                ImagePath = "\"C:\\TaijiControl\\HostVM\\HostVM.exe\" daemon HostVM",
+            },
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+                ImagePath = "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" daemon HostVM5",
+            },
+        },
+        services = {HostVM = "running", HostVM5 = "running"},
+    })
+    assert(envSilent.StartSetup() == false)
+    assert(#stateSilent.executed == 0 and #stateSilent.stoppedAtPath == 0)
+    assert(stateSilent.setupFailed and stateSilent.setupFailed:find("pykeelhost", 1, true))
+    count = count + 1
+
+    -- R2-02: Coexisting pyhostvm alongside pykeelhost in shared WinPy313 MUST succeed!
+    local env2, state2 = loadScript(INSTALL_SCRIPT, {
         files = {
             "C:\\TaijiControl",
             "C:\\TaijiControl\\WinPy313",
@@ -451,8 +498,9 @@ do
         },
         services = {KeelHost = "running"},
     })
-    assert(env2.StartSetup() == false, "must fail closed when skipped WinPy313 still has pyhostvm")
-    assert(#state2.unzipCalls == 0)
+    env2.StartSetup()
+    assert(#state2.unzipCalls == 1, "R2-02: pykeelhost + coexisting pyhostvm must proceed")
+    assert(listContains(state2.unzipCalls[1].skip, "WinPy313"))
     count = count + 1
 end
 
@@ -662,6 +710,8 @@ do
             "C:\\TaijiControl\\HostVM5\\modules\\TaijiMPC",
             "C:\\TaijiControl\\HostVM5\\modules\\TaijiMPC\\kh_taijimpc.dll",
             "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm",
+            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm-1.2.3.dist-info",
+            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm.pth",
         },
         dirFiles = {
             ["C:\\TaijiControl\\HostVM5"] = {
@@ -669,9 +719,11 @@ do
                 "concrt140.dll", "vcomp140.dll", "KeelHost.exe", "zcepy.dll",
             },
             ["C:\\TaijiControl\\HostVM5\\hostvm.d"] = {"100-site.xml"},
+            ["C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages"] = {"pyhostvm.pth"},
         },
         dirSubdirs = {
             ["C:\\TaijiControl\\HostVM5\\modules"] = {"py", "TaijiMPC"},
+            ["C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages"] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
         },
         registry = {
             ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
@@ -729,7 +781,11 @@ do
     end
     assert(state.files[norm("C:\\TaijiControl\\HostVM5\\modules\\py")] == true, "must keep modules\\py")
     assert(not state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm")],
-           "R1-02: must remove legacy WinPy313 pyhostvm")
+           "R2-02: must remove legacy WinPy313 pyhostvm when no legacy consumer remains")
+    assert(not state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm-1.2.3.dist-info")],
+           "R2-02: must remove legacy pyhostvm dist-info metadata together with pyhostvm")
+    assert(not state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm.pth")],
+           "R2-02: must remove legacy pyhostvm.pth together with pyhostvm")
 
     -- R1-06: In-place sc.exe config + start (no service remove/install).
     local configuredInPlace, removedNew, installedNew, startedNew = false, false, false, false
@@ -831,6 +887,45 @@ do
     for _, e in ipairs(state.executed) do
         assert(not e.cmd:find("service start HostVM5", 1, true), "must not start service after failed reconfigure")
     end
+    count = count + 1
+end
+
+----------------------------------------------------------------------------------------------------
+-- 8f. Install: R2-02 — MPC5 upgrading WinPy313 while an un-upgraded TaijiMPC6 HostVM exists MUST
+--     preserve pyhostvm & its dist-info in shared WinPy313 so legacy TaijiMPC6 does not break
+----------------------------------------------------------------------------------------------------
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {
+            "C:\\TaijiControl",
+            "C:\\TaijiControl\\HostVM\\HostVM.exe",
+            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
+            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm",
+            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm-1.2.3.dist-info",
+        },
+        dirSubdirs = {
+            ["C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages"] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
+        },
+        registry = {
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM"] = {
+                ImagePath = "\"C:\\TaijiControl\\HostVM\\HostVM.exe\" daemon HostVM",
+            },
+            ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
+                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+            },
+            ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
+                DrvPkgVersion = "10.33",
+            },
+        },
+        services = {HostVM = "stopped"},
+    })
+    env.StartSetup()
+    assert(env.PostSetup() ~= false)
+    assert(state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm")] == true,
+           "R2-02: must preserve pyhostvm when un-upgraded TaijiMPC6 HostVM exists")
+    assert(state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm-1.2.3.dist-info")] == true,
+           "R2-02: must preserve pyhostvm dist-info when un-upgraded TaijiMPC6 HostVM exists")
     count = count + 1
 end
 

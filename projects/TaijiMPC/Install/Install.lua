@@ -35,7 +35,7 @@ local _strResourceCN = {
 	HOSTVM5_CONFIG_FAILED = "无法迁移或生成 HostVM5 配置文件: ",
 	HOSTVM5_STALE_FAILED = "无法删除旧版本留下的 HostVM5 文件: ",
 	HOSTVM5_SERVICE_FAILED = "HostVM5 服务配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
-	WINPY_MISSING_PYKEELHOST = "检测到 TaijiMPC6 宿主或数据采集服务正在运行而跳过 WinPy313，但当前 WinPy313 缺少 pykeelhost（或仍残留旧版 pyhostvm），无法启动 HostVM5。请先升级 TaijiMPC6 的 WinPy313，或停止相关服务后重试",
+	WINPY_MISSING_PYKEELHOST = "检测到 TaijiMPC6 宿主或数据采集服务正在运行而跳过 WinPy313，但当前 WinPy313 缺少 pykeelhost，无法启动 HostVM5。请先升级 TaijiMPC6 的 WinPy313，或停止相关服务后重试",
 	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 HostVM5 无法启动。请重启计算机后以管理员身份运行 %s",
 	VC_RUNTIME_NONE = "未安装",
 }
@@ -51,7 +51,7 @@ local _strResourceEN = {
 	HOSTVM5_CONFIG_FAILED = "Failed to migrate or create the HostVM5 config: ",
 	HOSTVM5_STALE_FAILED = "Failed to delete a legacy HostVM5 file: ",
 	HOSTVM5_SERVICE_FAILED = "HostVM5 service configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
-	WINPY_MISSING_PYKEELHOST = "Skipped WinPy313 because TaijiMPC6 host or TaiJiDataCollector is running, but the installed WinPy313 lacks pykeelhost (or still contains legacy pyhostvm). Upgrade TaijiMPC6 WinPy313 or stop those services and retry",
+	WINPY_MISSING_PYKEELHOST = "Skipped WinPy313 because TaijiMPC6 host or TaiJiDataCollector is running, but the installed WinPy313 lacks pykeelhost. Upgrade TaijiMPC6 WinPy313 or stop those services and retry",
 	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and HostVM5 need %s or newer to start. Restart the computer and run %s as administrator",
 	VC_RUNTIME_NONE = "not installed",
 }
@@ -323,19 +323,44 @@ function StartSetup()
 	installx.LogPrint("Require Admin Promote ...")
     isAdmin = installx.RunAsAdmin()
 
-    KillProcesses()
+	-- Preflight shared WinPy313 BEFORE stopping any running HostVM5/MPC5 processes or locking the
+	-- UI: if a coexisting TaijiMPC6 / DataCollector service forces us to skip WinPy313.7z, the
+	-- existing WinPy313 MUST already contain pykeelhost (coexisting legacy pyhostvm is tolerated).
+	local _dirTaiJiDataSvc = _dirCompany .. "\\TaiJiDataSvc"
+	local hostvm6Running = IsTaijiMPC6HostVMRunning()
+	local dataCollectorRunning = ServiceActiveUnderDir("TaiJiDataCollector", "TaiJiDataClient")
+	local pySimRunning = ServiceActiveUnderDir("TaiJiOPCSim", "TaiJiPYSim")
+	local _dirWinPy313 = _dirCompany .. "\\WinPy313"
+	local _dirCommon = _dirCompany .. "\\Common"
+	local _dirDataClient = _dirCompany .. "\\TaiJiDataClient"
+	local _dirPYSim = _dirCompany .. "\\TaiJiPYSim"
+	local skipWinPy313 = (hostvm6Running or dataCollectorRunning) and installx.FilePathExists(_dirWinPy313)
+	if skipWinPy313 then
+		local pykeelhostEntry = _dirCompany .. "\\WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py"
+		if not installx.FilePathExists(pykeelhostEntry) then
+			local msg = _strResource.WINPY_MISSING_PYKEELHOST
+			installx.LogPrint(msg)
+			ErrorHint(msg)
+			if installx.SysGetArg and installx.SysGetArg("s") then
+				installx.SetupFailed(msg)
+			end
+			return false
+		end
+	end
 
 	installx.LogPrint("CheckDiskSpace ...")
     if ( not CheckDiskSpace() ) then 
-        return
+        return false
     end
+
+    KillProcesses()
 
 	installx.LogPrint("Check Exists " .. _dirCompany .. " ...")
 	if not installx.FilePathExists(_dirCompany) then
 		installx.LogPrint("Makedir " .. _dirCompany .. " ...")
 		if (not installx.FilePathMkdir(_dirCompany)) then
 			ErrorHint(_strResource.MKDIR_FAILED .. _dirCompany)
-			return
+			return false
 		end
 	end
 
@@ -348,32 +373,7 @@ function StartSetup()
     installx.DuiVisible("sureportlayout", false)
     installx.DuiVisible("installprogress", true)
 
-	local _dirTaiJiDataSvc = _dirCompany .. "\\TaiJiDataSvc"
 	_installTaiJiDataSvc = not installx.FilePathExists(_dirTaiJiDataSvc)
-
-	local hostvm6Running = IsTaijiMPC6HostVMRunning()
-	local dataCollectorRunning = ServiceActiveUnderDir("TaiJiDataCollector", "TaiJiDataClient")
-	local pySimRunning = ServiceActiveUnderDir("TaiJiOPCSim", "TaiJiPYSim")
-	local _dirWinPy313 = _dirCompany .. "\\WinPy313"
-	local _dirCommon = _dirCompany .. "\\Common"
-	local _dirDataClient = _dirCompany .. "\\TaiJiDataClient"
-	local _dirPYSim = _dirCompany .. "\\TaiJiPYSim"
-	local skipWinPy313 = (hostvm6Running or dataCollectorRunning) and installx.FilePathExists(_dirWinPy313)
-	if skipWinPy313 then
-		-- HostVM5\start_tjmpc5.py requires pykeelhost (and no legacy pyhostvm conflict).
-		-- Fail closed before extraction if we cannot upgrade WinPy313 and the existing one lacks it.
-		local pykeelhostEntry = _dirCompany .. "\\WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py"
-		local legacyPyhostvm = _dirCompany .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm"
-		if not installx.FilePathExists(pykeelhostEntry) or installx.FilePathExists(legacyPyhostvm) then
-			local msg = _strResource.WINPY_MISSING_PYKEELHOST
-			installx.LogPrint(msg)
-			ErrorHint(msg)
-			if installx.SysGetArg and installx.SysGetArg("s") then
-				installx.SetupFailed(msg)
-			end
-			return false
-		end
-	end
 	local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
 	local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
 	local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
@@ -675,6 +675,101 @@ local function IsAppLocalVcCrtDll(name)
         or low == "vccorlib140.dll"
 end
 
+-- Returns true (and reason) when another un-upgraded product or Python script under _dirCompany
+-- still requires the legacy `pyhostvm` package in shared WinPy313.
+local function HasLegacyPyHostVMConsumer()
+    local legacyMpc6Dir = _dirCompany .. "\\HostVM"
+    local legacyMpc6Exe = legacyMpc6Dir .. "\\HostVM.exe"
+    if installx.FilePathExists(legacyMpc6Exe) then
+        return true, "un-upgraded TaijiMPC6 binary " .. legacyMpc6Exe
+    end
+    local hostvmSvcExe = ServiceExecutable("HostVM")
+    if hostvmSvcExe ~= nil and IsUnderDir(hostvmSvcExe, legacyMpc6Dir) then
+        return true, "un-upgraded TaijiMPC6 service HostVM -> " .. hostvmSvcExe
+    end
+    if installx.FileReadText then
+        for _, dir in ipairs({_dirCompany .. "\\KeelHost", _dirCompany .. "\\HostVM5"}) do
+            if installx.FilePathExists(dir) then
+                local files = installx.FilePathListFiles(dir)
+                if files then
+                    table.sort(files)
+                    for _, name in ipairs(files) do
+                        if name:lower():match("%.py$") then
+                            local p = dir .. "\\" .. name
+                            local body = installx.FileReadText(p)
+                            if type(body) == "string" and body:lower():find("pyhostvm", 1, true) then
+                                return true, "script " .. p .. " still imports pyhostvm"
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false, nil
+end
+
+-- Removes legacy pyhostvm package and metadata (pyhostvm/, pyhostvm*.dist-info, pyhostvm*.egg-info,
+-- pyhostvm.py, pyhostvm*.pth, pyhostvm*.egg-link) from shared WinPy313 site-packages ONLY when no
+-- coexisting un-upgraded product or script still needs pyhostvm.
+local function CleanupLegacyPyHostVMInSitePackages()
+    local sitePkgs = _dirCompany .. "\\WinPy313\\python\\Lib\\site-packages"
+    local targets, seen = {}, {}
+    local function addTarget(path)
+        local key = NormalizePath(path):lower()
+        if not seen[key] and installx.FilePathExists(path) then
+            seen[key] = true
+            table.insert(targets, path)
+        end
+    end
+    addTarget(sitePkgs .. "\\pyhostvm")
+    addTarget(sitePkgs .. "\\pyhostvm.py")
+    if installx.FilePathListDirs then
+        local dirs = installx.FilePathListDirs(sitePkgs)
+        if dirs then
+            table.sort(dirs)
+            for _, name in ipairs(dirs) do
+                local lower = name:lower()
+                if lower == "pyhostvm"
+                   or lower:match("^pyhostvm[%._%-].*%.dist%-info$")
+                   or lower:match("^pyhostvm[%._%-].*%.egg%-info$") then
+                    addTarget(sitePkgs .. "\\" .. name)
+                end
+            end
+        end
+    end
+    if installx.FilePathListFiles then
+        local files = installx.FilePathListFiles(sitePkgs)
+        if files then
+            table.sort(files)
+            for _, name in ipairs(files) do
+                local lower = name:lower()
+                if lower == "pyhostvm.py"
+                   or lower:match("^pyhostvm.*%.pth$")
+                   or lower:match("^pyhostvm.*%.egg%-link$") then
+                    addTarget(sitePkgs .. "\\" .. name)
+                end
+            end
+        end
+    end
+    if #targets == 0 then
+        return true
+    end
+    local keep, reason = HasLegacyPyHostVMConsumer()
+    if keep then
+        installx.LogPrint("Keep legacy pyhostvm in shared WinPy313 (coexistence): " .. tostring(reason))
+        return true
+    end
+    for _, path in ipairs(targets) do
+        if not installx.FilePathDelete(path) then
+            ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. path)
+            return false
+        end
+        installx.LogPrint("Removed legacy pyhostvm entry from WinPy313: " .. path)
+    end
+    return true
+end
+
 -- Prepares HostVM5\ for KeelHost.exe:
 --   1. Ensures HostVM5\keelhost.xml exists (Win32.7z ships it as product config; seeds from
 --      keelhost.default.xml if absent).
@@ -815,15 +910,10 @@ function PrepareHostVM5Config()
         end
     end
 
-    -- Clean leftover pyhostvm when this run upgraded WinPy313.
+    -- Clean leftover pyhostvm only when this run upgraded WinPy313 and no legacy consumer remains.
     if _installWinPy313 then
-        local legacyPyhostvm = _dirCompany .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm"
-        if installx.FilePathExists(legacyPyhostvm) then
-            if not installx.FilePathDelete(legacyPyhostvm) then
-                ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. legacyPyhostvm)
-                return false
-            end
-            installx.LogPrint("Removed legacy pyhostvm from WinPy313: " .. legacyPyhostvm)
+        if not CleanupLegacyPyHostVMInSitePackages() then
+            return false
         end
     end
 

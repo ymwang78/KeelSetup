@@ -4,6 +4,7 @@
 #pragma comment(lib, "Wininet.lib")
 #include "Utility/TypeConvertUtil.h"
 #include "LuaExtention.h"
+#include "FileTextIO.h"
 #include "HostVMConfig.h"
 #include "RegistryValue.h"
 #include "FileSecurity.h"
@@ -814,67 +815,32 @@ static int l_FilePathMove(lua_State* L)
 }
 
 // Reads a UTF-8 text file (up to 4 MiB) using Win32 wide APIs so non-ASCII paths work reliably.
+// Returns content on success, or nil, win32Error on failure.
 static int l_FileReadText(lua_State* L)
 {
     std::wstring path = Utf82Unicode(luaL_checkstring(L, 1));
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
+    std::string content;
+    DWORD error = ERROR_SUCCESS;
+    if (!installx_io::readFileTextUtf8(path, content, error)) {
         lua_pushnil(L);
-        return 1;
+        lua_pushinteger(L, error);
+        return 2;
     }
-    LARGE_INTEGER size = {};
-    constexpr LONGLONG kMaxBytes = 4 * 1024 * 1024;
-    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > kMaxBytes) {
-        CloseHandle(file);
-        lua_pushnil(L);
-        return 1;
-    }
-    std::string content(static_cast<size_t>(size.QuadPart), '\0');
-    size_t offset = 0;
-    while (offset < content.size()) {
-        DWORD chunk = 0;
-        if (!ReadFile(file, &content[offset], static_cast<DWORD>(content.size() - offset), &chunk, nullptr)) {
-            CloseHandle(file);
-            lua_pushnil(L);
-            return 1;
-        }
-        if (chunk == 0) break;
-        offset += chunk;
-    }
-    CloseHandle(file);
-    lua_pushlstring(L, content.data(), offset);
+    lua_pushlstring(L, content.data(), content.size());
     return 1;
 }
 
-// Writes UTF-8 text to a file using Win32 wide APIs.
+// Atomically writes UTF-8 text to a file (same-directory temp file + FlushFileBuffers +
+// MoveFileExW replace). Returns true, 0 on success, or false, win32Error on failure.
 static int l_FileWriteText(lua_State* L)
 {
     std::wstring path = Utf82Unicode(luaL_checkstring(L, 1));
     size_t length = 0;
     const char* data = luaL_checklstring(L, 2, &length);
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        lua_pushboolean(L, false);
-        lua_pushinteger(L, GetLastError());
-        return 2;
-    }
-    size_t offset = 0;
-    while (offset < length) {
-        DWORD written = 0;
-        if (!WriteFile(file, data + offset, static_cast<DWORD>(length - offset), &written, nullptr)) {
-            DWORD error = GetLastError();
-            CloseHandle(file);
-            lua_pushboolean(L, false);
-            lua_pushinteger(L, error);
-            return 2;
-        }
-        offset += written;
-    }
-    CloseHandle(file);
-    lua_pushboolean(L, true);
-    lua_pushinteger(L, ERROR_SUCCESS);
+    DWORD error = ERROR_SUCCESS;
+    bool ok = installx_io::writeFileTextAtomic(path, data, length, error);
+    lua_pushboolean(L, ok);
+    lua_pushinteger(L, error);
     return 2;
 }
 
@@ -1511,7 +1477,8 @@ static bool SetSysEnvironmentVariable(const wchar_t* name, const wchar_t* value)
         return false;
     }
 
-    if (RegSetValueEx(hKey, name, 0, REG_SZ, (const BYTE*)value, sizeof(wchar_t) * (wcslen(value) + 1)) != ERROR_SUCCESS) {
+    if (RegSetValueEx(hKey, name, 0, REG_SZ, (const BYTE*)value,
+                      static_cast<DWORD>(sizeof(wchar_t) * (wcslen(value) + 1))) != ERROR_SUCCESS) {
         RegCloseKey(hKey);
         return false;
     }

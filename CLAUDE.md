@@ -87,8 +87,8 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 | `FilePathMove(src, dst)` | Move/rename a file or directory without following symlinks (returns `ok, win32Error`) |
 | `FilePathListFiles(dir)` | List immediate file names in `dir` (excluding subdirectories) |
 | `FilePathListDirs(dir)` | List immediate subdirectory names in `dir` |
-| `FileReadText(path)` | Read a UTF-8 text file (at most 1 MiB) into a string, or `nil, win32Error` |
-| `FileWriteText(path, content)` | Atomically write a UTF-8 text file (temp file + replace), or `false, win32Error` |
+| `FileReadText(path)` | Read a UTF-8 text file (at most 4 MiB) into a string, or `nil, win32Error` (`ERROR_FILE_TOO_LARGE` when over limit) |
+| `FileWriteText(path, content)` | Atomically write a UTF-8 text file (same-directory temp file + `FlushFileBuffers` + `MoveFileExW` replace), returning `true, 0` or `false, win32Error` |
 | `HostVMSubvmNames(path, isFragment)` | List active `<subvm_info vmname="..."/>` names (ignores XML comments), or `nil` |
 | `HostVMPyVmPaths(path, isFragment)` | List active `<subvm_info vmtype="py" vmpath="..."/>` values (ignores XML comments), or `nil` |
 | `HostVMInfoAttribute(path, name[, element])` | An attribute of `keelhost.xml`/`hostvm.xml`'s `hostvm_info` (or specified `element`, e.g. `logcollector_info`) element as written there; `false` when the element lacks it, `nil` when the file cannot be read or is not a main config |
