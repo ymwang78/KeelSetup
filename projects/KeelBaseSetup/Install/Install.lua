@@ -2,7 +2,7 @@
 -- HRootKey, CSIDL, RunBatchFile, ErrorHint are provided by the framework base library.
 --
 -- KeelBase runs on Windows as a module of KeelHost, a LocalSystem Windows service. It gets a KeelHost
--- of its own, apart from the HostVM service other products (TaijiMPC6) install: its own copy of
+-- of its own, apart from the KeelHost/HostVM service other products (TaijiMPC6) install: its own copy of
 -- KeelHost and zce.dll, its own service (KeelBase) and ports (7820/7821), so that installing,
 -- upgrading or removing either never touches the other. Everything lives in the install path
 -- (default C:\KeelCon\KeelBase):
@@ -40,9 +40,12 @@ local UNINST_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Kee
 
 -- Files of the Host directory this setup reads or writes, relative to it.
 local HOST_EXE = "KeelHost.exe"
+local HOST_CONFIG = "keelhost.xml"
 local HOST_DEFAULT_CONFIG = "keelhost.default.xml"
-local HOST_CONFIGS = {"keelhost.xml", "hostvm.xml"}     -- main config: KeelHost refuses to start with both
-local FRAGMENT_DIRS = {"keelhost.d", "hostvm.d"}
+local FRAGMENT_DIR = "keelhost.d"
+local LEGACY_HOST_CONFIG = "hostvm.xml"
+local LEGACY_FRAGMENT_DIR = "hostvm.d"
+local LEGACY_HOST_FILES = {"HostVM.exe", "hostctrl.exe", "hostvm.xml", "hostvm.default.xml"}
 local KBASE_FRAGMENT = "keelhost.d\\020-kbase.xml"
 local KBASE_FRAGMENT_TEMPLATE = KBASE_FRAGMENT .. ".template"
 local KBASE_PORTS_TEMPLATE = "kbase_server.json.template"
@@ -975,58 +978,107 @@ local function InstallDefaultDatabasePorts(defaultConfig)
     return false
 end
 
--- The package ships Host\keelhost.default.xml but never keelhost.xml: once a main config exists it
+-- The package ships Host\keelhost.default.xml but never keelhost.xml: once keelhost.xml exists it
 -- belongs to the site (ports, threads, projects_dir), so an upgrade keeps it. KeelHost refuses to
--- start when keelhost.xml and the older hostvm.xml both exist, so neither is created next to the
--- other. Returns false after showing the error when a first install cannot get a main config.
+-- start when legacy hostvm.xml or hostvm.d exists in Host\, so any legacy hostvm.xml is migrated to
+-- keelhost.xml (if keelhost.xml is absent) and removed, along with any stale legacy binaries.
+-- Returns false after showing the error when a valid keelhost.xml cannot be ensured or a legacy
+-- file cannot be removed.
 function InstallHostConfig()
-    for _, name in ipairs(HOST_CONFIGS) do
-        local path = Join(_dirHost, name)
-        if installx.FilePathExists(path) then
-            installx.LogPrint("Keep existing KeelHost config: " .. path)
-            return true
+    local siteConfig = Join(_dirHost, HOST_CONFIG)
+    local legacyConfig = Join(_dirHost, LEGACY_HOST_CONFIG)
+    if installx.FilePathExists(siteConfig) then
+        installx.LogPrint("Keep existing KeelHost config: " .. siteConfig)
+    elseif installx.FilePathExists(legacyConfig) then
+        -- Migrate legacy hostvm.xml -> keelhost.xml before removing hostvm.xml.
+        if not installx.FilePathCopy(legacyConfig, siteConfig, true) then
+            ErrorHint(_strResource.HOST_CONFIG_FAILED .. siteConfig)
+            return false
+        end
+        installx.LogPrint("Migrated legacy HostVM config to " .. siteConfig)
+    else
+        local defaultConfig = Join(_dirHost, HOST_DEFAULT_CONFIG)
+        if not InstallDefaultDatabasePorts(defaultConfig) then
+            return false
+        end
+        -- true: fail if it exists, which also protects a config created after the check above.
+        if not installx.FilePathCopy(defaultConfig, siteConfig, true) then
+            ErrorHint(_strResource.HOST_CONFIG_FAILED .. siteConfig)
+            return false
+        end
+        installx.LogPrint("Created KeelHost config from " .. HOST_DEFAULT_CONFIG)
+    end
+    for _, name in ipairs(LEGACY_HOST_FILES) do
+        local legacyPath = Join(_dirHost, name)
+        if installx.FilePathExists(legacyPath) then
+            if not installx.FilePathDelete(legacyPath) then
+                ErrorHint(_strResource.HOST_CONFIG_FAILED .. legacyPath)
+                return false
+            end
+            installx.LogPrint("Removed legacy file from Host directory: " .. legacyPath)
         end
     end
-    local defaultConfig = Join(_dirHost, HOST_DEFAULT_CONFIG)
-    if not InstallDefaultDatabasePorts(defaultConfig) then
-        return false
-    end
-    local siteConfig = Join(_dirHost, HOST_CONFIGS[1])
-    -- true: fail if it exists, which also protects a config created after the check above.
-    if installx.FilePathCopy(defaultConfig, siteConfig, true) then
-        installx.LogPrint("Created KeelHost config from " .. HOST_DEFAULT_CONFIG)
-        return true
-    end
-    ErrorHint(_strResource.HOST_CONFIG_FAILED .. siteConfig)
-    return false
+    return true
 end
 
--- Subvm names declared in the main configs and in the XML fragments of keelhost.d\ and hostvm.d\
--- (KeelHost merges both). Returns nil and the file when one cannot be read: KeelHost would not
--- start with it either.
-function DeclaredSubvmNames()
-    local declared = {}
-    for _, name in ipairs(HOST_CONFIGS) do
-        local path = Join(_dirHost, name)
-        if installx.FilePathExists(path) then
-            local names = installx.HostVMSubvmNames(path, false)
-            if names == nil then return nil, path end
-            for _, vmname in ipairs(names) do declared[vmname] = path end
+-- Migrates any legacy *.xml fragments from Host\hostvm.d\ into Host\keelhost.d\ (without
+-- overwriting existing files) and deletes Host\hostvm.d\ so KeelHost.exe never refuses to start.
+local function MigrateLegacyFragments()
+    local legacyDir = Join(_dirHost, LEGACY_FRAGMENT_DIR)
+    if not installx.FilePathExists(legacyDir) then
+        return true
+    end
+    local files = installx.FilePathListFiles(legacyDir)
+    if files == nil then
+        ErrorHint(_strResource.FRAGMENT_FAILED .. legacyDir)
+        return false
+    end
+    table.sort(files)
+    local targetDir = Join(_dirHost, FRAGMENT_DIR)
+    for _, file in ipairs(files) do
+        if file:lower():match("%.xml$") then
+            local dst = Join(targetDir, file)
+            if not installx.FilePathExists(dst) then
+                local ok, copyError = installx.FilePathCopy(Join(legacyDir, file), dst, true)
+                if not ok and copyError ~= 80 and copyError ~= 183 then
+                    ErrorHint(_strResource.FRAGMENT_FAILED .. dst)
+                    return false
+                end
+                if ok then
+                    installx.LogPrint("Migrated legacy fragment: " .. dst)
+                end
+            end
         end
     end
-    for _, dir in ipairs(FRAGMENT_DIRS) do
-        local directory = Join(_dirHost, dir)
-        if installx.FilePathExists(directory) then
-            local files = installx.FilePathListFiles(directory)
-            if files == nil then return nil, directory end
-            table.sort(files)
-            for _, file in ipairs(files) do
-                if file:lower():match("%.xml$") then
-                    local path = Join(directory, file)
-                    local names = installx.HostVMSubvmNames(path, true)
-                    if names == nil then return nil, path end
-                    for _, vmname in ipairs(names) do declared[vmname] = path end
-                end
+    if not installx.FilePathDelete(legacyDir) then
+        ErrorHint(_strResource.FRAGMENT_FAILED .. legacyDir)
+        return false
+    end
+    installx.LogPrint("Removed legacy fragment directory: " .. legacyDir)
+    return true
+end
+
+-- Subvm names declared in keelhost.xml and in the XML fragments of keelhost.d\.
+-- Returns nil and the file when one cannot be read: KeelHost would not start with it either.
+function DeclaredSubvmNames()
+    local declared = {}
+    local mainConfig = Join(_dirHost, HOST_CONFIG)
+    if installx.FilePathExists(mainConfig) then
+        local names = installx.HostVMSubvmNames(mainConfig, false)
+        if names == nil then return nil, mainConfig end
+        for _, vmname in ipairs(names) do declared[vmname] = mainConfig end
+    end
+    local directory = Join(_dirHost, FRAGMENT_DIR)
+    if installx.FilePathExists(directory) then
+        local files = installx.FilePathListFiles(directory)
+        if files == nil then return nil, directory end
+        table.sort(files)
+        for _, file in ipairs(files) do
+            if file:lower():match("%.xml$") then
+                local path = Join(directory, file)
+                local names = installx.HostVMSubvmNames(path, true)
+                if names == nil then return nil, path end
+                for _, vmname in ipairs(names) do declared[vmname] = path end
             end
         end
     end
@@ -1040,6 +1092,9 @@ end
 -- some of them declared is a conflict this setup cannot resolve. Returns false after showing the
 -- error.
 function InstallKeelBaseFragment()
+    if not MigrateLegacyFragments() then
+        return false
+    end
     local fragment = Join(_dirHost, KBASE_FRAGMENT)
     local template = Join(_dirHost, KBASE_FRAGMENT_TEMPLATE)
     if installx.FilePathExists(fragment) then
@@ -1302,6 +1357,10 @@ function PostSetup()
 	Progress(98)
     if server then
         if not ServiceExists(_serviceName) then
+            HostCommand("service install " .. _serviceName, 60)
+        elseif not SamePath(ServiceExecutable(_serviceName), Join(_dirHost, HOST_EXE)) then
+            -- Owned service still registered to legacy Host\HostVM.exe: re-register to KeelHost.exe.
+            HostCommand("service remove " .. _serviceName, 60)
             HostCommand("service install " .. _serviceName, 60)
         end
         HostCommand("service start " .. _serviceName, 120)

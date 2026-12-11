@@ -133,8 +133,13 @@ local function serviceRunning(name)
 end
 
 local function hostCommand(args, waitSec)
-    installx.LogPrint("KeelHost.exe " .. args)
-    installx.ProcessExecute("\"" .. Join(_dirHost, "KeelHost.exe") .. "\" " .. args, true, waitSec)
+    local keelhost = Join(_dirHost, "KeelHost.exe")
+    local legacy = Join(_dirHost, "HostVM.exe")
+    local exe = installx.FilePathExists(keelhost) and keelhost
+        or (installx.FilePathExists(legacy) and legacy)
+        or keelhost
+    installx.LogPrint(exe .. " " .. args)
+    installx.ProcessExecute("\"" .. exe .. "\" " .. args, true, waitSec)
 end
 
 function OnInitialize()

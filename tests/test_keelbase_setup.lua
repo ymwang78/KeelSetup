@@ -403,9 +403,9 @@ check(commandAt("service install KeelBase2") and commandAt("service start KeelBa
 check(commandAt("service stop") == nil, "the other KeelBase service untouched")
 check(getReg(PRODUCT_KEY, "ServiceName") == "KeelBase2", "service name recorded")
 
--- First install next to TaijiMPC6's HostVM service, which this setup does not care about:
+-- First install next to TaijiMPC6's KeelHost/HostVM service, which this setup does not care about:
 -- KeelBase's own service is created, then started; config seeded, fragment created.
-install({services = {HostVM = {"running", ROOT .. "\\HostVM\\HostVM.exe"}}})
+install({services = {KeelHost = {"running", ROOT .. "\\KeelHost\\KeelHost.exe"}}})
 check(runSetup() == true, "first install completes")
 check(ui.text["starusebtn"] == nil, "finish button uses the artwork without a text overlay")
 OnButtonClick("starusebtn")
@@ -413,7 +413,7 @@ check(commandAt('exec "' .. INSTALL .. '\\Deck\\KeelDeck.exe"'), "finish button 
 local installAt, startAt = commandAt("service install KeelBase"), commandAt("service start KeelBase")
 check(installAt and startAt and installAt < startAt, "service installed, then started")
 check(commandAt(HOST .. "\\KeelHost.exe\" service install KeelBase"), "service runs KeelBase's own KeelHost")
-check(commandAt("HostVM") == nil, "nothing of TaijiMPC6's HostVM touched")
+check(commandAt("KeelHost\\KeelHost.exe") == nil, "nothing of TaijiMPC6's KeelHost touched")
 check(commandAt("copy " .. HOST .. "\\keelhost.default.xml -> " .. HOST .. "\\keelhost.xml"), "keelhost.xml seeded")
 check(commandAt("copy " .. HOST .. "\\keelhost.d\\020-kbase.xml.template -> " .. HOST .. "\\keelhost.d\\020-kbase.xml"),
       "instance fragment created")
@@ -534,10 +534,31 @@ check(runSetup() == true and sleptMs - before >= 5000, "a service that stays up 
 ----------------------------------------------------------------------------------------------------
 -- KeelHost config and the instance fragment
 
--- hostvm.xml is a main config too: no keelhost.xml next to it (KeelHost refuses both).
+-- Legacy Host\hostvm.xml (and Host\hostvm.d\*.xml) are migrated to keelhost.xml / keelhost.d\ and
+-- removed so KeelHost.exe never refuses to start.
 install()
 addFile(HOST .. "\\hostvm.xml")
-check(runSetup() == true and commandAt("keelhost.xml") == nil, "hostvm.xml kept, no keelhost.xml")
+addFile(HOST .. "\\HostVM.exe")
+addFile(HOST .. "\\hostvm.d\\010-site.xml")
+check(runSetup() == true, "legacy hostvm.xml and hostvm.d migrated cleanly")
+check(commandAt("copy " .. HOST .. "\\hostvm.xml -> " .. HOST .. "\\keelhost.xml"), "hostvm.xml migrated to keelhost.xml")
+check(commandAt("copy " .. HOST .. "\\hostvm.d\\010-site.xml -> " .. HOST .. "\\keelhost.d\\010-site.xml"),
+      "hostvm.d fragment migrated to keelhost.d")
+check(not exists(HOST .. "\\hostvm.xml") and not exists(HOST .. "\\HostVM.exe") and not exists(HOST .. "\\hostvm.d"),
+      "legacy hostvm.xml, HostVM.exe, and hostvm.d removed")
+-- When keelhost.xml already exists alongside a stray legacy hostvm.xml, keelhost.xml is kept and hostvm.xml is removed.
+install()
+addFile(HOST .. "\\keelhost.xml")
+addFile(HOST .. "\\hostvm.xml")
+check(runSetup() == true and commandAt("copy " .. HOST .. "\\hostvm.xml") == nil and not exists(HOST .. "\\hostvm.xml"),
+      "existing keelhost.xml kept and stray hostvm.xml removed")
+-- Legacy service pointing to Host\HostVM.exe is re-registered to Host\KeelHost.exe on upgrade.
+install({installed = {"Common.Runtime", "KeelBase.Server"}, recorded = {"Common.Runtime", "KeelBase.Server"},
+         services = {KeelBase = {"running", HOST .. "\\HostVM.exe"}}})
+addFile(HOST .. "\\keelhost.xml")
+addFile(HOST .. "\\keelhost.d\\020-kbase.xml")
+check(runSetup() == true and commandAt("service remove KeelBase") and commandAt("service install KeelBase")
+      and commandAt("service start KeelBase"), "legacy HostVM.exe service re-registered to KeelHost.exe")
 -- The site declared kbase01 in keelhost.xml already: no fragment, no error.
 install()
 addFile(HOST .. "\\keelhost.xml")

@@ -42,10 +42,10 @@ inline bool readHostVMSubvmNames(const std::wstring& path, const wchar_t* expect
     return result == S_FALSE && foundRoot;
 }
 
-// An attribute of the hostvm_info element of a main config (hostvm.xml), such as projects_dir.
-// Returns false when the file cannot be read or is not a main config; otherwise found tells whether
-// the element has the attribute. Like readHostVMSubvmNames, only a direct child counts, and a
-// commented-out hostvm_info does not.
+// An attribute of the hostvm_info element of a main config (keelhost.xml, or legacy hostvm.xml),
+// such as projects_dir. Returns false when the file cannot be read or is not a main config;
+// otherwise found tells whether the element has the attribute. Like readHostVMSubvmNames, only a
+// direct child counts, and a commented-out hostvm_info does not.
 inline bool readHostVMInfoAttribute(const std::wstring& path, const wchar_t* name, std::wstring& value,
                                     bool& found)
 {

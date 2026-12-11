@@ -32,7 +32,9 @@ local _strResourceCN = {
 	SPACE_HINT = "系统空间不足，需要500M以上空间，请另外选择安装位置",
 	MKDIR_FAILED = "创建目录失败: ",
 	LOADING = "正在加载",
-	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 HostVM 无法启动。请重启计算机后以管理员身份运行 %s",
+	HOSTVM5_CONFIG_FAILED = "无法迁移或生成 HostVM5 配置文件: ",
+	HOSTVM5_STALE_FAILED = "无法删除旧版本留下的 HostVM5 文件: ",
+	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 HostVM5 无法启动。请重启计算机后以管理员身份运行 %s",
 	VC_RUNTIME_NONE = "未安装",
 }
 
@@ -44,7 +46,9 @@ local _strResourceEN = {
 	SPACE_HINT = "System space is not enough, need more than 500M, please choose another install path",
 	MKDIR_FAILED = "Make dir failed: ",
 	LOADING = "Loading",
-	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and HostVM need %s or newer to start. Restart the computer and run %s as administrator",
+	HOSTVM5_CONFIG_FAILED = "Failed to migrate or create the HostVM5 config: ",
+	HOSTVM5_STALE_FAILED = "Failed to delete a legacy HostVM5 file: ",
+	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and HostVM5 need %s or newer to start. Restart the computer and run %s as administrator",
 	VC_RUNTIME_NONE = "not installed",
 }
 
@@ -104,11 +108,23 @@ local function ServiceActiveUnderDir(serviceName, subdir)
     return state ~= nil and state ~= "stopped"
 end
 
--- True when TaijiMPC6's HostVM service points into <installPath>\HostVM\ and is not stopped.
--- Its processes hold files in WinPy313 and Common open, so StartSetup skips those directories
--- when they already exist instead of stopping HostVM.
+-- True when TaijiMPC6's host service (new "KeelHost" under KeelHost\, migrated legacy "HostVM"
+-- under KeelHost\, or un-migrated legacy "HostVM" under HostVM\) is not stopped. Its processes
+-- hold files in WinPy313 and Common open, so StartSetup skips those directories when they already
+-- exist instead of stopping TaijiMPC6's host.
 function IsTaijiMPC6HostVMRunning()
-    return ServiceActiveUnderDir("HostVM", "HostVM")
+    return ServiceActiveUnderDir("KeelHost", "KeelHost")
+        or ServiceActiveUnderDir("HostVM", "KeelHost")
+        or ServiceActiveUnderDir("HostVM", "HostVM")
+end
+
+-- True when the HostVM5 Windows service points to this install root's HostVM5\KeelHost.exe
+-- (current) or HostVM5\HostVM.exe (legacy pre-KeelHost MPC5 installation).
+function HostVM5ServiceIsOurs()
+    local exe = ServiceExecutable("HostVM5")
+    if exe == nil then return false end
+    return SamePath(exe, _dirCompany .. "\\HostVM5\\KeelHost.exe")
+        or SamePath(exe, _dirCompany .. "\\HostVM5\\HostVM.exe")
 end
 
 function ResetInstallPath(installPath)
@@ -256,15 +272,48 @@ function KillProcesses()
 	installx.LogPrint("Stop TaiJiMPC5 client: " .. _dirExeFullPath)
     installx.ProcessStopAtPath(_dirExeFullPath)
 
-	local hostvm5Exe = _dirCompany .. "\\HostVM5\\HostVM.exe"
-	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --stop HostVM5")
-	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service stop HostVM5")
-	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --uninstall HostVM5")
-	installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service remove HostVM5")
-	installx.LogPrint("Stop HostVM5 process: " .. hostvm5Exe)
-    installx.ProcessStopAtPath(hostvm5Exe)
+	local hostvm5Keel = _dirCompany .. "\\HostVM5\\KeelHost.exe"
+	local hostvm5Legacy = _dirCompany .. "\\HostVM5\\HostVM.exe"
+	local regExe = ServiceExecutable("HostVM5")
+	if regExe ~= nil then
+		if HostVM5ServiceIsOurs() then
+			local ctrlExe
+			if installx.FilePathExists(regExe) then
+				ctrlExe = regExe
+			elseif installx.FilePathExists(hostvm5Keel) then
+				ctrlExe = hostvm5Keel
+			elseif installx.FilePathExists(hostvm5Legacy) then
+				ctrlExe = hostvm5Legacy
+			end
+			if ctrlExe then
+				if SamePath(ctrlExe, hostvm5Legacy) then
+					installx.ProcessExecute("\"" .. ctrlExe .. "\" --stop HostVM5")
+				end
+				installx.ProcessExecute("\"" .. ctrlExe .. "\" service stop HostVM5")
+				if SamePath(ctrlExe, hostvm5Legacy) then
+					installx.ProcessExecute("\"" .. ctrlExe .. "\" --uninstall HostVM5")
+				end
+				installx.ProcessExecute("\"" .. ctrlExe .. "\" service remove HostVM5")
+			else
+				local state = installx.ServiceState("HostVM5")
+				if state ~= nil and state ~= "stopped" then
+					installx.ProcessExecute("net.exe stop HostVM5", true, 30)
+				end
+				installx.ProcessExecute("sc.exe delete HostVM5", true, 15)
+			end
+		else
+			installx.LogPrint("Skip HostVM5 service: belongs to another installation (" .. regExe .. ")")
+		end
+	end
 
-	installx.LogPrint("Leave TaijiMPC6 HostVM.exe running")
+	installx.LogPrint("Stop HostVM5 process: " .. hostvm5Keel)
+    installx.ProcessStopAtPath(hostvm5Keel)
+	if installx.FilePathExists(hostvm5Legacy) or (regExe ~= nil and SamePath(regExe, hostvm5Legacy)) then
+		installx.LogPrint("Stop legacy HostVM5 process: " .. hostvm5Legacy)
+		installx.ProcessStopAtPath(hostvm5Legacy)
+	end
+
+	installx.LogPrint("Leave TaijiMPC6 KeelHost/HostVM running")
 
 end
 
@@ -324,7 +373,7 @@ function StartSetup()
 	end
 	if skipCommon then
 		table.insert(skipPrefixes, "Common")
-		installx.LogPrint("Skip Common entries, HostVM service is running and directory already exists: " .. _dirCommon)
+		installx.LogPrint("Skip Common entries, TaijiMPC6 host service is running and directory already exists: " .. _dirCommon)
 	end
 	if skipDataClient then
 		table.insert(skipPrefixes, "TaiJiDataClient")
@@ -333,6 +382,13 @@ function StartSetup()
 	if skipPYSim then
 		table.insert(skipPrefixes, "TaiJiPYSim")
 		installx.LogPrint("Skip TaiJiPYSim entries, TaiJiOPCSim service is running: " .. _dirPYSim)
+	end
+	if installx.FilePathExists(_dirCompany .. "\\HostVM5\\keelhost.xml")
+		or installx.FilePathExists(_dirCompany .. "\\HostVM5\\hostvm.xml") then
+		-- Keep existing site keelhost.xml or give PostSetup a chance to migrate legacy hostvm.xml
+		-- before Win32.7z's bundled HostVM5\keelhost.xml overwrites it.
+		table.insert(skipPrefixes, "HostVM5\\keelhost.xml")
+		installx.LogPrint("Preserve existing/legacy HostVM5 config during extraction")
 	end
 	if _installTaiJiDataSvc then
 		installx.LogPrint("Include Resource ID " .. RES.SOFT3 .. " (TaiJiDataSvc.7z)...")
@@ -542,11 +598,95 @@ function InstallVcRuntime()
     return true
 end
 
+-- Prepares HostVM5\ for KeelHost.exe:
+--   1. When upgrading an older HostVM5 site (HostVM5\hostvm.xml exists and HostVM5\keelhost.xml
+--      does not), migrates hostvm.xml -> keelhost.xml to preserve site edits; if neither exists
+--      yet, seeds keelhost.xml from keelhost.default.xml when present.
+--   2. Migrates any *.xml fragments from HostVM5\hostvm.d\ into HostVM5\keelhost.d\ without
+--      overwriting existing files.
+--   3. Removes legacy HostVM5 binaries/configs (HostVM.exe, hostctrl.exe, hostvm.xml,
+--      hostvm.default.xml, hostvm.d) so KeelHost.exe never refuses to start.
+local HOSTVM5_LEGACY_ENTRIES = {
+    "HostVM.exe",
+    "hostctrl.exe",
+    "hostvm.xml",
+    "hostvm.default.xml",
+    "hostvm.d",
+}
+
+function PrepareHostVM5Config()
+    local dir = _dirCompany .. "\\HostVM5"
+    local siteConfig = dir .. "\\keelhost.xml"
+    local defaultConfig = dir .. "\\keelhost.default.xml"
+    local legacyConfig = dir .. "\\hostvm.xml"
+    local legacyFragmentDir = dir .. "\\hostvm.d"
+    local fragmentDir = dir .. "\\keelhost.d"
+
+    if not installx.FilePathExists(siteConfig) then
+        if installx.FilePathExists(legacyConfig) then
+            if not installx.FilePathCopy(legacyConfig, siteConfig, true) then
+                ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. siteConfig)
+                return false
+            end
+            installx.LogPrint("Migrated legacy HostVM5 config: " .. legacyConfig .. " -> " .. siteConfig)
+        elseif installx.FilePathExists(defaultConfig) then
+            if not installx.FilePathCopy(defaultConfig, siteConfig, true) then
+                ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. siteConfig)
+                return false
+            end
+            installx.LogPrint("Created HostVM5 config from " .. defaultConfig)
+        end
+    end
+
+    if installx.FilePathExists(legacyFragmentDir) then
+        local legacyFiles = installx.FilePathListFiles(legacyFragmentDir)
+        if legacyFiles == nil then
+            ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. legacyFragmentDir)
+            return false
+        end
+        table.sort(legacyFiles)
+        for _, name in ipairs(legacyFiles) do
+            if name:lower():match("%.xml$") then
+                if not installx.FilePathExists(fragmentDir) then
+                    installx.FilePathMkdir(fragmentDir)
+                end
+                local dst = fragmentDir .. "\\" .. name
+                if not installx.FilePathExists(dst) then
+                    local ok, copyErr = installx.FilePathCopy(legacyFragmentDir .. "\\" .. name, dst, true)
+                    if not ok and copyErr ~= 80 and copyErr ~= 183 then
+                        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. dst)
+                        return false
+                    end
+                    if ok then
+                        installx.LogPrint("Migrated legacy HostVM5 fragment: " .. dst)
+                    end
+                end
+            end
+        end
+    end
+
+    for _, entry in ipairs(HOSTVM5_LEGACY_ENTRIES) do
+        local path = dir .. "\\" .. entry
+        if installx.FilePathExists(path) then
+            if not installx.FilePathDelete(path) then
+                ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. path)
+                return false
+            end
+            installx.LogPrint("Removed legacy HostVM5 entry: " .. path)
+        end
+    end
+    return true
+end
+
 function PostSetup()
 
 	local percent = 94
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
     if not InstallVcRuntime() then
+        return false
+    end
+
+    if not PrepareHostVM5Config() then
         return false
     end
 
@@ -613,8 +753,20 @@ function PostSetup()
 
 	local percent = 98
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service install HostVM5")
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM5\\HostVM.exe\" service start HostVM5")
+	local hostvm5Exe = _dirCompany .. "\\HostVM5\\KeelHost.exe"
+	local regExe = ServiceExecutable("HostVM5")
+	if regExe == nil then
+		installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service install HostVM5")
+		installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service start HostVM5")
+	elseif HostVM5ServiceIsOurs() then
+		if not SamePath(regExe, hostvm5Exe) then
+			installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service remove HostVM5")
+			installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service install HostVM5")
+		end
+		installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service start HostVM5")
+	else
+		installx.LogPrint("Skip HostVM5 service registration: belongs to another installation (" .. regExe .. ")")
+	end
 
 	local percent = 99
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )

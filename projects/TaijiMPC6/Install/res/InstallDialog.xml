@@ -47,7 +47,7 @@
 						<Option name="item_Common_WinPy313" text="WinPy313" padding="22,0,0,0" disabledtextcolor="#FFAAAAAA"/>
 						<Control height="4"/>
 						<Option name="grp_TaijiMPC" text="TaijiMPC" font="1" height="20" textcolor="#FF333333"/>
-						<Option name="item_TaijiMPC_HostVM" text="HostVM" padding="22,0,0,0" disabledtextcolor="#FFAAAAAA"/>
+						<Option name="item_TaijiMPC_KeelHost" text="KeelHost" padding="22,0,0,0" disabledtextcolor="#FFAAAAAA"/>
 						<Option name="item_TaijiMPC_TaijiMPC6" text="TaijiMPC6" padding="22,0,0,0" disabledtextcolor="#FFAAAAAA"/>
 					</VerticalLayout>
 					<Control width="8"/>

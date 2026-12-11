@@ -5,7 +5,7 @@ KeelBase 的 Windows 安装程序（InstallXpress 框架：DuiLib 界面 + Lua �
 
 KeelBase 在 Windows 上作为 KeelHost 的模块运行：KeelHost 是 LocalSystem 的 Windows 服务，模块插件
 `kh_keelbase.dll` 由它的工作进程加载，KeelDeck 的 KeelBasePlugin 经 KeelHost 控制面管理实例。
-KeelBase 用**自己的一份 KeelHost**，与其他产品（TaijiMPC6）安装的 HostVM 服务完全分开：自己的
+KeelBase 用**自己的一份 KeelHost**，与其他产品（TaijiMPC6）安装的 KeelHost/HostVM 服务完全分开：自己的
 `KeelHost.exe` / `zce.dll`、自己的 Windows 服务（默认 `KeelBase`）、自己的端口，安装、升级、卸载
 互不影响。
 
@@ -65,7 +65,7 @@ KeelTrend 随客户端安装，可在「新建本地工程」中创建，使用 
 ## 安装做了什么
 
 1. 检查服务名对应的 Windows 服务：不存在，或者运行的就是 `<安装目录>\Host\KeelHost.exe` 才继续；
-   属于别处安装时拒绝，既不停也不接管它。其他产品的 HostVM 服务与此无关，不会被碰。
+   属于别处安装时拒绝，既不停也不接管它。其他产品的 KeelHost/HostVM 服务与此无关，不会被碰。
 2. 加固安装目录（`installx.FilePathSecure`）：C:\ 默认允许所有用户在下面建目录、建文件，继承下来
    谁都能往 `Host\keelhost.d\` 放片段、往 `Host\modules\` 放插件，被 KeelHost 以 SYSTEM 加载。所以：
    路径上或目录里有 junction / 符号链接、目录（或它的上级）的所有者不是 SYSTEM / Administrators /
@@ -78,7 +78,7 @@ KeelTrend 随客户端安装，可在「新建本地工程」中创建，使用 
 3. 选了 Server 且服务在运行：`KeelHost.exe service stop <服务>`（等到服务和工作进程都停下）。
    服务不删不重建，现场改过的登录账户、恢复选项都保留。
 4. 解压选中的组件包。
-5. Server：`keelhost.xml` 和 `hostvm.xml` 都不存在时，从 `keelhost.default.xml` 生成 `keelhost.xml`
+5. Server：`keelhost.xml` 不存在时（若有历史 `hostvm.xml` 先迁移并删除，防止新版 `KeelHost.exe` 拒载），从 `keelhost.default.xml` 生成 `keelhost.xml`
    （两者同时存在 KeelHost 拒绝启动）；`keelhost.d\020-kbase.xml` 不存在、且现场没在主配置或别的片段里
    声明模板里的 subvm 时从模板生成；只声明了一部分时报错中止。新建默认主配置时，如果 `Data\kbase01`
    下还没有 `kbase_server.json` 或旧版 `config.json`，写入 REST `7828` 和数据 `7829`。升级沿用现场配置。
@@ -120,7 +120,7 @@ UnInstall.exe /s                                               静默卸载
 
 ## 构建
 
-前提：KeelHost（`hosts/KeelHost/KeelHost.sln`，x64 Release，输出 `bin\x64\HostVM\`，含
+前提：KeelHost（`hosts/KeelHost/KeelHost.sln`，x64 Release，输出 `bin\x64\KeelHost\`，含
 KeelBase、KeelSim、KeelTrace 模块）和 KeelBase 工具（`modules/KeelBase/kbase.sln`，x64 Release）已编好。
 KeelTrace 应使用支持 `kbase_client.dll` 的版本。打包机需要 Visual Studio、7-Zip 和 Windows x64 Python 3.13。
 
@@ -232,7 +232,7 @@ lua tests/test_keelbase_setup.lua
 ```
 
 用桩替代 `installx.*`，覆盖默认选择与升级、安装目录和服务名及其命令行、服务归属检查、目录加固、停启服务的时机
-与启动后的观察、`keelhost.xml` / `hostvm.xml` 与实例片段、VC++ 运行库版本判断、注册表（不写共享根）和卸载。
+与启动后的观察、`keelhost.xml`（及历史 `hostvm.xml`/`hostvm.d` 迁移清理）与实例片段、VC++ 运行库版本判断、注册表（不写共享根）和卸载。
 框架部分（目录加固、不跟随链接的删除、注册表读写）见 `tests/test_file_security.cpp`、`tests/test_registry_value.cpp`（gtest，需要管理员权限运行）。
 
 ## 已知限制

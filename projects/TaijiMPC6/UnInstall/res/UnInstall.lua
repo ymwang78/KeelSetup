@@ -32,11 +32,22 @@ local _strResourceEN = {
 
 local _strResource = _strResourceCN
 
+local function cleanPath(path)
+    local value = tostring(path or ""):gsub("/", "\\")
+    local prefix = ""
+    if value:sub(1, 2) == "\\\\" then
+        prefix = "\\\\"
+        value = value:sub(3)
+    end
+    value = value:gsub("\\+", "\\"):gsub("\\+$", "")
+    return prefix .. value
+end
+
 local function resetInstallPath(installPath)
     if installPath == nil or installPath == "" then
         installPath = DEFAULT_INSTALL_PATH
     end
-    _dirCompany = installPath
+    _dirCompany = cleanPath(installPath)
     _dirExeHome = _dirCompany .. "\\Uninstall"
 end
 
@@ -57,10 +68,89 @@ local function runUninstallBatch(batchPath, waitSec)
 end
 
 local function normalizePath(path)
-    local value = tostring(path or "")
-    value = value:gsub("/", "\\")
-    value = value:gsub("\\+$", "")
-    return value:lower()
+    return cleanPath(path):lower()
+end
+
+local function isUnderDir(path, dir)
+    if path == nil or dir == nil then return false end
+    local p = normalizePath(path)
+    local d = normalizePath(dir)
+    if d == "" then return false end
+    local prefix = d .. "\\"
+    return p:sub(1, #prefix) == prefix and #p > #prefix
+end
+
+local function serviceExecutable(name)
+    local image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Services\\" .. name, "ImagePath")
+    if type(image) ~= "string" or image == "" then
+        return nil
+    end
+    local quoted = image:match('^%s*"([^"]+)"')
+    if quoted then
+        return quoted
+    end
+    local exe = image:match("^%s*(.-%.[eE][xX][eE])%s") or image:match("^%s*(.-%.[eE][xX][eE])$")
+    if exe then
+        return exe
+    end
+    return image:match("^%s*(%S+)")
+end
+
+-- True when Windows service `name` points into this install root's KeelHost\ (or legacy HostVM\
+-- for "HostVM"). Never matches HostVM5\ or another installation's directory.
+function ServiceBelongsToInstallRoot(name)
+    local exe = serviceExecutable(name)
+    if exe == nil then return false end
+    local lname = tostring(name or ""):lower()
+    if lname == "keelhost" then
+        return isUnderDir(exe, _dirCompany .. "\\KeelHost")
+    elseif lname == "hostvm" then
+        return isUnderDir(exe, _dirCompany .. "\\KeelHost")
+            or isUnderDir(exe, _dirCompany .. "\\HostVM")
+    end
+    return false
+end
+
+local function stopProcessAtPath(path)
+    if installx.ProcessStopAtPath then
+        installx.ProcessStopAtPath(path)
+    else
+        local exe = tostring(path):match("([^\\]+)$")
+        if exe then installx.ProcessKill(exe) end
+    end
+end
+
+local function removeOwnedHostService(svcName)
+    local regExe = serviceExecutable(svcName)
+    if regExe == nil then
+        return
+    end
+    if not ServiceBelongsToInstallRoot(svcName) then
+        installx.LogPrint("Skip service " .. svcName .. ": belongs to another installation (" .. regExe .. ")")
+        return
+    end
+    local ctrlExe
+    if installx.FilePathExists(regExe) then
+        ctrlExe = regExe
+    elseif installx.FilePathExists(_dirCompany .. "\\KeelHost\\KeelHost.exe") then
+        ctrlExe = _dirCompany .. "\\KeelHost\\KeelHost.exe"
+    elseif installx.FilePathExists(_dirCompany .. "\\HostVM\\HostVM.exe") then
+        ctrlExe = _dirCompany .. "\\HostVM\\HostVM.exe"
+    end
+    if ctrlExe then
+        if isUnderDir(ctrlExe, _dirCompany .. "\\HostVM") then
+            installx.ProcessExecute("\"" .. ctrlExe .. "\" --stop " .. svcName, true, 15)
+        end
+        installx.ProcessExecute("\"" .. ctrlExe .. "\" service stop " .. svcName, true, 15)
+        installx.ProcessExecute("\"" .. ctrlExe .. "\" service remove " .. svcName, true, 15)
+        if isUnderDir(ctrlExe, _dirCompany .. "\\HostVM") then
+            installx.ProcessExecute("\"" .. ctrlExe .. "\" --uninstall " .. svcName, true, 15)
+        end
+    else
+        installx.ProcessExecute("net.exe stop " .. svcName, true, 30)
+        installx.ProcessExecute("sc.exe delete " .. svcName, true, 15)
+    end
 end
 
 -- Remove the given entries from the system PATH (reverse of Install SysPathAdd).
@@ -102,15 +192,18 @@ end
 function PreSetup()
     installx.LogPrint("UnInstall PreSetup begin")
 
-    -- 1. Stop running applications.
-    installx.ProcessKill("TaiJiMPC.exe")
+    -- 1. Stop running applications (only this install root's TaiJiMPC6 client).
+    stopProcessAtPath(_dirCompany .. "\\TaiJiMPC6\\TaiJiMPC.exe")
     installx.ProcessKill("TaiJiOPCSim.exe")
 
-    -- 2. Stop and remove the HostVM Windows service (installed in Install.lua PostSetup).
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service stop HostVM", true, 15)
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" service remove HostVM", true, 15)
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\HostVM\\HostVM.exe\" --uninstall HostVM", true, 15)
-    installx.ProcessKill("HostVM.exe")
+    -- 2. Stop and remove the KeelHost Windows service (and/or legacy HostVM service) only when
+    --    its ImagePath belongs to this install root; never touch HostVM5 or another installation.
+    removeOwnedHostService("KeelHost")
+    removeOwnedHostService("HostVM")
+    stopProcessAtPath(_dirCompany .. "\\KeelHost\\KeelHost.exe")
+    if installx.FilePathExists(_dirCompany .. "\\HostVM\\HostVM.exe") then
+        stopProcessAtPath(_dirCompany .. "\\HostVM\\HostVM.exe")
+    end
 
     -- 3. Unregister the OPC simulator COM server (registered with -RegServer).
     if installx.FilePathExists(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe") then
@@ -126,7 +219,6 @@ function PreSetup()
     runUninstallBatch(_dirCompany .. "\\TaiJiDataSvc\\uninstall_TaiJiDataSvc.bat", 30)
     runUninstallBatch(_dirCompany .. "\\TaiJiDataClient\\uninstall_TaijiDataCollector.bat", 30)
     runUninstallBatch(_dirCompany .. "\\TaijiPYSim\\uninstall_taijiopcsim.bat", 30)
-    runUninstallBatch(_dirCompany .. "\\HostVM\\uninstall_python_env.bat", 10)
 
     -- 6. Remove TaiJiOPCSim's COM class (32-bit view) and its DCOM identity (AppID keys, shared by
     --    both views), written by earlier TaiJiMPC6 installers before OPCSim was retired (#17).
@@ -176,6 +268,7 @@ function PreSetup()
     deleteIfExists(_dirCompany .. "\\TaiJiDataClient")
     deleteIfExists(_dirCompany .. "\\TaijiPYSim")
     deleteIfExists(_dirCompany .. "\\TaiJiOPCSim")
+    deleteIfExists(_dirCompany .. "\\KeelHost")
     deleteIfExists(_dirCompany .. "\\HostVM")
     deleteIfExists(_dirCompany .. "\\Common")
 

@@ -165,6 +165,19 @@ class ParseArgsTest(unittest.TestCase):
             finally:
                 os.chdir(old_cwd)
 
+    def test_default_host_dir_uses_keelhost_directory(self):
+        with tempfile.TemporaryDirectory(prefix="keelsetup-hostdir-") as tmp:
+            root = Path(tmp).resolve()
+            vc_redist = root / "vc_redist.x64.exe"
+            vc_redist.write_bytes(b"MZ")
+            args = builder.parse_args([
+                "--development-no-guard",
+                "--workspace", str(root),
+                "--vc-redist", str(vc_redist),
+            ])
+            self.assertEqual(args.host_dir, (root / "hosts" / "KeelHost" / "bin" / "x64" / "KeelHost").resolve())
+            self.assertEqual(args.module_dir, (args.host_dir / "modules" / "KeelBase").resolve())
+
     def test_rejects_missing_guard_override_dir_and_missing_vc_redist_file(self):
         with tempfile.TemporaryDirectory(prefix="keelsetup-missing-") as tmp:
             root = Path(tmp).resolve()
@@ -212,7 +225,7 @@ class ValidateGuardInputsTest(unittest.TestCase):
         (tools / "KeelBaseGuard.vcxproj").write_text("<Project/>", encoding="utf-8")
         (tools / "pack-online.cjs").write_text("", encoding="utf-8")
 
-        host_dir = root / "hosts" / "KeelHost" / "bin" / "x64" / "HostVM"
+        host_dir = root / "hosts" / "KeelHost" / "bin" / "x64" / "KeelHost"
         host_libs = root / "hosts" / "KeelHost" / "bin" / "x64" / "Release"
         host_dir.mkdir(parents=True)
         host_libs.mkdir(parents=True)
@@ -657,6 +670,40 @@ class EmbeddedResourceVerificationTest(unittest.TestCase):
             builder.verify_server_archive(Path("KeelBaseServer.7z"), Path("7z.exe"), protected=False)
             with self.assertRaises(SystemExit):
                 builder.verify_server_archive(Path("KeelBaseServer.7z"), Path("7z.exe"), protected=True)
+
+    def test_verify_server_archive_rejects_forbidden_legacy_hostvm_entries(self):
+        dev_xml = (
+            '<module name="KeelBase" version="3.0.1">'
+            '<library windows="kh_keelbase.dll" />'
+            '<vmtype name="KeelBase" /></module>'
+        )
+        clean_members = {
+            "host/keelhost.exe",
+            "host/keelhost.default.xml",
+            "host/modules/keelbase/kh_keelbase.dll",
+            "host/modules/keelbase/module.xml",
+        }
+        with mock.patch.object(
+            builder.subprocess, "run",
+            return_value=subprocess.CompletedProcess([], 0, stdout=dev_xml, stderr=""),
+        ):
+            builder.verify_server_archive(
+                Path("KeelBaseServer.7z"), Path("7z.exe"), protected=False, members=clean_members
+            )
+            for forbidden in (
+                "Host/HostVM.exe",
+                "Host/hostctrl.exe",
+                "Host/hostvm.xml",
+                "Host/hostvm.default.xml",
+                "Host/hostvm.d/020-kbase.xml",
+            ):
+                with self.subTest(forbidden=forbidden):
+                    with self.assertRaises(SystemExit) as ctx:
+                        builder.verify_server_archive(
+                            Path("KeelBaseServer.7z"), Path("7z.exe"), protected=False,
+                            members=clean_members | {forbidden},
+                        )
+                    self.assertIn("forbidden legacy HostVM entries", str(ctx.exception))
 
 
 if __name__ == "__main__":

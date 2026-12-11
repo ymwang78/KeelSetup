@@ -1,7 +1,12 @@
 -- Run from the repository root: lua tests/test_taijimpc5_hostvm5.lua
--- Verifies that TaijiMPC5's Install.lua and UnInstall.lua only manage HostVM5 and TaiJiMPC5,
--- and coexist safely with TaijiMPC6 (HostVM service, TaiJiMPC6 client, shared directories,
--- shared registry keys, and Start Menu folder).
+-- Verifies that TaijiMPC5's Install.lua and UnInstall.lua:
+--   1. Manage HostVM5 internally via HostVM5\KeelHost.exe + HostVM5\keelhost.xml (while keeping
+--      the HostVM5 directory and HostVM5 Windows service name);
+--   2. Migrate legacy HostVM5 upgrades (HostVM5\HostVM.exe + hostvm.xml + hostvm.d\ -> KeelHost.exe
+--      + keelhost.xml + keelhost.d\, cleaning all legacy HostVM5 entries so KeelHost.exe starts);
+--   3. Coexist safely with TaijiMPC6 under both the new "KeelHost" service/dir and legacy "HostVM"
+--      service/dir (including migrated "HostVM" -> KeelHost\KeelHost.exe);
+--   4. Enforce ImagePath ownership before stopping or removing HostVM5.
 
 local HKLM = 2
 local HKCR = 0
@@ -55,6 +60,10 @@ local function makeState(opts)
     for name, sel in pairs(opts.options or {}) do
         options[name] = sel
     end
+    local failDelete = {}
+    for _, p in ipairs(opts.failDelete or {}) do
+        failDelete[norm(p)] = true
+    end
 
     local state = {
         files = files,
@@ -66,6 +75,7 @@ local function makeState(opts)
         stoppedAtPath = {},
         executed = {},
         batches = {},
+        copied = {},
         deleted = {},
         unzipCalls = {},
         shortcuts = {},
@@ -113,10 +123,22 @@ local function makeState(opts)
         return true
     end
 
+    local function fileCopy(src, dst, failIfExists)
+        if not state.files[norm(src)] then return false, 2 end
+        if failIfExists and state.files[norm(dst)] then return false, 80 end
+        table.insert(state.copied, src .. " -> " .. dst)
+        state.files[norm(dst)] = true
+        return true, 0
+    end
+
     local function fileDelete(path)
         table.insert(state.deleted, path)
         local p = norm(path)
+        if failDelete[p] then return false end
         state.files[p] = nil
+        for k in pairs(state.files) do
+            if k:sub(1, #p + 1) == p .. "\\" then state.files[k] = nil end
+        end
         -- If deleting a file inside a tracked dirFiles folder, remove it from that listing too.
         local parent, leaf = p:match("^(.*)\\([^\\]+)$")
         if parent and state.dirFiles[parent] then
@@ -169,6 +191,7 @@ local function makeState(opts)
             state.files[norm(path)] = true
             return true
         end,
+        FilePathCopy = fileCopy,
         FilePathDelete = fileDelete,
         FilePathListFiles = function(path)
             return state.dirFiles[norm(path)] or {}
@@ -196,6 +219,11 @@ local function makeState(opts)
         end,
         ProcessExecute = function(cmd, hidden, wait)
             table.insert(state.executed, {cmd = cmd, hidden = hidden, wait = wait})
+            -- Reflect service remove/delete in the mock registry so PostSetup sees the updated SCM state.
+            local removed = cmd:match("service remove ([%w%._%-]+)$") or cmd:match("sc%.exe delete ([%w%._%-]+)$")
+            if removed then
+                state.registry[("system\\currentcontrolset\\services\\" .. removed):lower()] = nil
+            end
             return true
         end,
         ServiceState = function(name)
@@ -221,23 +249,50 @@ end
 local count = 0
 
 ----------------------------------------------------------------------------------------------------
--- 1. Install: KillProcesses stops only TaiJiMPC5\TaiJiMPC.exe and HostVM5\HostVM.exe
+-- 1. Install: KillProcesses stops only TaiJiMPC5\TaiJiMPC.exe and owned HostVM5\KeelHost.exe
 ----------------------------------------------------------------------------------------------------
 do
-    local env, state = loadScript(INSTALL_SCRIPT)
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {
+            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
+        },
+        registry = {
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+                ImagePath = "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" daemon HostVM5",
+            },
+        },
+        services = {HostVM5 = "running"},
+    })
     env.KillProcesses()
 
     assert(not listContainsLower(state.killed, "TaiJiMPC.exe"), "must not kill TaiJiMPC.exe by name")
     assert(not listContainsLower(state.killed, "HostVM.exe"), "must not kill HostVM.exe by name")
+    assert(not listContainsLower(state.killed, "KeelHost.exe"), "must not kill KeelHost.exe by name")
     assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.exe"),
            "must stop TaiJiMPC5\\TaiJiMPC.exe by path")
-    assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\HostVM5\\HostVM.exe"),
-           "must stop HostVM5\\HostVM.exe by path")
-    for _, e in ipairs(state.executed) do
-        assert(e.cmd:find("HostVM5\\HostVM.exe", 1, true), "unexpected HostVM command: " .. e.cmd)
-        assert(e.cmd:find("HostVM5", 1, true), "must target HostVM5 service: " .. e.cmd)
-        assert(not e.cmd:find("\\HostVM\\", 1, true), "must not invoke TaijiMPC6 HostVM: " .. e.cmd)
-    end
+    assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\HostVM5\\KeelHost.exe"),
+           "must stop HostVM5\\KeelHost.exe by path")
+    assert(#state.executed == 2)
+    assert(state.executed[1].cmd == "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" service stop HostVM5")
+    assert(state.executed[2].cmd == "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" service remove HostVM5")
+    count = count + 1
+end
+
+----------------------------------------------------------------------------------------------------
+-- 1b. Install: KillProcesses refuses to stop or remove a foreign HostVM5 service in another root
+----------------------------------------------------------------------------------------------------
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        registry = {
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+                ImagePath = "\"D:\\Other\\HostVM5\\KeelHost.exe\" daemon HostVM5",
+            },
+        },
+        services = {HostVM5 = "running"},
+    })
+    assert(env.HostVM5ServiceIsOurs() == false)
+    env.KillProcesses()
+    assert(#state.executed == 0, "must not touch foreign HostVM5 service")
     count = count + 1
 end
 
@@ -255,9 +310,17 @@ do
 end
 
 ----------------------------------------------------------------------------------------------------
--- 3. Install: Running TaijiMPC6 HostVM skips existing WinPy313 and Common (and TaiJiDataSvc)
+-- 3. Install: Running TaijiMPC6 host service skips existing WinPy313 and Common (and TaiJiDataSvc)
+--    Covers all three TaijiMPC6 layouts:
+--      (a) new KeelHost service -> KeelHost\KeelHost.exe
+--      (b) migrated legacy HostVM service -> KeelHost\KeelHost.exe
+--      (c) un-migrated legacy HostVM service -> HostVM\HostVM.exe
 ----------------------------------------------------------------------------------------------------
-do
+for _, spec in ipairs({
+    {svc = "KeelHost", img = "\"C:\\TaijiControl\\KeelHost\\KeelHost.exe\" daemon KeelHost"},
+    {svc = "HostVM",   img = "\"C:\\TaijiControl\\KeelHost\\KeelHost.exe\" daemon HostVM"},
+    {svc = "HostVM",   img = "\"C:\\TaijiControl\\HostVM\\HostVM.exe\" daemon HostVM"},
+}) do
     local env, state = loadScript(INSTALL_SCRIPT, {
         files = {
             "C:\\TaijiControl",
@@ -266,19 +329,19 @@ do
             "C:\\TaijiControl\\TaiJiDataSvc",
         },
         registry = {
-            ["SYSTEM\\CurrentControlSet\\Services\\HostVM"] = {
-                ImagePath = "\"C:\\TaijiControl\\HostVM\\HostVM.exe\" daemon HostVM",
+            ["SYSTEM\\CurrentControlSet\\Services\\" .. spec.svc] = {
+                ImagePath = spec.img,
             },
         },
         services = {
-            HostVM = "running",
+            [spec.svc] = "running",
         },
     })
-    assert(env.IsTaijiMPC6HostVMRunning() == true)
+    assert(env.IsTaijiMPC6HostVMRunning() == true, spec.img)
     env.StartSetup()
     assert(#state.unzipCalls == 1)
     local call = state.unzipCalls[1]
-    assert(#call.ids == 1 and call.ids[1] == 134, "must skip WinPy313.7z and TaiJiDataSvc.7z")
+    assert(#call.ids == 1 and call.ids[1] == 134, "must skip WinPy313.7z and TaiJiDataSvc.7z for " .. spec.img)
     assert(listContains(call.skip, "WinPy313"), "must skip WinPy313 entries")
     assert(listContains(call.skip, "Common"), "must skip Common entries")
     assert(listContains(call.skip, "TaiJiDataSvc"), "must skip TaiJiDataSvc entries")
@@ -291,7 +354,7 @@ do
 end
 
 ----------------------------------------------------------------------------------------------------
--- 4. Install: Running HostVM with unquoted ImagePath, WinPy313 exists but Common missing
+-- 4. Install: Running KeelHost with unquoted ImagePath, WinPy313 exists but Common missing
 ----------------------------------------------------------------------------------------------------
 do
     local env, state = loadScript(INSTALL_SCRIPT, {
@@ -300,12 +363,12 @@ do
             "C:\\TaijiControl\\WinPy313",
         },
         registry = {
-            ["SYSTEM\\CurrentControlSet\\Services\\HostVM"] = {
-                ImagePath = "C:\\TaijiControl\\HostVM\\HostVM.exe service run HostVM",
+            ["SYSTEM\\CurrentControlSet\\Services\\KeelHost"] = {
+                ImagePath = "C:\\TaijiControl\\KeelHost\\KeelHost.exe daemon KeelHost",
             },
         },
         services = {
-            HostVM = "start_pending",
+            KeelHost = "start_pending",
         },
     })
     env.StartSetup()
@@ -317,9 +380,12 @@ do
 end
 
 ----------------------------------------------------------------------------------------------------
--- 5. Install: Stopped HostVM does NOT skip WinPy313 or Common
+-- 5. Install: Stopped KeelHost / HostVM does NOT skip WinPy313 or Common
 ----------------------------------------------------------------------------------------------------
-do
+for _, spec in ipairs({
+    {svc = "KeelHost", img = "\"C:\\TaijiControl\\KeelHost\\KeelHost.exe\""},
+    {svc = "HostVM",   img = "\"C:\\TaijiControl\\HostVM\\HostVM.exe\""},
+}) do
     local env, state = loadScript(INSTALL_SCRIPT, {
         files = {
             "C:\\TaijiControl",
@@ -327,12 +393,12 @@ do
             "C:\\TaijiControl\\Common",
         },
         registry = {
-            ["SYSTEM\\CurrentControlSet\\Services\\HostVM"] = {
-                ImagePath = "\"C:\\TaijiControl\\HostVM\\HostVM.exe\"",
+            ["SYSTEM\\CurrentControlSet\\Services\\" .. spec.svc] = {
+                ImagePath = spec.img,
             },
         },
         services = {
-            HostVM = "stopped",
+            [spec.svc] = "stopped",
         },
     })
     assert(env.IsTaijiMPC6HostVMRunning() == false)
@@ -344,11 +410,12 @@ do
 end
 
 ----------------------------------------------------------------------------------------------------
--- 6. Install: Running HostVM in another root (or HostVM5) does NOT skip WinPy313/Common
+-- 6. Install: Running KeelHost/HostVM in another root (or HostVM5) does NOT skip WinPy313/Common
 ----------------------------------------------------------------------------------------------------
-for _, imagePath in ipairs({
-    "\"D:\\Other\\HostVM\\HostVM.exe\" daemon HostVM",
-    "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" daemon HostVM",
+for _, spec in ipairs({
+    {svc = "KeelHost", img = "\"D:\\Other\\KeelHost\\KeelHost.exe\" daemon KeelHost"},
+    {svc = "HostVM",   img = "\"D:\\Other\\HostVM\\HostVM.exe\" daemon HostVM"},
+    {svc = "HostVM",   img = "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" daemon HostVM"},
 }) do
     local env, state = loadScript(INSTALL_SCRIPT, {
         files = {
@@ -357,19 +424,19 @@ for _, imagePath in ipairs({
             "C:\\TaijiControl\\Common",
         },
         registry = {
-            ["SYSTEM\\CurrentControlSet\\Services\\HostVM"] = {
-                ImagePath = imagePath,
+            ["SYSTEM\\CurrentControlSet\\Services\\" .. spec.svc] = {
+                ImagePath = spec.img,
             },
         },
         services = {
-            HostVM = "running",
+            [spec.svc] = "running",
         },
     })
-    assert(env.IsTaijiMPC6HostVMRunning() == false, imagePath)
+    assert(env.IsTaijiMPC6HostVMRunning() == false, spec.img)
     env.StartSetup()
     local call = state.unzipCalls[1]
-    assert(listContains(call.ids, 139), imagePath)
-    assert(call.skip == nil, imagePath)
+    assert(listContains(call.ids, 139), spec.img)
+    assert(call.skip == nil, spec.img)
     count = count + 1
 end
 
@@ -408,10 +475,16 @@ end
 
 ----------------------------------------------------------------------------------------------------
 -- 8. Install: PostSetup does NOT run install_python_env.bat, writes WinPy313 PythonEnv,
---    skips install_taijiopcsim.bat if TaiJiOPCSim service already exists, and starts HostVM5
+--    skips install_taijiopcsim.bat if TaiJiOPCSim service already exists, and installs & starts
+--    HostVM5 via HostVM5\KeelHost.exe
 ----------------------------------------------------------------------------------------------------
 do
     local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {
+            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
+            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+            "C:\\TaijiControl\\HostVM5\\keelhost.default.xml",
+        },
         registry = {
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
                 Installed = 1, Major = 14, Minor = 51, Bld = 36231,
@@ -438,11 +511,140 @@ do
 
     local installed5, started5 = false, false
     for _, e in ipairs(state.executed) do
-        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" service install HostVM5" then installed5 = true end
-        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" service start HostVM5" then started5 = true end
+        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" service install HostVM5" then installed5 = true end
+        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" service start HostVM5" then started5 = true end
         assert(not e.cmd:find("\\HostVM\\", 1, true), "must not touch TaijiMPC6 HostVM: " .. e.cmd)
+        assert(not e.cmd:find("\\KeelHost\\", 1, true), "must not touch TaijiMPC6 KeelHost: " .. e.cmd)
     end
-    assert(installed5 and started5, "must install and start HostVM5")
+    assert(installed5 and started5, "must install and start HostVM5 using KeelHost.exe")
+    count = count + 1
+end
+
+----------------------------------------------------------------------------------------------------
+-- 8b. Install: Legacy HostVM5 upgrade (HostVM5\HostVM.exe + hostvm.xml + hostvm.d\) migrates
+--     config & fragments to keelhost.xml / keelhost.d\, removes all legacy files so KeelHost.exe
+--     starts cleanly, and re-registers HostVM5 service to HostVM5\KeelHost.exe
+----------------------------------------------------------------------------------------------------
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {
+            "C:\\TaijiControl",
+            "C:\\TaijiControl\\HostVM5\\HostVM.exe",
+            "C:\\TaijiControl\\HostVM5\\hostctrl.exe",
+            "C:\\TaijiControl\\HostVM5\\hostvm.xml",
+            "C:\\TaijiControl\\HostVM5\\hostvm.default.xml",
+            "C:\\TaijiControl\\HostVM5\\hostvm.d",
+            "C:\\TaijiControl\\HostVM5\\hostvm.d\\100-site.xml",
+        },
+        dirFiles = {
+            ["C:\\TaijiControl\\HostVM5\\hostvm.d"] = {"100-site.xml"},
+        },
+        registry = {
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+                ImagePath = "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" daemon HostVM5",
+            },
+            ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
+                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+            },
+            ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
+                DrvPkgVersion = "10.33",
+            },
+        },
+        services = {
+            HostVM5 = "running",
+        },
+    })
+    env.StartSetup()
+    -- KillProcesses stopped & removed old HostVM5 via HostVM5\HostVM.exe and stopped process by path.
+    assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\HostVM5\\HostVM.exe"))
+    local stoppedOld, removedOld = false, false
+    for _, e in ipairs(state.executed) do
+        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" service stop HostVM5" then stoppedOld = true end
+        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" service remove HostVM5" then removedOld = true end
+    end
+    assert(stoppedOld and removedOld, "must stop and remove old HostVM5 service via HostVM5\\HostVM.exe")
+    -- StartSetup skipped HostVM5\keelhost.xml during extraction so legacy hostvm.xml is not shadowed.
+    assert(listContains(state.unzipCalls[1].skip, "HostVM5\\keelhost.xml"),
+           "must skip bundled HostVM5\\keelhost.xml when migrating legacy HostVM5\\hostvm.xml")
+
+    -- Simulate extraction of new HostVM5\KeelHost.exe and keelhost.default.xml
+    state.files[norm("C:\\TaijiControl\\HostVM5\\KeelHost.exe")] = true
+    state.files[norm("C:\\TaijiControl\\HostVM5\\keelhost.default.xml")] = true
+    state.executed = {}
+    assert(env.PostSetup() ~= false)
+
+    -- Migrated hostvm.xml -> keelhost.xml and hostvm.d\100-site.xml -> keelhost.d\100-site.xml.
+    assert(listContains(state.copied, "C:\\TaijiControl\\HostVM5\\hostvm.xml -> C:\\TaijiControl\\HostVM5\\keelhost.xml"),
+           "must migrate HostVM5\\hostvm.xml -> HostVM5\\keelhost.xml")
+    assert(listContains(state.copied, "C:\\TaijiControl\\HostVM5\\hostvm.d\\100-site.xml -> C:\\TaijiControl\\HostVM5\\keelhost.d\\100-site.xml"),
+           "must migrate HostVM5\\hostvm.d\\100-site.xml")
+    assert(state.files[norm("C:\\TaijiControl\\HostVM5\\keelhost.xml")] == true)
+    assert(state.files[norm("C:\\TaijiControl\\HostVM5\\keelhost.d\\100-site.xml")] == true)
+    -- Every legacy HostVM5 file/dir that could conflict or make KeelHost.exe refuse startup was deleted.
+    for _, legacy in ipairs({"HostVM.exe", "hostctrl.exe", "hostvm.xml", "hostvm.default.xml", "hostvm.d"}) do
+        assert(not state.files[norm("C:\\TaijiControl\\HostVM5\\" .. legacy)], "must delete legacy HostVM5\\" .. legacy)
+    end
+    local installedNew, startedNew = false, false
+    for _, e in ipairs(state.executed) do
+        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" service install HostVM5" then installedNew = true end
+        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" service start HostVM5" then startedNew = true end
+    end
+    assert(installedNew and startedNew, "must re-register and start HostVM5 with KeelHost.exe")
+    count = count + 1
+end
+
+----------------------------------------------------------------------------------------------------
+-- 8c. Install: Failure deleting legacy HostVM5\hostvm.xml aborts PostSetup before service/registry
+----------------------------------------------------------------------------------------------------
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {
+            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
+            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+            "C:\\TaijiControl\\HostVM5\\hostvm.xml",
+        },
+        failDelete = {
+            "C:\\TaijiControl\\HostVM5\\hostvm.xml",
+        },
+        registry = {
+            ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
+                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+            },
+        },
+    })
+    assert(env.PostSetup() == false, "PostSetup must fail if legacy HostVM5\\hostvm.xml cannot be deleted")
+    assert(state.errorHint and state.errorHint:find("hostvm.xml", 1, true))
+    assert(state.registry["software\\taijicontrol\\taijimpc5"] == nil, "registry untouched on failure")
+    count = count + 1
+end
+
+----------------------------------------------------------------------------------------------------
+-- 8d. Install: Second upgrade of migrated HostVM5 preserves existing HostVM5\keelhost.xml
+----------------------------------------------------------------------------------------------------
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {
+            "C:\\TaijiControl",
+            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
+            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+        },
+        registry = {
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+                ImagePath = "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" daemon HostVM5",
+            },
+            ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
+                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+            },
+            ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
+                DrvPkgVersion = "10.33",
+            },
+        },
+    })
+    env.StartSetup()
+    assert(listContains(state.unzipCalls[1].skip, "HostVM5\\keelhost.xml"),
+           "must preserve existing HostVM5\\keelhost.xml on subsequent upgrade")
+    assert(env.PostSetup() ~= false)
+    assert(#state.copied == 0, "must not overwrite existing HostVM5\\keelhost.xml")
     count = count + 1
 end
 
@@ -478,8 +680,9 @@ end
 
 ----------------------------------------------------------------------------------------------------
 -- 10. UnInstall: Standalone TaijiMPC5 full cleanup + empty Programs\TaijiControl removal
+--     Covers both HostVM5\KeelHost.exe (new) and HostVM5\HostVM.exe (legacy) service registration.
 ----------------------------------------------------------------------------------------------------
-do
+for _, hostExe in ipairs({"KeelHost.exe", "HostVM.exe"}) do
     local startMenuGroup = "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\TaijiControl"
     local env, state = loadScript(UNINSTALL_SCRIPT, {
         files = {
@@ -492,6 +695,7 @@ do
             "C:\\TaijiControl\\TaijiPYSim",
             "C:\\TaijiControl\\TaiJiOPCSim",
             "C:\\TaijiControl\\HostVM5",
+            "C:\\TaijiControl\\HostVM5\\" .. hostExe,
             "C:\\TaijiControl\\Common",
             "C:\\Users\\Public\\Desktop\\TaiJiMPC5.lnk",
             startMenuGroup,
@@ -508,6 +712,9 @@ do
             ["Software\\WOW6432Node\\TaijiControl\\TaiJiMPC5"] = {Version = "5.2.41.3"},
             ["Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaiJiMPC5"] = {DisplayName = "Tai-Ji MPC5"},
             ["SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"] = {TaijiMPC = "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.exe"},
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+                ImagePath = "\"C:\\TaijiControl\\HostVM5\\" .. hostExe .. "\" daemon HostVM5",
+            },
             ["SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"] = {
                 Path = "C:\\Windows;C:\\TaijiControl\\WinPy313\\python;C:\\TaijiControl\\WinPy313\\python\\Scripts",
                 PYTHONHOME = "C:\\TaijiControl\\WinPy313\\python",
@@ -516,12 +723,21 @@ do
     })
     env.OnInitialize()
     assert(env.HasTaijiMPC6() == false)
+    assert(env.HostVM5ServiceIsOurs() == true, hostExe)
     env.PreSetup()
 
     assert(not listContainsLower(state.killed, "TaiJiMPC.exe"), "must not kill TaiJiMPC.exe by name")
     assert(not listContainsLower(state.killed, "HostVM.exe"), "must not kill HostVM.exe by name")
+    assert(not listContainsLower(state.killed, "KeelHost.exe"), "must not kill KeelHost.exe by name")
     assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.exe"))
-    assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\HostVM5\\HostVM.exe"))
+    assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\HostVM5\\" .. hostExe))
+
+    local stopped5, removed5 = false, false
+    for _, e in ipairs(state.executed) do
+        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\" .. hostExe .. "\" service stop HostVM5" then stopped5 = true end
+        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\" .. hostExe .. "\" service remove HostVM5" then removed5 = true end
+    end
+    assert(stopped5 and removed5, "must stop and remove HostVM5 via " .. hostExe)
 
     assert(state.registry["software\\taijicontrol"] == nil)
     assert(state.registry["software\\taijicontrol\\taijimpc5"] == nil)
@@ -544,6 +760,28 @@ do
 end
 
 ----------------------------------------------------------------------------------------------------
+-- 10b. UnInstall: Foreign HostVM5 service (pointing outside install root) is NOT touched
+----------------------------------------------------------------------------------------------------
+do
+    local env, state = loadScript(UNINSTALL_SCRIPT, {
+        files = {"C:\\TaijiControl\\HostVM5"},
+        registry = {
+            ["Software\\TaijiControl"] = {InstallPath = "C:\\TaijiControl"},
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+                ImagePath = "\"D:\\Other\\HostVM5\\KeelHost.exe\" daemon HostVM5",
+            },
+        },
+    })
+    env.OnInitialize()
+    assert(env.HostVM5ServiceIsOurs() == false)
+    env.PreSetup()
+    for _, e in ipairs(state.executed) do
+        assert(not e.cmd:find("HostVM5", 1, true), "must not touch foreign HostVM5 service: " .. e.cmd)
+    end
+    count = count + 1
+end
+
+----------------------------------------------------------------------------------------------------
 -- 11. UnInstall: Coexisting TaijiMPC6 (client present) keeps shared dirs, HASP, registry, PATH, menu
 ----------------------------------------------------------------------------------------------------
 do
@@ -561,6 +799,8 @@ do
             "C:\\TaijiControl\\TaijiPYSim",
             "C:\\TaijiControl\\TaiJiOPCSim",
             "C:\\TaijiControl\\HostVM5",
+            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
+            "C:\\TaijiControl\\KeelHost",
             "C:\\TaijiControl\\HostVM",
             "C:\\TaijiControl\\Common",
             "C:\\Users\\Public\\Desktop\\TaiJiMPC5.lnk",
@@ -576,7 +816,7 @@ do
             ["Software\\TaijiControl"] = {InstallPath = "C:\\TaijiControl"},
             ["Software\\TaijiControl\\TaiJiMPC5"] = {Version = "5.2.41.3"},
             ["Software\\TaijiControl\\TaiJiMPC6"] = {Version = "6.0.0.1"},
-            ["Software\\TaijiControl\\TaiJiMPC6\\Components"] = {["TaijiMPC.HostVM"] = "6.0.0.1"},
+            ["Software\\TaijiControl\\TaiJiMPC6\\Components"] = {["TaijiMPC.KeelHost"] = "6.0.0.1"},
             ["Software\\TaijiControl\\PythonEnv"] = {InstallPath = "C:\\TaijiControl\\WinPy313\\python"},
             ["Software\\WOW6432Node\\TaijiControl"] = {InstallPath = "C:\\TaijiControl"},
             ["Software\\WOW6432Node\\TaijiControl\\TaiJiMPC5"] = {Version = "5.2.41.3"},
@@ -584,6 +824,9 @@ do
             ["Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaiJiMPC5"] = {DisplayName = "Tai-Ji MPC5"},
             ["Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaiJiMPC6"] = {DisplayName = "Tai-Ji MPC6"},
             ["SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"] = {TaijiMPC = "C:\\TaijiControl\\TaiJiMPC6\\TaiJiMPC.exe"},
+            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+                ImagePath = "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" daemon HostVM5",
+            },
             ["SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"] = {
                 Path = "C:\\Windows;C:\\TaijiControl\\WinPy313\\python",
                 PYTHONHOME = "C:\\TaijiControl\\WinPy313\\python",
@@ -596,13 +839,14 @@ do
 
     assert(#state.killed == 0, "must not ProcessKill anything when TaijiMPC6 coexists")
     assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.exe"))
-    assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\HostVM5\\HostVM.exe"))
+    assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\HostVM5\\KeelHost.exe"))
     assert(#state.batches == 0, "must not run shared uninstall batch scripts")
     for _, e in ipairs(state.executed) do
         assert(not e.cmd:lower():find("haspdinst", 1, true), "must not uninstall HASP driver")
         assert(not e.cmd:lower():find("unregserver", 1, true), "must not unregister TaiJiOPCSim")
         assert(not e.cmd:lower():find("rmdir", 1, true), "must not remove non-empty Start Menu folder")
         assert(not e.cmd:find("\\HostVM\\", 1, true), "must not stop/remove TaijiMPC6 HostVM")
+        assert(not e.cmd:find("\\KeelHost\\", 1, true), "must not stop/remove TaijiMPC6 KeelHost")
     end
 
     -- Registry: only TaiJiMPC5 removed; InstallPath, PythonEnv, TaiJiMPC6, Components preserved.
@@ -610,7 +854,7 @@ do
     assert(state.registry["software\\wow6432node\\taijicontrol\\taijimpc5"] == nil)
     assert(state.registry["software\\taijicontrol"].installpath == "C:\\TaijiControl")
     assert(state.registry["software\\taijicontrol\\taijimpc6"].version == "6.0.0.1")
-    assert(state.registry["software\\taijicontrol\\taijimpc6\\components"]["taijimpc.hostvm"] == "6.0.0.1")
+    assert(state.registry["software\\taijicontrol\\taijimpc6\\components"]["taijimpc.keelhost"] == "6.0.0.1")
     assert(state.registry["software\\taijicontrol\\pythonenv"].installpath == "C:\\TaijiControl\\WinPy313\\python")
     assert(state.registry["software\\wow6432node\\taijicontrol\\taijimpc6"].version == "6.0.0.1")
     assert(state.registry["software\\microsoft\\windows\\currentversion\\uninstall\\taijimpc5"] == nil)
@@ -619,9 +863,9 @@ do
     assert(state.registry["system\\currentcontrolset\\control\\session manager\\environment"].path == "C:\\Windows;C:\\TaijiControl\\WinPy313\\python")
     assert(state.registry["system\\currentcontrolset\\control\\session manager\\environment"].pythonhome == "C:\\TaijiControl\\WinPy313\\python")
 
-    -- Directories: only HostVM5 deleted; shared dirs and HostVM / TaiJiMPC6 kept.
+    -- Directories: only HostVM5 deleted; shared dirs and KeelHost / HostVM / TaiJiMPC6 kept.
     assert(listContainsLower(state.deleted, "C:\\TaijiControl\\HostVM5"))
-    for _, kept in ipairs({"WinPy313", "Win32", "TaiJiDataSvc", "TaiJiDataClient", "TaijiPYSim", "TaiJiOPCSim", "Common", "HostVM", "TaiJiMPC6"}) do
+    for _, kept in ipairs({"WinPy313", "Win32", "TaiJiDataSvc", "TaiJiDataClient", "TaijiPYSim", "TaiJiOPCSim", "Common", "KeelHost", "HostVM", "TaiJiMPC6"}) do
         assert(not listContainsLower(state.deleted, "C:\\TaijiControl\\" .. kept), "must keep " .. kept)
     end
     assert(listContainsLower(state.deleted, "C:\\Users\\Public\\Desktop\\TaiJiMPC5.lnk"))
@@ -632,9 +876,14 @@ do
 end
 
 ----------------------------------------------------------------------------------------------------
--- 12. UnInstall: Coexisting HostVM service (headless server, no TaiJiMPC6.exe) keeps shared dirs
+-- 12. UnInstall: Coexisting headless TaijiMPC6 host service keeps shared dirs
+--     Covers new KeelHost service, migrated legacy HostVM -> KeelHost\, and old HostVM -> HostVM\.
 ----------------------------------------------------------------------------------------------------
-do
+for _, spec in ipairs({
+    {svc = "KeelHost", img = "\"D:\\Custom 目录\\KeelHost\\KeelHost.exe\" daemon KeelHost"},
+    {svc = "HostVM",   img = "\"D:\\Custom 目录\\KeelHost\\KeelHost.exe\" daemon HostVM"},
+    {svc = "HostVM",   img = "\"D:\\Custom 目录\\HostVM\\HostVM.exe\" daemon HostVM"},
+}) do
     local env, state = loadScript(UNINSTALL_SCRIPT, {
         files = {
             "D:\\Custom 目录\\WinPy313",
@@ -645,8 +894,8 @@ do
             ["Software\\TaijiControl"] = {InstallPath = "D:\\Custom 目录\\"},
             ["Software\\TaijiControl\\TaiJiMPC5"] = {Version = "5.2.41.3"},
             ["Software\\TaijiControl\\PythonEnv"] = {InstallPath = "D:\\Custom 目录\\WinPy313\\python"},
-            ["SYSTEM\\CurrentControlSet\\Services\\HostVM"] = {
-                ImagePath = "\"D:\\Custom 目录\\HostVM\\HostVM.exe\" daemon HostVM",
+            ["SYSTEM\\CurrentControlSet\\Services\\" .. spec.svc] = {
+                ImagePath = spec.img,
             },
             ["SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run"] = {
                 TaijiMPC = "D:\\Custom 目录\\TaiJiMPC5\\TaiJiMPC.exe",
@@ -654,7 +903,7 @@ do
         },
     })
     env.OnInitialize()
-    assert(env.HasTaijiMPC6() == true)
+    assert(env.HasTaijiMPC6() == true, spec.img)
     env.PreSetup()
 
     assert(listContainsLower(state.deleted, "D:\\Custom 目录\\HostVM5"))
