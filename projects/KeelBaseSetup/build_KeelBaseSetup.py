@@ -89,12 +89,9 @@ HOST_FILES = (
     "libiconv-2.dll",
     "libwinpthread-1.dll",
 )
-FORBIDDEN_HOST_ENTRIES = frozenset({
-    "hostvm.exe",
-    "hostctrl.exe",
-    "hostvm.xml",
-    "hostvm.default.xml",
-    "hostvm.d",
+FORBIDDEN_LEGACY_SEGMENT_RE = re.compile(r"(?:py)?hostvm|hostctrl", re.I)
+FORBIDDEN_LEGACY_EXACT_SEGMENTS = frozenset({
+    "install_python_env.bat",
 })
 
 # DLLs the VC++ runtime component (vc_redist.x64.exe) installs into System32.
@@ -526,16 +523,15 @@ def validate_guard_inputs(args):
 
 
 def check_forbidden_host_members(members, context="KeelBaseServer.7z"):
-    """Fail closed if any legacy HostVM binary/config (HostVM.exe, hostctrl.exe, hostvm.xml,
-    hostvm.default.xml, hostvm.d) appears under Host/ or guarded/release/."""
+    """Fail closed if any path segment anywhere in the archive matches legacy HostVM/hostctrl/
+    pyhostvm naming (case-insensitive) or carries install_python_env.bat."""
     leaked = []
     for member in members:
         parts = PureWindowsPath(member.replace("/", "\\")).parts
-        lower_parts = [p.lower() for p in parts]
-        if len(lower_parts) >= 2 and lower_parts[0] == "host" and lower_parts[1] in FORBIDDEN_HOST_ENTRIES:
-            leaked.append(member)
-        elif lower_parts and lower_parts[-1] in FORBIDDEN_HOST_ENTRIES:
-            leaked.append(member)
+        for part in parts:
+            if FORBIDDEN_LEGACY_SEGMENT_RE.search(part) or part.lower() in FORBIDDEN_LEGACY_EXACT_SEGMENTS:
+                leaked.append(member)
+                break
     if leaked:
         raise SystemExit(f"{context}: forbidden legacy HostVM entries present: {sorted(set(leaked))}")
 
@@ -959,8 +955,10 @@ def pack(components, seven_zip, stage_root=STAGE_ROOT, protected=False):
             temporary.unlink()
             raise SystemExit(f"{component.archive}: members {sorted(files)} differ from {sorted(expected)}")
         if component.archive == SERVER_ARCHIVE_NAME:
+            all_entries = {path.replace("\\", "/").lower() for path, _ in entries
+                           if path != str(temporary)}
             try:
-                verify_server_archive(temporary, seven_zip, protected, members=files)
+                verify_server_archive(temporary, seven_zip, protected, members=all_entries)
             except BaseException:
                 if temporary.exists():
                     temporary.unlink()

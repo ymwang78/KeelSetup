@@ -77,6 +77,30 @@ TEST_F(HostVMConfigTest, RejectsDTD) {
     EXPECT_FALSE(parse("<!DOCTYPE hostvm_server [<!ENTITY x 'hostpy'>]>"
                        "<hostvm_server><subvm_info vmname='&x;'/></hostvm_server>", L"hostvm_server", names));
 }
+TEST_F(HostVMConfigTest, ReadsPyVmPathsAndIgnoresCommentsAndNonPy) {
+    std::ofstream file(path, std::ios::binary);
+    file << "<hostvm_fragment>"
+         << "<!-- <subvm_info vmtype='py' vmname='commented' vmpath='old.py'/> -->"
+         << "<subvm_info vmtype='PY' vmname='main' vmpath='start_tjmpc5.py'/>"
+         << "<subvm_info vmtype='ident' vmname='id' vmpath='ident'/>"
+         << "<subvm_info vmtype='py' vmname='hostpy' vmpath='scripts/start_hostpy.py'/>"
+         << "</hostvm_fragment>";
+    file.close();
+    std::vector<std::wstring> paths;
+    ASSERT_TRUE(readHostVMPyVmPaths(path.wstring(), L"hostvm_fragment", paths));
+    ASSERT_EQ(paths, (std::vector<std::wstring>{L"start_tjmpc5.py", L"scripts/start_hostpy.py"}));
+}
+TEST_F(HostVMConfigTest, ReadsElementAttributeOnLogCollector) {
+    std::ofstream file(path, std::ios::binary);
+    file << "<hostvm_server><hostvm_info projects_dir='../P'/>"
+         << "<logcollector_info log_path='custom_logs'/></hostvm_server>";
+    file.close();
+    std::wstring value;
+    bool found = false;
+    ASSERT_TRUE(readHostVMElementAttribute(path.wstring(), L"logcollector_info", L"log_path", value, found));
+    EXPECT_TRUE(found);
+    EXPECT_EQ(value, L"custom_logs");
+}
 #ifndef USE_GTEST_MAIN
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

@@ -45,7 +45,7 @@ local HOST_DEFAULT_CONFIG = "keelhost.default.xml"
 local FRAGMENT_DIR = "keelhost.d"
 local LEGACY_HOST_CONFIG = "hostvm.xml"
 local LEGACY_FRAGMENT_DIR = "hostvm.d"
-local LEGACY_HOST_FILES = {"HostVM.exe", "hostctrl.exe", "hostvm.xml", "hostvm.default.xml"}
+local LEGACY_HOST_FILES = {"HostVM.exe", "hostctrl.exe", "hostvm.default.xml"}
 local KBASE_FRAGMENT = "keelhost.d\\020-kbase.xml"
 local KBASE_FRAGMENT_TEMPLATE = KBASE_FRAGMENT .. ".template"
 local KBASE_PORTS_TEMPLATE = "kbase_server.json.template"
@@ -76,6 +76,7 @@ local _strResourceCN = {
 	UNSAFE_PATH = "无法安全地使用安装目录（%s，错误 %s）：路径上或目录里有链接点，或者目录、或目录里的文件是其他用户创建的。请检查并删除它，或换一个目录",
 	PROCESS_NOT_STOPPED = "无法关闭 %s（错误 %s）。请退出该程序后重试",
 	SERVICE_NOT_STARTED = "KeelBase 服务 %s 没有启动起来（状态 %s），请查看 %s 下的日志",
+	SERVICE_CONFIG_FAILED = "无法更新 KeelBase 服务 %s 的可执行路径为 %s，请检查服务状态后重试",
 	REQUIRED = "必装",
 	INSTALLED = "已安装",
 	INSTALLED_VERSION = "已安装版本 %s",
@@ -108,6 +109,7 @@ local _strResourceEN = {
 	UNSAFE_PATH = "Cannot use the install path safely (%s, error %s): a junction or link is on the way or inside, or another user created the directory or a file in it. Check and delete it, or choose another path",
 	PROCESS_NOT_STOPPED = "Could not stop %s (error %s). Close the program and try again",
 	SERVICE_NOT_STARTED = "The KeelBase service %s did not start (state %s); see the logs in %s",
+	SERVICE_CONFIG_FAILED = "Could not configure the KeelBase service %s to run %s; check the service state and try again",
 	REQUIRED = "required",
 	INSTALLED = "installed",
 	INSTALLED_VERSION = "Installed version %s",
@@ -865,7 +867,14 @@ function StopSelectedComponents()
 
     -- Stop the service and its workers, keeping the service configuration for the upgrade.
     if ComponentSelected("KeelBase.Server") and ServiceRunning(_serviceName) then
-        HostCommand("service stop " .. _serviceName, 120)
+        local keelhostExe = Join(_dirHost, HOST_EXE)
+        local legacyExe = Join(_dirHost, "HostVM.exe")
+        if installx.FilePathExists(keelhostExe) or not installx.FilePathExists(legacyExe) then
+            HostCommand("service stop " .. _serviceName, 120)
+        else
+            installx.LogPrint("HostVM.exe service stop " .. _serviceName)
+            installx.ProcessExecute("\"" .. legacyExe .. "\" service stop " .. _serviceName, true, 120)
+        end
     end
     return true
 end
@@ -978,19 +987,46 @@ local function InstallDefaultDatabasePorts(defaultConfig)
     return false
 end
 
+-- Moves a legacy hostvm.xml file or hostvm.d directory to a backup name that does not trigger
+-- KeelHost startup refusal (KeelHost only rejects exact names "hostvm.xml" and "hostvm.d").
+local function MoveToLegacyBackup(path, parentDir, baseName)
+    if not installx.FilePathExists(path) then
+        return true, nil
+    end
+    local dst = Join(parentDir, "legacy-backup-" .. baseName)
+    local suffix = 1
+    while installx.FilePathExists(dst) do
+        suffix = suffix + 1
+        dst = Join(parentDir, "legacy-backup-" .. baseName .. "-" .. tostring(suffix))
+    end
+    if installx.FilePathMove then
+        local ok = installx.FilePathMove(path, dst)
+        if ok then
+            installx.LogPrint("Moved legacy entry to backup: " .. path .. " -> " .. dst)
+            return true, dst
+        end
+        return false, nil
+    end
+    if installx.FilePathCopy(path, dst, true) and installx.FilePathDelete(path) then
+        installx.LogPrint("Copied and removed legacy entry to backup: " .. path .. " -> " .. dst)
+        return true, dst
+    end
+    return false, nil
+end
+
 -- The package ships Host\keelhost.default.xml but never keelhost.xml: once keelhost.xml exists it
 -- belongs to the site (ports, threads, projects_dir), so an upgrade keeps it. KeelHost refuses to
 -- start when legacy hostvm.xml or hostvm.d exists in Host\, so any legacy hostvm.xml is migrated to
--- keelhost.xml (if keelhost.xml is absent) and removed, along with any stale legacy binaries.
--- Returns false after showing the error when a valid keelhost.xml cannot be ensured or a legacy
--- file cannot be removed.
+-- keelhost.xml (if keelhost.xml is absent) and moved aside to a safe backup name, while stale legacy
+-- binaries are deleted. Returns false after showing the error when a valid keelhost.xml cannot be
+-- ensured or a legacy entry cannot be moved/removed.
 function InstallHostConfig()
     local siteConfig = Join(_dirHost, HOST_CONFIG)
     local legacyConfig = Join(_dirHost, LEGACY_HOST_CONFIG)
     if installx.FilePathExists(siteConfig) then
         installx.LogPrint("Keep existing KeelHost config: " .. siteConfig)
     elseif installx.FilePathExists(legacyConfig) then
-        -- Migrate legacy hostvm.xml -> keelhost.xml before removing hostvm.xml.
+        -- Migrate legacy hostvm.xml -> keelhost.xml before moving hostvm.xml to backup.
         if not installx.FilePathCopy(legacyConfig, siteConfig, true) then
             ErrorHint(_strResource.HOST_CONFIG_FAILED .. siteConfig)
             return false
@@ -1008,6 +1044,13 @@ function InstallHostConfig()
         end
         installx.LogPrint("Created KeelHost config from " .. HOST_DEFAULT_CONFIG)
     end
+    if installx.FilePathExists(legacyConfig) then
+        local moved = MoveToLegacyBackup(legacyConfig, _dirHost, LEGACY_HOST_CONFIG)
+        if not moved then
+            ErrorHint(_strResource.HOST_CONFIG_FAILED .. legacyConfig)
+            return false
+        end
+    end
     for _, name in ipairs(LEGACY_HOST_FILES) do
         local legacyPath = Join(_dirHost, name)
         if installx.FilePathExists(legacyPath) then
@@ -1022,7 +1065,8 @@ function InstallHostConfig()
 end
 
 -- Migrates any legacy *.xml fragments from Host\hostvm.d\ into Host\keelhost.d\ (without
--- overwriting existing files) and deletes Host\hostvm.d\ so KeelHost.exe never refuses to start.
+-- overwriting existing files) and moves Host\hostvm.d\ to a safe backup name so KeelHost.exe
+-- never refuses to start while preserving any non-migrated site files.
 local function MigrateLegacyFragments()
     local legacyDir = Join(_dirHost, LEGACY_FRAGMENT_DIR)
     if not installx.FilePathExists(legacyDir) then
@@ -1050,11 +1094,11 @@ local function MigrateLegacyFragments()
             end
         end
     end
-    if not installx.FilePathDelete(legacyDir) then
+    local moved = MoveToLegacyBackup(legacyDir, _dirHost, LEGACY_FRAGMENT_DIR)
+    if not moved then
         ErrorHint(_strResource.FRAGMENT_FAILED .. legacyDir)
         return false
     end
-    installx.LogPrint("Removed legacy fragment directory: " .. legacyDir)
     return true
 end
 
@@ -1356,12 +1400,21 @@ function PostSetup()
 
 	Progress(98)
     if server then
+        local expectedExe = Join(_dirHost, HOST_EXE)
         if not ServiceExists(_serviceName) then
             HostCommand("service install " .. _serviceName, 60)
-        elseif not SamePath(ServiceExecutable(_serviceName), Join(_dirHost, HOST_EXE)) then
-            -- Owned service still registered to legacy Host\HostVM.exe: re-register to KeelHost.exe.
-            HostCommand("service remove " .. _serviceName, 60)
-            HostCommand("service install " .. _serviceName, 60)
+        elseif not SamePath(ServiceExecutable(_serviceName), expectedExe) then
+            -- Owned service still registered to legacy Host\HostVM.exe: reconfigure binPath in
+            -- place via sc.exe config to preserve logon account, recovery policy, start type, and
+            -- description without deleting/recreating the service.
+            local binPath = '\\"' .. expectedExe .. '\\" daemon ' .. _serviceName
+            local cmd = 'sc.exe config ' .. _serviceName .. ' binPath= "' .. binPath .. '"'
+            installx.LogPrint("Reconfigure service in place: " .. cmd)
+            installx.ProcessExecute(cmd, true, 60)
+        end
+        if not SamePath(ServiceExecutable(_serviceName), expectedExe) then
+            ErrorHint(string.format(_strResource.SERVICE_CONFIG_FAILED, _serviceName, expectedExe))
+            return false
         end
         HostCommand("service start " .. _serviceName, 120)
         -- ProcessExecute does not report the command's exit code: what counts is the service's

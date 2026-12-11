@@ -692,10 +692,17 @@ class EmbeddedResourceVerificationTest(unittest.TestCase):
             )
             for forbidden in (
                 "Host/HostVM.exe",
+                "Host/HostVM.pdb",
                 "Host/hostctrl.exe",
+                "Host/hostctrl.exe.bak",
                 "Host/hostvm.xml",
                 "Host/hostvm.default.xml",
                 "Host/hostvm.d/020-kbase.xml",
+                "Host/modules/pyhostvm/__init__.py",
+                "Host/nested/HostVM/foo.dll",
+                "Host/install_python_env.bat",
+                "Host/sub/install_python_env.bat",
+                "Host/modules/KeelBase/guarded/release/hostctrl.dll",
             ):
                 with self.subTest(forbidden=forbidden):
                     with self.assertRaises(SystemExit) as ctx:

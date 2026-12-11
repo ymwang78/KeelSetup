@@ -18,7 +18,8 @@ local MARKERS = {
 }
 local SYSTEM = "C:\\Windows\\System32"
 
-local installed, missing, args, files, dirFiles, registry, commands, ui, unzipped, failed, errors, chosenPath, serviceStates
+local installed, missing, args, files, fileText, dirFiles, registry, commands, ui, unzipped, failed, errors, chosenPath, serviceStates
+local failServiceConfig, pyVmPaths
 local freeBytes = 100 * 1024 * MB
 
 local function lower(path) return tostring(path or ""):lower() end
@@ -44,6 +45,7 @@ installx = {
                       ["hostvm.default.xml"] = true, ["hostvm.d"] = true, ["install_python_env.bat"] = true})[leaf:lower()] then
             if startsWith(path, ROOT .. "\\KeelHost\\") then return false end
         end
+        if key == lower(ROOT .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm") then return false end
         for itemKey, marker in pairs(MARKERS) do
             local base = ROOT .. "\\" .. marker
             if installed[itemKey] and (key == lower(base) or startsWith(path, base .. "\\")) then
@@ -64,7 +66,12 @@ installx = {
         registry[lower(path)][lower(name)] = value
         return true
     end,
-    RegDeleteValue = function() return true end,
+    RegDeleteValue = function(root, path, name)
+        table.insert(commands, "regdel " .. path .. "|" .. name)
+        local values = registry[lower(path)]
+        if values then values[lower(name)] = nil end
+        return true
+    end,
     RegDeleteKey = function() return true end,
     RegGetDefaultValue = function() return nil end,
     LogPrint = function() end,
@@ -100,6 +107,22 @@ installx = {
     DuiMessage = function() return true end,
     ProcessExecute = function(command)
         table.insert(commands, "exec " .. command)
+        if not failServiceConfig then
+            local exe, svc = command:match('^"([^"]+)"%s+service%s+install%s+(%S+)')
+            if exe and svc then
+                registry[lower("SYSTEM\\CurrentControlSet\\Services\\" .. svc)] = {
+                    imagepath = '"' .. exe .. '" daemon ' .. svc,
+                }
+            else
+                local scSvc, scBin = command:match('^sc%.exe%s+config%s+(%S+)%s+binPath=%s+"(.+)"$')
+                if scSvc and scBin then
+                    scBin = scBin:gsub('\\"', '"')
+                    local key = lower("SYSTEM\\CurrentControlSet\\Services\\" .. scSvc)
+                    registry[key] = registry[key] or {}
+                    registry[key].imagepath = scBin
+                end
+            end
+        end
         return true
     end,
     ProcessKill = function(name) table.insert(commands, "kill " .. name) return true end,
@@ -107,7 +130,26 @@ installx = {
     FilePathMkdir = function() return true end,
     -- Which directories get secured is tests/test_taijimpc6_security.lua's business.
     FilePathSecure = function(path) table.insert(commands, "secure " .. path) return true end,
-    HostVMInfoAttribute = function() return false end,
+    HostVMInfoAttribute = function(path, name, element)
+        local body = fileText[lower(path)]
+        if type(body) ~= "string" then return false end
+        local tag = element or "hostvm_info"
+        local elem = body:match("<" .. tag .. "%s([^>]*)>")
+        if not elem then return false end
+        local val = elem:match(name .. '%s*=%s*"([^"]*)"')
+        if val == nil then return false end
+        return val
+    end,
+    HostVMPyVmPaths = function(path) return pyVmPaths[lower(path)] or {} end,
+    FileReadText = function(path)
+        if fileText[lower(path)] ~= nil then return fileText[lower(path)], 0 end
+        return nil, 2
+    end,
+    FileWriteText = function(path, content)
+        fileText[lower(path)] = content
+        files[lower(path)] = true
+        return true, 0
+    end,
     FilePathChoose = function() return chosenPath end,
     FilePathUnzip = function(resourceIDs, directory)
         assert(directory == ROOT, directory)
@@ -118,9 +160,20 @@ installx = {
         table.insert(commands, "copy " .. src .. " -> " .. dst)
         if failIfExists and files[lower(dst)] then return false, 80 end
         files[lower(dst)] = true
+        if fileText[lower(src)] ~= nil then fileText[lower(dst)] = fileText[lower(src)] end
         local parent, leaf = dst:match("^(.*)\\([^\\]+)$")
         if parent and dirFiles[lower(parent)] then
             table.insert(dirFiles[lower(parent)], leaf)
+        end
+        return true, 0
+    end,
+    FilePathMove = function(src, dst)
+        table.insert(commands, "move " .. src .. " -> " .. dst)
+        files[lower(src)] = false
+        files[lower(dst)] = true
+        if fileText[lower(src)] ~= nil then
+            fileText[lower(dst)] = fileText[lower(src)]
+            fileText[lower(src)] = nil
         end
         return true, 0
     end,
@@ -162,8 +215,9 @@ end
 -- installedKeys: items installed under ROOT; missingRes: archives this installer lacks.
 local function scenario(options)
     options = options or {}
-    installed, missing, args, files, dirFiles = {}, {}, options.args or {}, {}, {}
+    installed, missing, args, files, fileText, dirFiles = {}, {}, options.args or {}, {}, {}, {}
     registry, commands, unzipped, failed, errors = {}, {}, nil, nil, {}
+    failServiceConfig, pyVmPaths = options.failServiceConfig == true, {}
     ui = {visible = {}, text = {}, selected = {}, enabled = {}, attributes = {}, colors = {}, tab = 0}
     freeBytes = 100 * 1024 * MB
     for _, key in ipairs(options.installed or {}) do installed[key] = true end
@@ -189,6 +243,16 @@ local function scenario(options)
     end
     for _, p in ipairs(options.files or {}) do
         files[lower(p)] = true
+    end
+    for _, p in ipairs(options.absentFiles or {}) do
+        files[lower(p)] = false
+    end
+    for p, content in pairs(options.fileText or {}) do
+        files[lower(p)] = true
+        fileText[lower(p)] = content
+    end
+    for p, list in pairs(options.pyVmPaths or {}) do
+        pyVmPaths[lower(p)] = list
     end
     for d, list in pairs(options.dirFiles or {}) do
         local copy = {}
@@ -403,11 +467,17 @@ check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\200-custom.xml -> " .. 
 check(hasCommand("delete " .. ROOT .. "\\HostVM\\HostVM.exe")
       and hasCommand("delete " .. ROOT .. "\\HostVM\\hostctrl.exe"),
       "removed legacy HostVM executables")
-check(hasCommand("KeelHost\\KeelHost.exe\" service remove HostVM")
-      and hasCommand("KeelHost\\KeelHost.exe\" service install HostVM")
+check(hasCommand('sc.exe config HostVM binPath= "\\"' .. ROOT .. '\\KeelHost\\KeelHost.exe\\" daemon HostVM"')
+      and not hasCommand("service remove HostVM")
+      and not hasCommand("service install HostVM")
       and hasCommand("KeelHost\\KeelHost.exe\" service start HostVM"),
-      "re-registered and started HostVM service pointing to KeelHost.exe")
+      "reconfigured HostVM service in place via sc.exe config and started it")
+check(registry[lower("SYSTEM\\CurrentControlSet\\Services\\HostVM")].imagepath
+      == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" daemon HostVM',
+      "HostVM ImagePath updated in place")
 check(not hasCommand("service install KeelHost"), "did not create duplicate KeelHost service")
+check(hasCommand("regdel Software\\TaijiControl\\TaiJiMPC6\\Components|TaijiMPC.HostVM"),
+      "R1-12: legacy Components\\TaijiMPC.HostVM registry key cleaned up")
 
 -- Legacy site config priority: when both HostVM\keelhost.xml and HostVM\hostvm.xml exist,
 -- HostVM\keelhost.xml wins; likewise HostVM\keelhost.d\ wins over HostVM\hostvm.d\.
@@ -692,5 +762,158 @@ runUninstall({
 })
 check(not hasCommand("service stop") and not hasCommand("service remove") and not hasCommand("sc.exe delete"),
       "uninstall never touches foreign KeelHost or HostVM services")
+
+----------------------------------------------------------------------------------------------------
+-- Round 1 review coverage (R1-02, R1-06, R1-07, R1-09, R1-11, R1-12)
+----------------------------------------------------------------------------------------------------
+
+-- R1-02: Legacy site upgrading via /components=TaijiMPC.HostVM when existing WinPy313 lacks
+-- pykeelhost\tj010_start.py MUST automatically force Common.WinPy313 selection!
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    services = {"HostVM"},
+    files = {ROOT .. "\\HostVM\\HostVM.exe", ROOT .. "\\HostVM\\hostvm.xml"},
+    absentFiles = {ROOT .. "\\WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py"},
+    args = {components = "TaijiMPC.HostVM"},
+})
+check(ComponentSelected("TaijiMPC.KeelHost") and ComponentSelected("Common.WinPy313"),
+      "R1-02: legacy WinPy313 without pykeelhost forces Common.WinPy313 when upgrading HostVM")
+-- GUI unchecking Common.WinPy313 deselects TaijiMPC.KeelHost when WinPy313 lacks pykeelhost.
+OnSelChanged("item_Common_WinPy313", false)
+check(not ComponentSelected("TaijiMPC.KeelHost"),
+      "R1-02: deselecting WinPy313 drops KeelHost when installed WinPy313 lacks pykeelhost")
+
+-- R1-02: Existing WinPy313 carrying legacy pyhostvm also forces Common.WinPy313 upgrade; if
+-- WinPy313.7z is missing from the installer, silent install fails closed!
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    missing = {152},
+    files = {
+        ROOT .. "\\HostVM\\HostVM.exe",
+        ROOT .. "\\HostVM\\hostvm.xml",
+        ROOT .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm",
+    },
+    args = {components = "TaijiMPC.HostVM", s = true},
+})
+StartSetup()
+check(failed ~= nil and unzipped == nil,
+      "R1-02: stale WinPy313 with pyhostvm and missing WinPy313.7z fails closed")
+
+-- R1-11: Un-migrated legacy site upgrading ONLY Common.WinPy313 stops & restarts HostVM via
+-- HostVM\HostVM.exe (not KeelHost\KeelHost.exe).
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    files = {ROOT .. "\\HostVM\\HostVM.exe", ROOT .. "\\HostVM\\hostvm.xml"},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(hasCommand("HostVM\\HostVM.exe\" service stop HostVM"), "R1-11: stops legacy HostVM for WinPy313 upgrade")
+commands = {}
+check(PostSetup() == true, "R1-11: WinPy313-only PostSetup on legacy site succeeds")
+check(hasCommand("HostVM\\HostVM.exe\" service start HostVM") and not hasCommand("KeelHost\\KeelHost.exe"),
+      "R1-11: restarts legacy HostVM via HostVM\\HostVM.exe")
+
+-- R1-11: Legacy HostVM\ files with NO "HostVM" service registered -> ActiveHostServiceName()=="HostVM"
+-- and freshly installs "HostVM" pointing to KeelHost\KeelHost.exe.
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    files = {ROOT .. "\\HostVM\\hostvm.xml", ROOT .. "\\KeelHost\\keelhost.default.xml"},
+    args = {components = "TaijiMPC.KeelHost"},
+})
+check(ActiveHostServiceName() == "HostVM", "R1-11: file-only legacy site preserves HostVM service name")
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "R1-11: file-only legacy site PostSetup succeeds")
+check(hasCommand("KeelHost\\KeelHost.exe\" service install HostVM")
+      and hasCommand("KeelHost\\KeelHost.exe\" service start HostVM"),
+      "R1-11: installs and starts HostVM pointing to KeelHost.exe")
+
+-- R1-09: Foreign "KeelHost" service pointing outside root fails closed in StartSetup() BEFORE
+-- securing, stopping, or extracting anything!
+scenario({
+    keelhostXml = false,
+    serviceSpecs = {
+        KeelHost = {"running", "\"D:\\Other\\KeelHost\\KeelHost.exe\" daemon KeelHost"},
+    },
+    args = {components = "TaijiMPC.KeelHost", s = true},
+})
+StartSetup()
+check(failed ~= nil and failed:find("KeelHost", 1, true) ~= nil and failed:find("D:\\Other\\KeelHost\\KeelHost.exe", 1, true) ~= nil,
+      "R1-09: foreign KeelHost service fails closed: " .. tostring(failed))
+check(unzipped == nil and not hasCommand("secure ") and not hasCommand("service stop"),
+      "R1-09: foreign KeelHost aborts before securing, stopping, or extracting")
+
+-- R1-06: Service reconfiguration (sc.exe config) failure / read-back mismatch fails PostSetup closed!
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    failServiceConfig = true,
+    files = {ROOT .. "\\HostVM\\HostVM.exe", ROOT .. "\\HostVM\\hostvm.xml"},
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == false and #errors > 0 and errors[#errors]:find("HostVM", 1, true) ~= nil,
+      "R1-06: sc.exe config read-back failure fails PostSetup closed")
+check(not hasCommand("service start HostVM"), "R1-06: does not start service after failed reconfigure")
+
+-- R1-06: Fresh service install failure (ImagePath missing on read-back) also fails PostSetup closed!
+scenario({
+    keelhostXml = false,
+    failServiceConfig = true,
+    files = {ROOT .. "\\KeelHost\\keelhost.default.xml"},
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == false and #errors > 0 and errors[#errors]:find("KeelHost", 1, true) ~= nil,
+      "R1-06: fresh service install read-back failure fails PostSetup closed")
+check(not hasCommand("service start KeelHost"), "R1-06: does not start service after failed install")
+
+-- R1-07: Legacy HostVM\hostvm.xml with relative projects_dir/metadb_path backs up subvm.db and
+-- rewrites relative attributes to ../HostVM/... on migration; plus end-to-end PostSetup clears
+-- explicitly-present forbidden entries under KeelHost\ (moving hostvm.xml/hostvm.d to backup).
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    files = {
+        ROOT .. "\\HostVM\\HostVM.exe",
+        ROOT .. "\\HostVM\\projects\\subvm.db",
+        ROOT .. "\\KeelHost\\hostvm.xml",
+        ROOT .. "\\KeelHost\\hostvm.d",
+        ROOT .. "\\KeelHost\\HostVM.exe",
+        ROOT .. "\\KeelHost\\hostctrl.exe",
+    },
+    fileText = {
+        [ROOT .. "\\HostVM\\hostvm.xml"] =
+            '<hostvm>\n  <hostvm_info projects_dir="projects" metadb_path="projects/subvm.db" module_dir="custom_mods" />\n</hostvm>\n',
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "R1-07: relative-path migration & forbidden cleanup PostSetup succeeds")
+check(hasCommand("copy " .. ROOT .. "\\HostVM\\projects\\subvm.db -> " .. ROOT .. "\\HostVM\\projects\\subvm.db.pre-keelhost.bak"),
+      "R1-07: backed up legacy subvm.db before migration")
+local migratedXml = fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")]
+check(migratedXml ~= nil
+      and migratedXml:find('projects_dir="../HostVM/projects"', 1, true) ~= nil
+      and migratedXml:find('metadb_path="../HostVM/projects/subvm.db"', 1, true) ~= nil
+      and migratedXml:find('module_dir="../HostVM/custom_mods"', 1, true) ~= nil,
+      "R1-07: rewrote HostVM-relative attributes to ../HostVM/...: " .. tostring(migratedXml))
+check(hasCommand("move " .. ROOT .. "\\KeelHost\\hostvm.xml -> " .. ROOT .. "\\KeelHost\\legacy-backup-hostvm.xml")
+      and hasCommand("move " .. ROOT .. "\\KeelHost\\hostvm.d -> " .. ROOT .. "\\KeelHost\\legacy-backup-hostvm.d")
+      and hasCommand("delete " .. ROOT .. "\\KeelHost\\HostVM.exe")
+      and hasCommand("delete " .. ROOT .. "\\KeelHost\\hostctrl.exe"),
+      "R1-11: end-to-end PostSetup backs up stray hostvm.xml/hostvm.d and deletes stray binaries in KeelHost\\")
 
 print("Component selection: " .. count .. " cases passed")

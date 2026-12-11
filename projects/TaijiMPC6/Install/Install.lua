@@ -36,6 +36,10 @@ local _strResourceCN = {
 	LOADING = "正在加载",
 	KEELHOST_CONFIG_FAILED = "无法生成 KeelHost 配置文件: ",
 	KEELHOST_STALE_FAILED = "无法删除旧版本留下的宿主文件: ",
+	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s），请安装到那个目录或先处理该服务",
+	SERVICE_CONFIG_FAILED = "Windows 服务 %s 配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
+	WINPY_NEEDS_PYKEELHOST = "当前 WinPy313 缺少 pykeelhost（或残留旧版 pyhostvm），安装/升级 KeelHost 必须同时升级 WinPy313",
+	RELATIVE_PATH_MIGRATE_FAILED = "迁移老配置失败：%s 的相对路径 %s 依赖原 HostVM 目录基准且无法自动改写，请先修正配置后重试",
 	ICU_FAILED = "无法部署 ICU 运行库: ",
 	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 KeelHost 无法启动。请重启计算机后以管理员身份运行 %s",
 	VC_RUNTIME_NONE = "未安装",
@@ -68,6 +72,10 @@ local _strResourceEN = {
 	LOADING = "Loading",
 	KEELHOST_CONFIG_FAILED = "Failed to create the KeelHost config: ",
 	KEELHOST_STALE_FAILED = "Failed to delete a host file left by an earlier version: ",
+	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). Install into that directory or remove the conflicting service first",
+	SERVICE_CONFIG_FAILED = "Windows service %s configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
+	WINPY_NEEDS_PYKEELHOST = "The installed WinPy313 lacks pykeelhost (or still contains legacy pyhostvm); upgrading KeelHost requires upgrading WinPy313 together",
+	RELATIVE_PATH_MIGRATE_FAILED = "Failed to migrate legacy config: %s has relative path %s tied to the old HostVM directory and could not be rewritten automatically",
 	ICU_FAILED = "Failed to deploy the ICU runtime: ",
 	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and KeelHost need %s or newer to start. Restart the computer and run %s as administrator",
 	VC_RUNTIME_NONE = "not installed",
@@ -91,6 +99,14 @@ local _lang = 1  -- index into the {Chinese, English} name pairs below
 
 local KEELHOST_SERVICE = "KeelHost"
 local LEGACY_HOSTVM_SERVICE = "HostVM"
+local PYKEELHOST_MARKER = "WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py"
+local PYHOSTVM_DIR = "WinPy313\\python\\Lib\\site-packages\\pyhostvm"
+
+-- True when the installed WinPy313 provides pykeelhost and has no legacy pyhostvm conflict.
+function WinPyHasPyKeelHost()
+    return installx.FilePathExists(_dirCompany .. "\\" .. PYKEELHOST_MARKER) == true
+        and not installx.FilePathExists(_dirCompany .. "\\" .. PYHOSTVM_DIR)
+end
 
 -- An absolute path on a local drive ("C:\\..."): the services run as LocalSystem, which cannot use
 -- a mapped drive or another machine's share.
@@ -197,6 +213,19 @@ function ActiveHostServiceName()
         return LEGACY_HOSTVM_SERVICE
     end
     return KEELHOST_SERVICE
+end
+
+-- Fails closed before extraction when the target host Windows service already exists and belongs
+-- to another installation (e.g. a standalone KeelHost elsewhere on this machine).
+function CheckHostServiceOwner()
+    if not ComponentSelected("TaijiMPC.KeelHost") then
+        return true
+    end
+    local svcName = ActiveHostServiceName()
+    if ForeignServiceExists(svcName) then
+        return false, string.format(_strResource.SERVICE_TAKEN, svcName, tostring(ServiceExecutable(svcName)))
+    end
+    return true
 end
 
 -- Paths here are joined as root .. "\\" .. name, so the root keeps no trailing backslash ("D:\\"
@@ -383,6 +412,17 @@ local function DependsOn(item, key)
     return false
 end
 
+-- Whether an already-installed dependency satisfies `item` without re-selecting `dep`.
+-- KeelHost requires WinPy313 to provide pykeelhost without legacy pyhostvm: a legacy WinPy313 on
+-- disk does not satisfy KeelHost and must be upgraded together with it.
+local function DepSatisfied(item, dep)
+    if not _installed[dep] then return false end
+    if item.key == "TaijiMPC.KeelHost" and dep == "Common.WinPy313" then
+        return WinPyHasPyKeelHost()
+    end
+    return true
+end
+
 -- Selects or deselects one item and whatever its dependencies require; notes (optional) collects
 -- those extra changes for the hint line. Returns whether the item ends up as asked.
 function SelectComponent(key, on, notes)
@@ -396,14 +436,14 @@ function SelectComponent(key, on, notes)
         if _selected[key] then return true end
         for _, dep in ipairs(item.deps or {}) do
             local depItem = _items[dep]
-            if not _installed[dep] and (depItem == nil or depItem.info == nil) then
+            if not DepSatisfied(item, dep) and (depItem == nil or depItem.info == nil) then
                 if notes then table.insert(notes.missing, {key, dep}) end
                 return false
             end
         end
         _selected[key] = true
         for _, dep in ipairs(item.deps or {}) do
-            if not _selected[dep] and not _installed[dep] then
+            if not _selected[dep] and not DepSatisfied(item, dep) then
                 SelectComponent(dep, true, notes)
                 if notes then table.insert(notes.added, {dep, key}) end
             end
@@ -411,12 +451,10 @@ function SelectComponent(key, on, notes)
     else
         if not _selected[key] then return true end
         _selected[key] = nil
-        if not _installed[key] then
-            for _, other in ipairs(_order) do
-                if _selected[other.key] and DependsOn(other, key) then
-                    SelectComponent(other.key, false, notes)
-                    if notes then table.insert(notes.removed, {other.key, key}) end
-                end
+        for _, other in ipairs(_order) do
+            if _selected[other.key] and DependsOn(other, key) and not DepSatisfied(other, key) then
+                SelectComponent(other.key, false, notes)
+                if notes then table.insert(notes.removed, {other.key, key}) end
             end
         end
     end
@@ -475,7 +513,11 @@ function ApplyComponentArg(text)
             for _, item in ipairs(_order) do
                 if item.group.id:lower() == wanted or item.key:lower() == wanted then
                     found = true
-                    if not SelectComponent(item.key, true) and not _installed[item.key] then
+                    local satisfiedExisting = _installed[item.key]
+                    if item.key == "TaijiMPC.KeelHost" and not WinPyHasPyKeelHost() then
+                        satisfiedExisting = false
+                    end
+                    if not SelectComponent(item.key, true) and not satisfiedExisting then
                         table.insert(unavailable, item.key)
                     end
                 end
@@ -496,7 +538,7 @@ function ReconcileComponentDependencies(notes)
         for _, item in ipairs(_order) do
             if _selected[item.key] and LockedState(item) == nil then
                 for _, dep in ipairs(item.deps or {}) do
-                    if not _selected[dep] and not _installed[dep] then
+                    if not _selected[dep] and not DepSatisfied(item, dep) then
                         changed = true
                         local depItem = _items[dep]
                         if depItem and depItem.info and SelectComponent(dep, true, notes) then
@@ -1181,11 +1223,12 @@ function SecureInstallDirectories()
         end
     end
     -- Each directory once (two items fill Common\), with the private subdirectories of every item.
-    local dirs, private = {}, {}
-    local function addDir(dir, privNames)
+    local dirs, private, createPrivate = {}, {}, {}
+    local function addDir(dir, privNames, shouldCreateMissing)
         local key = dir:lower()
         if private[key] == nil then
             private[key] = {}
+            createPrivate[key] = shouldCreateMissing ~= false
             table.insert(dirs, dir)
         end
         for _, name in ipairs(privNames or {}) do
@@ -1196,13 +1239,17 @@ function SecureInstallDirectories()
         if ComponentPresent(item.key) then
             if item.key == "TaijiMPC.KeelHost" then
                 if ComponentSelected("TaijiMPC.KeelHost") or installx.FilePathExists(_dirCompany .. "\\KeelHost") then
-                    addDir("KeelHost", {"keelhost.d"})
-                elseif installx.FilePathExists(_dirCompany .. "\\HostVM") then
-                    addDir("HostVM", {"hostvm.d"})
+                    addDir("KeelHost", {"keelhost.d"}, true)
+                end
+                -- Always audit and lock down legacy HostVM\ (and its hostvm.d / keelhost.d) before
+                -- stopping services or copying any config/fragments/scripts into SYSTEM's KeelHost\.
+                -- Never create missing subdirs inside the legacy directory.
+                if IsLegacyHostVMSite() and installx.FilePathExists(_dirCompany .. "\\HostVM") then
+                    addDir("HostVM", {"hostvm.d", "keelhost.d"}, false)
                 end
             else
                 for _, dir in ipairs(item.dirs or {}) do
-                    addDir(dir, (item.privateSubdirs or {})[dir])
+                    addDir(dir, (item.privateSubdirs or {})[dir], true)
                 end
             end
         end
@@ -1216,13 +1263,15 @@ function SecureInstallDirectories()
             return false, problem, code
         end
         -- One that exists got its DACL in that call; one that does not is created now, without
-        -- access for Users, before the archive fills it.
-        for _, name in ipairs(names) do
-            local sub = path .. "\\" .. name
-            if not installx.FilePathExists(sub) then
-                secured, problem, code = installx.FilePathSecure(sub, false)
-                if not secured then
-                    return false, problem, code
+        -- access for Users, before the archive fills it (only for active component dirs).
+        if createPrivate[dir:lower()] then
+            for _, name in ipairs(names) do
+                local sub = path .. "\\" .. name
+                if not installx.FilePathExists(sub) then
+                    secured, problem, code = installx.FilePathSecure(sub, false)
+                    if not secured then
+                        return false, problem, code
+                    end
                 end
             end
         end
@@ -1260,6 +1309,16 @@ function StartSetup()
     end
     if optional == 0 then
         return fail(_strResource.NOTHING_SELECTED)
+    end
+
+    if ComponentSelected("TaijiMPC.KeelHost") and not ComponentSelected("Common.WinPy313")
+        and not WinPyHasPyKeelHost() then
+        return fail(_strResource.WINPY_NEEDS_PYKEELHOST)
+    end
+
+    local ownerOk, ownerError = CheckHostServiceOwner()
+    if not ownerOk then
+        return fail(ownerError)
     end
 
 	installx.LogPrint("CheckDiskSpace ...")
@@ -1303,11 +1362,217 @@ function StartSetup()
 	installx.FilePathUnzip(resourceIDs, _dirCompany)
 end
 
+-- Moves a legacy file or directory inside `parentDir` to a non-conflicting backup name
+-- (`legacy-backup-<baseName>[-N]`) so KeelHost never refuses to start and no user file is lost.
+local function MoveToLegacyBackup(path, parentDir, baseName)
+    if not installx.FilePathExists(path) then
+        return true
+    end
+    local candidate = parentDir .. "\\legacy-backup-" .. baseName
+    if installx.FilePathExists(candidate) then
+        local idx = 1
+        while installx.FilePathExists(candidate .. "-" .. idx) do
+            idx = idx + 1
+        end
+        candidate = candidate .. "-" .. idx
+    end
+    if installx.FilePathMove then
+        local ok, moveErr = installx.FilePathMove(path, candidate)
+        if ok then
+            installx.LogPrint("Backed up legacy entry: " .. path .. " -> " .. candidate)
+            return true
+        end
+        installx.LogPrint("Failed to move legacy entry " .. path .. " -> " .. candidate .. ": ", moveErr)
+        return false
+    end
+    -- Fallback for minimal environments without FilePathMove: copy file (if not dir) then delete.
+    installx.FilePathCopy(path, candidate, true)
+    return installx.FilePathDelete(path) == true
+end
+
+-- Backs up the legacy site's metadb (subvm.db) before migrating from HostVM\ to KeelHost\.
+local function BackupLegacyMetadb(legacyConfigPath)
+    local metadb = installx.HostVMInfoAttribute(legacyConfigPath, "metadb_path")
+    if type(metadb) ~= "string" or metadb == "" then
+        return true
+    end
+    local path = metadb:gsub("/", "\\")
+    if path:match("^\\") or (path:match("^%a:") and not IsLocalAbsolutePath(path)) then
+        return true
+    elseif not IsLocalAbsolutePath(path) then
+        path = _dirCompany .. "\\HostVM\\" .. path
+    end
+    path = CollapsePath(path)
+    if not installx.FilePathExists(path) then
+        return true
+    end
+    local backupPath = path .. ".pre-keelhost.bak"
+    if installx.FilePathExists(backupPath) then
+        installx.LogPrint("Keep existing metadb backup: " .. backupPath)
+        return true
+    end
+    local ok, copyErr = installx.FilePathCopy(path, backupPath, true)
+    if not ok and copyErr ~= 80 and copyErr ~= 183 then
+        ErrorHint(_strResource.KEELHOST_CONFIG_FAILED .. backupPath)
+        return false
+    end
+    installx.LogPrint("Backed up legacy metadb: " .. path .. " -> " .. backupPath)
+    return true
+end
+
+-- True when a migrated config attribute has a relative path rooted inside HostVM\ (not absolute
+-- and not starting with ".."), which would change meaning once the config moves to KeelHost\.
+local function NeedsHostDirRelativeRewrite(attr, value)
+    if type(value) ~= "string" or value == "" then return false end
+    local val = value:gsub("\\", "/")
+    if val:match("^%a:/") or val:match("^/") or val:match("^%a:") then return false end
+    if val == ".." or val:match("^%.%./") then return false end
+    local cleaned = val:gsub("^%./+", "")
+    if attr == "module_dir" and (cleaned == "" or cleaned:lower() == "modules") then return false end
+    return true
+end
+
+local function RewriteRelativeToLegacyHostDir(value)
+    local val = value:gsub("\\", "/")
+    local cleaned = val:gsub("^%./+", "")
+    if cleaned == "" or cleaned == "." then
+        return "../HostVM"
+    end
+    return "../HostVM/" .. cleaned
+end
+
+local function EscapeLuaPattern(text)
+    return tostring(text):gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1")
+end
+
+-- Rewrites active (non-commented) <hostvm_info> relative path attributes in a migrated
+-- KeelHost\keelhost.xml so paths that used to resolve under HostVM\ keep resolving to the same
+-- directories via ../HostVM/... . Fails closed if a relative path cannot be safely rewritten.
+local function RewriteMigratedRelativePaths(siteConfig)
+    local rewrites = {}
+    for _, attr in ipairs({"projects_dir", "metadb_path", "module_dir"}) do
+        local value = installx.HostVMInfoAttribute(siteConfig, attr)
+        if NeedsHostDirRelativeRewrite(attr, value) then
+            table.insert(rewrites, {attr = attr, old = value, new = RewriteRelativeToLegacyHostDir(value)})
+        end
+    end
+    local logPath = installx.HostVMInfoAttribute(siteConfig, "log_path", "logcollector_info")
+    if NeedsHostDirRelativeRewrite("log_path", logPath) and logPath:gsub("\\", "/"):gsub("^%./+", ""):lower() ~= "log" then
+        installx.LogPrint("Note: migrated keelhost.xml has relative logcollector_info/@log_path=" .. logPath
+                          .. " (will now resolve under KeelHost\\)")
+    end
+    if #rewrites == 0 then
+        return true
+    end
+    if not installx.FileReadText or not installx.FileWriteText then
+        ErrorHint(string.format(_strResource.RELATIVE_PATH_MIGRATE_FAILED, rewrites[1].attr, rewrites[1].old))
+        return false
+    end
+    local content = installx.FileReadText(siteConfig)
+    if type(content) ~= "string" then
+        ErrorHint(string.format(_strResource.RELATIVE_PATH_MIGRATE_FAILED, rewrites[1].attr, rewrites[1].old))
+        return false
+    end
+    -- Protect XML comments so a commented-out <hostvm_info> is never rewritten.
+    local comments = {}
+    local masked = content:gsub("<!%-%-.-%-%->", function(c)
+        table.insert(comments, c)
+        return "\1COMMENT_" .. #comments .. "\2"
+    end)
+    local updated, tagMatched = masked:gsub("(<hostvm_info%s[^>]*>)", function(tag)
+        for _, rw in ipairs(rewrites) do
+            local patDouble = "(" .. rw.attr .. '%s*=%s*")' .. EscapeLuaPattern(rw.old) .. '(")'
+            local patSingle = "(" .. rw.attr .. "%s*=%s*')" .. EscapeLuaPattern(rw.old) .. "(')"
+            local replaced, n = tag:gsub(patDouble, "%1" .. rw.new:gsub("%%", "%%%%") .. "%2", 1)
+            if n == 0 then
+                replaced = tag:gsub(patSingle, "%1" .. rw.new:gsub("%%", "%%%%") .. "%2", 1)
+            end
+            tag = replaced
+        end
+        return tag
+    end, 1)
+    if tagMatched == 0 then
+        ErrorHint(string.format(_strResource.RELATIVE_PATH_MIGRATE_FAILED, rewrites[1].attr, rewrites[1].old))
+        return false
+    end
+    updated = updated:gsub("\1COMMENT_(%d+)\2", function(idx) return comments[tonumber(idx)] end)
+    if not installx.FileWriteText(siteConfig, updated) then
+        ErrorHint(string.format(_strResource.RELATIVE_PATH_MIGRATE_FAILED, rewrites[1].attr, rewrites[1].old))
+        return false
+    end
+    for _, rw in ipairs(rewrites) do
+        local verified = installx.HostVMInfoAttribute(siteConfig, rw.attr)
+        if verified ~= rw.new then
+            ErrorHint(string.format(_strResource.RELATIVE_PATH_MIGRATE_FAILED, rw.attr, rw.old))
+            return false
+        end
+        installx.LogPrint("Rewrote migrated " .. rw.attr .. ": " .. rw.old .. " -> " .. rw.new)
+    end
+    return true
+end
+
+-- Copies relative vmtype="py" scripts referenced by a migrated XML (main config or fragment) from
+-- HostVM\ into KeelHost\ when KeelHost\ does not already ship that script. Logs a clear migration
+-- warning if a copied custom script still references pyhostvm.
+function MigratePyScriptsForXml(xmlPath, isFragment)
+    if not installx.HostVMPyVmPaths then
+        return true
+    end
+    local vmpaths = installx.HostVMPyVmPaths(xmlPath, isFragment == true)
+    if vmpaths == nil then
+        return true
+    end
+    for _, raw in ipairs(vmpaths) do
+        if type(raw) == "string" and raw ~= "" then
+            local rel = raw:gsub("/", "\\"):gsub("^%.\\", "")
+            local isAbs = IsLocalAbsolutePath(rel) or rel:match("^\\") or rel:match("^%a:")
+            local isParentRel = (rel == ".." or rel:match("^%.%.\\"))
+            if not isAbs and not isParentRel then
+                -- Reject embedded ".." traversal segments.
+                local unsafe = false
+                for seg in rel:gmatch("[^\\]+") do
+                    if seg == ".." then unsafe = true break end
+                end
+                if not unsafe then
+                    local src = _dirCompany .. "\\HostVM\\" .. rel
+                    local dst = _dirCompany .. "\\KeelHost\\" .. rel
+                    if not installx.FilePathExists(dst) then
+                        if installx.FilePathExists(src) then
+                            local parent = dst:match("^(.*)\\[^\\]+$")
+                            if parent and not installx.FilePathExists(parent) then
+                                installx.FilePathMkdir(parent)
+                            end
+                            local ok, copyErr = installx.FilePathCopy(src, dst, true)
+                            if not ok and copyErr ~= 80 and copyErr ~= 183 then
+                                ErrorHint(_strResource.KEELHOST_CONFIG_FAILED .. dst)
+                                return false
+                            end
+                            installx.LogPrint("Migrated legacy py script: " .. src .. " -> " .. dst)
+                            if installx.FileReadText then
+                                local body = installx.FileReadText(dst)
+                                if type(body) == "string" and body:lower():find("pyhostvm", 1, true) then
+                                    installx.LogPrint("WARNING: migrated script " .. dst
+                                                      .. " still imports 'pyhostvm'; update it to 'pykeelhost' (see UPGRADING.md)")
+                                end
+                            end
+                        else
+                            installx.LogPrint("WARNING: migrated XML " .. xmlPath
+                                              .. " references py script not found in HostVM\\ or KeelHost\\: " .. rel)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return true
+end
+
 -- The package ships KeelHost\keelhost.default.xml but never keelhost.xml: once keelhost.xml exists
 -- it belongs to the site (ports, thread counts, projects_dir), so an upgrade must keep it.
--- When upgrading a legacy HostVM site, migrate HostVM\keelhost.xml (preferred) or HostVM\hostvm.xml
--- into KeelHost\keelhost.xml before falling back to keelhost.default.xml. Any stray hostvm.xml
--- inside KeelHost\ is removed so KeelHost.exe never refuses to start.
+-- When upgrading a legacy HostVM site, backs up subvm.db, migrates HostVM\keelhost.xml (preferred)
+-- or HostVM\hostvm.xml into KeelHost\keelhost.xml, rewrites HostVM\-relative path attributes, and
+-- migrates any relative py scripts declared in the main config. Any stray KeelHost\hostvm.xml is
+-- backed up and moved out of the way so KeelHost.exe never refuses to start.
 -- Returns false when a site cannot get a valid KeelHost\keelhost.xml, after showing the error.
 function InstallHostConfig()
     local keelhostDir = _dirCompany .. "\\KeelHost"
@@ -1320,15 +1585,18 @@ function InstallHostConfig()
     if installx.FilePathExists(siteConfig) then
         installx.LogPrint("Keep existing KeelHost config: " .. siteConfig)
     else
-        local source, label
+        local source, label, fromLegacyHostVM = nil, nil, false
         if installx.FilePathExists(legacyKeelHostConfig) then
-            source, label = legacyKeelHostConfig, "legacy HostVM\\keelhost.xml"
+            source, label, fromLegacyHostVM = legacyKeelHostConfig, "legacy HostVM\\keelhost.xml", true
         elseif installx.FilePathExists(legacyHostVMConfig) then
-            source, label = legacyHostVMConfig, "legacy HostVM\\hostvm.xml"
+            source, label, fromLegacyHostVM = legacyHostVMConfig, "legacy HostVM\\hostvm.xml", true
         elseif installx.FilePathExists(strayHostVMConfig) then
             source, label = strayHostVMConfig, "KeelHost\\hostvm.xml"
         else
             source, label = defaultConfig, defaultConfig
+        end
+        if fromLegacyHostVM and not BackupLegacyMetadb(source) then
+            return false
         end
         -- CopyFile bFailIfExists also protects a config created after the existence check.
         if not installx.FilePathCopy(source, siteConfig, true) then
@@ -1336,15 +1604,23 @@ function InstallHostConfig()
             return false
         end
         installx.LogPrint("Created KeelHost config " .. siteConfig .. " from " .. label)
+        if fromLegacyHostVM then
+            if not RewriteMigratedRelativePaths(siteConfig) then
+                installx.FilePathDelete(siteConfig)
+                return false
+            end
+            if not MigratePyScriptsForXml(siteConfig, false) then
+                return false
+            end
+        end
     end
 
     -- KeelHost.exe refuses to start if hostvm.xml exists in its directory.
     if installx.FilePathExists(strayHostVMConfig) then
-        if not installx.FilePathDelete(strayHostVMConfig) then
+        if not MoveToLegacyBackup(strayHostVMConfig, keelhostDir, "hostvm.xml") then
             ErrorHint(_strResource.KEELHOST_STALE_FAILED .. strayHostVMConfig)
             return false
         end
-        installx.LogPrint("Removed legacy config inside KeelHost directory: " .. strayHostVMConfig)
     end
     return true
 end
@@ -1369,6 +1645,7 @@ local function MigrateFragmentsFromDir(srcDir, dstDir)
                 local src = srcDir .. "\\" .. name
                 local ok, copyErr = installx.FilePathCopy(src, dst, true)
                 if not ok and copyErr ~= 80 and copyErr ~= 183 then
+                    if installx.FilePathExists(dst) then installx.FilePathDelete(dst) end
                     installx.LogPrint("Failed to migrate fragment " .. src .. " -> " .. dst .. ": ", copyErr)
                     return nil, dst
                 end
@@ -1383,15 +1660,17 @@ local function MigrateFragmentsFromDir(srcDir, dstDir)
 end
 
 -- Templates never overwrite site XML. On legacy HostVM upgrades (when KeelHost\keelhost.d\ has no
--- .xml files yet), copies *.xml fragments from HostVM\keelhost.d\ and HostVM\hostvm.d\ into
--- KeelHost\keelhost.d\ without overwriting existing site files. Any stray KeelHost\hostvm.d\ is
--- migrated and deleted so KeelHost.exe never refuses to start. A pending marker prevents incomplete
--- template copies from being accepted as site configuration after a crash or a failed rollback.
+-- .xml files yet, or when resuming an interrupted migration marked by .keelhost-migration.pending),
+-- atomically migrates *.xml fragments from HostVM\keelhost.d\ and HostVM\hostvm.d\ plus any
+-- relative vmtype="py" scripts they reference into KeelHost\. Any stray KeelHost\hostvm.d\ is
+-- migrated and moved to a backup name so KeelHost.exe never refuses to start. Pending markers
+-- prevent partial migrations or template copies from being accepted as complete site config.
 function InstallHostFragments()
     local keelhostDir = _dirCompany .. "\\KeelHost"
     local directory = keelhostDir .. "\\keelhost.d"
     local pending = directory .. "\\.keelhost-fragments.pending"
     local legacyPending = directory .. "\\.hostvm-fragments.pending"
+    local migrationPending = directory .. "\\.keelhost-migration.pending"
     local function failed(path)
         ErrorHint(_strResource.KEELHOST_CONFIG_FAILED .. path)
         return false
@@ -1405,16 +1684,15 @@ function InstallHostFragments()
         return failed(legacyPending)
     end
 
-    -- Migrate and remove any stray KeelHost\hostvm.d\ (KeelHost.exe refuses to start with it).
+    -- Migrate and back up any stray KeelHost\hostvm.d\ (KeelHost.exe refuses to start with it).
     local strayDir = keelhostDir .. "\\hostvm.d"
     if installx.FilePathExists(strayDir) then
         local moved, badPath = MigrateFragmentsFromDir(strayDir, directory)
         if moved == nil then return failed(badPath) end
-        if not installx.FilePathDelete(strayDir) then
+        if not MoveToLegacyBackup(strayDir, keelhostDir, "hostvm.d") then
             ErrorHint(_strResource.KEELHOST_STALE_FAILED .. strayDir)
             return false
         end
-        installx.LogPrint("Removed legacy fragment directory inside KeelHost: " .. strayDir)
     end
 
     local files, errorCode = installx.FilePathListFiles(directory)
@@ -1422,24 +1700,68 @@ function InstallHostFragments()
         installx.LogPrint("Cannot enumerate KeelHost fragments: ", errorCode)
         return failed(directory)
     end
+    local hasExistingXml = false
     for _, name in ipairs(files) do
         if name:lower():match("%.xml$") then
-            installx.LogPrint("Keep existing KeelHost fragments: " .. directory)
-            return true
+            hasExistingXml = true
+            break
+        end
+    end
+    local resumingMigration = installx.FilePathExists(migrationPending)
+    if hasExistingXml and not resumingMigration then
+        installx.LogPrint("Keep existing KeelHost fragments: " .. directory)
+        return true
+    end
+
+    -- Collect legacy fragments to migrate (HostVM\keelhost.d\ wins over HostVM\hostvm.d\).
+    local legacySources, seenNames = {}, {}
+    for _, legacyDir in ipairs({_dirCompany .. "\\HostVM\\keelhost.d", _dirCompany .. "\\HostVM\\hostvm.d"}) do
+        if installx.FilePathExists(legacyDir) then
+            local srcFiles, err = installx.FilePathListFiles(legacyDir)
+            if srcFiles == nil then
+                installx.LogPrint("Cannot enumerate legacy fragments in " .. legacyDir .. ": ", err)
+                return failed(legacyDir)
+            end
+            table.sort(srcFiles)
+            for _, name in ipairs(srcFiles) do
+                if name:lower():match("%.xml$") and not seenNames[name:lower()] then
+                    seenNames[name:lower()] = true
+                    table.insert(legacySources, {src = legacyDir .. "\\" .. name, dst = directory .. "\\" .. name})
+                end
+            end
         end
     end
 
-    -- No site fragments in KeelHost\keelhost.d\ yet: migrate legacy HostVM fragments if present
-    -- (HostVM\keelhost.d\ takes precedence over HostVM\hostvm.d\).
-    local migrated = 0
-    for _, legacyDir in ipairs({_dirCompany .. "\\HostVM\\keelhost.d", _dirCompany .. "\\HostVM\\hostvm.d"}) do
-        local moved, badPath = MigrateFragmentsFromDir(legacyDir, directory)
-        if moved == nil then return failed(badPath) end
-        migrated = migrated + moved
-    end
-    if migrated > 0 then
-        installx.LogPrint("Migrated " .. migrated .. " legacy fragment(s) into " .. directory)
-        return true
+    if #legacySources > 0 or resumingMigration then
+        if not resumingMigration and not installx.FilePathCreateDirectory(migrationPending) then
+            return failed(migrationPending)
+        end
+        local migrated = 0
+        for _, entry in ipairs(legacySources) do
+            if not installx.FilePathExists(entry.dst) then
+                local ok, copyErr = installx.FilePathCopy(entry.src, entry.dst, true)
+                if not ok and copyErr ~= 80 and copyErr ~= 183 then
+                    if installx.FilePathExists(entry.dst) then installx.FilePathDelete(entry.dst) end
+                    -- Retain migrationPending so a retry resumes and copies the remaining fragments.
+                    installx.LogPrint("Legacy fragment migration interrupted at " .. entry.dst .. "; retry will resume")
+                    return failed(entry.dst)
+                end
+                if ok then
+                    migrated = migrated + 1
+                    installx.LogPrint("Migrated legacy fragment: " .. entry.src .. " -> " .. entry.dst)
+                end
+            end
+            if not MigratePyScriptsForXml(entry.dst, true) then
+                return false
+            end
+        end
+        if not installx.FilePathDelete(migrationPending) then
+            return failed(migrationPending)
+        end
+        if migrated > 0 or resumingMigration then
+            installx.LogPrint("Completed legacy fragment migration into " .. directory .. " (" .. migrated .. " copied)")
+            return true
+        end
     end
 
     local siteNames = installx.HostVMSubvmNames(keelhostDir .. "\\keelhost.xml", false)
@@ -1599,11 +1921,19 @@ function RemoveStaleHostFiles()
     for _, entry in ipairs(FORBIDDEN_KEELHOST_ENTRIES) do
         local path = keelhostDir .. entry
         if installx.FilePathExists(path) then
-            if not installx.FilePathDelete(path) then
-                ErrorHint(_strResource.KEELHOST_STALE_FAILED .. path)
-                return false
+            local lowerEntry = entry:lower()
+            if lowerEntry == "hostvm.xml" or lowerEntry == "hostvm.d" then
+                if not MoveToLegacyBackup(path, _dirCompany .. "\\KeelHost", entry) then
+                    ErrorHint(_strResource.KEELHOST_STALE_FAILED .. path)
+                    return false
+                end
+            else
+                if not installx.FilePathDelete(path) then
+                    ErrorHint(_strResource.KEELHOST_STALE_FAILED .. path)
+                    return false
+                end
+                installx.LogPrint("Removed forbidden legacy entry from KeelHost: " .. path)
             end
-            installx.LogPrint("Removed forbidden legacy entry from KeelHost: " .. path)
         end
     end
     for _, rel in ipairs(LEGACY_HOSTVM_BINARIES) do
@@ -1615,6 +1945,15 @@ function RemoveStaleHostFiles()
             end
             installx.LogPrint("Removed legacy executable after migration to KeelHost: " .. path)
         end
+    end
+    -- Remove legacy pyhostvm package left in WinPy313\ when upgrading WinPy313 or KeelHost.
+    local legacyPyhostvm = _dirCompany .. "\\" .. PYHOSTVM_DIR
+    if installx.FilePathExists(legacyPyhostvm) then
+        if not installx.FilePathDelete(legacyPyhostvm) then
+            ErrorHint(_strResource.KEELHOST_STALE_FAILED .. legacyPyhostvm)
+            return false
+        end
+        installx.LogPrint("Removed legacy pyhostvm package from WinPy313: " .. legacyPyhostvm)
     end
     return true
 end
@@ -1867,6 +2206,9 @@ function PostSetup()
             installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, COMPONENTS_KEY, item.key, _VERSION)
         end
     end
+    if keelhost then
+        installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE, COMPONENTS_KEY, "TaijiMPC.HostVM")
+    end
 
     SetupComponentService("DataService.Svr", 30)
     SetupComponentService("DataService.Client", 30)
@@ -1892,18 +2234,30 @@ function PostSetup()
         local svcName = _hostServiceName or ActiveHostServiceName()
         local keelhostExe = _dirCompany .. "\\KeelHost\\KeelHost.exe"
         if ServiceExists(svcName) then
-            if ServiceBelongsToInstallRoot(svcName) then
-                local regExe = ServiceExecutable(svcName)
-                if not SamePath(regExe, keelhostExe) then
-                    KeelHost("service remove " .. svcName)
-                    KeelHost("service install " .. svcName)
-                end
-                KeelHost("service start " .. svcName)
-            else
-                installx.LogPrint("Skip host service " .. svcName .. ": belongs to another installation (" .. tostring(ServiceExecutable(svcName)) .. ")")
+            if not ServiceBelongsToInstallRoot(svcName) then
+                ErrorHint(string.format(_strResource.SERVICE_TAKEN, svcName, tostring(ServiceExecutable(svcName))))
+                return false
             end
+            local regExe = ServiceExecutable(svcName)
+            if not SamePath(regExe, keelhostExe) then
+                -- Update binPath in place (UPGRADING.md C.3) so service account, recovery policy,
+                -- startup type and description are preserved without DeleteService/1072 races.
+                local binPath = '\\"' .. keelhostExe .. '\\" daemon ' .. svcName
+                installx.ProcessExecute('sc.exe config ' .. svcName .. ' binPath= "' .. binPath .. '"', true, 60)
+                local verified = ServiceExecutable(svcName)
+                if not SamePath(verified, keelhostExe) then
+                    ErrorHint(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
+                    return false
+                end
+            end
+            KeelHost("service start " .. svcName)
         else
             KeelHost("service install " .. svcName)
+            local verified = ServiceExecutable(svcName)
+            if not SamePath(verified, keelhostExe) then
+                ErrorHint(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
+                return false
+            end
             KeelHost("service start " .. svcName)
         end
     elseif _restartHostService and _hostServiceName then

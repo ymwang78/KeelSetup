@@ -1,18 +1,21 @@
 # TaijiMPC6 KeelHost templates
 
 `InstallHostFragments()` runs before service registration in `PostSetup()`.
-It enumerates immediate files in `KeelHost/keelhost.d`. Any `.xml` file (case insensitive)
-preserves the entire existing configuration. When migrating a legacy HostVM site whose
-`KeelHost/keelhost.d` has no `.xml` files yet, existing `*.xml` fragments from
-`HostVM/keelhost.d` and `HostVM/hostvm.d` are copied in without overwriting. Otherwise it
-copies `1xx-*.xml.template` to `1xx-*.xml`, retaining templates and passing `true` as
-`FilePathCopy`'s `bFailIfExists` argument. A failed copy rolls back files created in this
-attempt, including any partial failed copy, and aborts setup. A persistent
-`.keelhost-fragments.pending` directory is created exclusively before copying. It is removed
-only after successful initialization or a verified clean rollback. If it (or legacy
+It enumerates immediate files in `KeelHost/keelhost.d`. When migrating a legacy HostVM site whose
+`KeelHost/keelhost.d` has no `.xml` files yet—or when a prior interrupted migration left the
+`.keelhost-migration.pending` directory marker—existing `*.xml` fragments from `HostVM/keelhost.d`
+and `HostVM/hostvm.d` are copied in without overwriting (along with any relative `vmtype="py"`
+scripts referenced by `<subvm_info vmpath="..."/>`), removing `.keelhost-migration.pending` only
+after all legacy fragments succeed. Once migrated (no `.keelhost-migration.pending` and at least
+one `.xml` present), any `.xml` file (case insensitive) preserves the entire existing configuration.
+Otherwise it copies `1xx-*.xml.template` to `1xx-*.xml`, retaining templates and passing `true` as
+`FilePathCopy`'s `bFailIfExists` argument. A failed copy rolls back files created in this attempt,
+including any partial failed copy, and aborts setup. A persistent `.keelhost-fragments.pending`
+directory is created exclusively before template copying and removed only after successful
+initialization or a verified clean rollback. If `.keelhost-fragments.pending` (or legacy
 `.hostvm-fragments.pending`) remains, subsequent attempts abort before the existing XML check;
-recover the generated files before removing this marker manually. Missing templates or
-enumeration errors also abort setup.
+recover the generated files before removing this marker manually. Missing templates or enumeration
+errors also abort setup.
 
 `installx.FilePathListFiles(directory)` returns an array of immediate file names,
 excluding directories. Failure returns `nil, win32Error`; an empty directory returns

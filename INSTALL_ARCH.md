@@ -135,7 +135,7 @@ rootKey 枚举：0=HKCR, 1=HKCU, 2=HKLM, 3=HKU, 4=HKCC
 用户点击"开始安装"
     │
     ├─ RunAsAdmin()              # UAC 提权
-    ├─ KillProcesses()           # 停止并卸载 HostVM/HostPy 服务，杀掉 MPC/OPCSim 进程
+    ├─ KillProcesses()           # 停止已有 KeelHost / HostVM / HostVM5 服务，杀掉 MPC/OPCSim 进程
     ├─ CheckDiskSpace()          # 系统盘 >10MB，安装盘 >500MB
     ├─ FilePathMkdir(destDir)    # 确保安装目录存在
     │
@@ -146,18 +146,17 @@ rootKey 枚举：0=HKCR, 1=HKCU, 2=HKLM, 3=HKU, 4=HKCC
     │               完成后 PostMessage → HandleCustomMessage → PostSetup()
     │
     └─ PostSetup()
-            ├─      装 HostVM 时删掉旧版本留下、新包已经不带的文件（RemoveStaleHostVMFiles()：HostVM\modules\py\zcepy.dll，现在随 zce.dll 放在 HostVM\，旧的那份会先被 py 模块加载；HostVM\zcepy.dll 在时才删，旧布局的包里它是唯一的一份；删不掉就安装失败）
+            ├─      装 KeelHost 时删掉旧版本留下、新包已经不带的文件（RemoveStaleHostFiles()：KeelHost\modules\py\zcepy.dll、KeelHost\ 下旧名 HostVM.exe/hostctrl.exe 及 WinPy313 中遗留的 pyhostvm 目录；删不掉就安装失败）
             ├─      System32 没有 icu.dll 时，把 Common\icu 的 icu.dll、icuuc.dll 拷进 TaiJiMPC6\（InstallIcuFallback()；拷不进去且目标不存在就安装失败）；System32 有 icu.dll 时删掉 TaiJiMPC6\icu.dll（以前的后备或手工放的，会盖住系统那份；删不掉就安装失败）
             ├─ 94%  vc_redist.x64.exe /install /quiet /norestart（InstallVcRuntime()：已装的 x64 运行库不低于随包版本才跳过；装完仍低就安装失败）
             ├─ 94%  GBDA_Install_Prereq_x86.msi（OPC DA，注册表判断跳过）
             ├─ 95%  GBDA_Install_Prereq_x64.msi（OPC DA x64，注册表判断跳过）
             ├─ 96%  TaiJiOPCSim.exe -RegServer + 手动写 COM 类别与 DCOM 身份（AppID，RunAs=Interactive User）注册表（RegisterTaiJiOPCSim()；没装 TaiJiOPCSim 就跳过）
             ├─ 96%  haspdinst.exe -install -nomsg（Sentinel LDK 运行时，已装版本低于 10.33 或读不到才安装）
-            ├─ 96%  install_python_env.bat（Python 虚拟环境初始化）
             ├─ 97%  写注册表（InstallPath、APPPath、Version、PythonEnv）× HKLM + WOW6432Node
             ├─ 97%  创建桌面快捷方式（TaiJiMPC5.lnk、TaiJiMPC6.lnk）
             ├─ 97%  创建开始菜单快捷方式
-            ├─ 98%  HostVM/HostPy 服务 install + start
+            ├─ 98%  KeelHost 服务注册/原地切换（新装注册 KeelHost；老现场升级保 HostVM 服务名并通过 sc.exe config 原地切到 KeelHost\KeelHost.exe 并读回校验）+ start；MPC5 为 HostVM5 服务（HostVM5\KeelHost.exe）
             ├─ 99%  写卸载注册表（Uninstall\TaiJiMPC5）
             └─ 100% 完成
 ```
@@ -282,10 +281,10 @@ installx.FilePathUnzip("C:\\path\\to\\file.7z", destDir, 0)
 C:\TaijiControl\               ← _dirCompany（可自定义）
     TaiJiMPC5\TaiJiMPC.exe     ← _dirExeFullPath
     TaiJiMPC6\TaiJiMPC.exe     ← _dirExe6FullPath
-    WinPy312\python\           ← Python 解释器
-    WinPy312\python\Scripts\
-    HostVM\HostVM.exe          ← Windows 服务（HostVM）
-    HostPy\HostPy.exe          ← Windows 服务（HostPy）
+    WinPy313\python\           ← Python 解释器（含 pykeelhost）
+    WinPy313\python\Scripts\
+    KeelHost\KeelHost.exe      ← Windows 服务（新装为 KeelHost；老现场升级保留 HostVM 服务名）
+    HostVM5\KeelHost.exe       ← TaijiMPC5 独立 Windows 服务（HostVM5）
     TaiJiOPCSim\bin\TaiJiOPCSim.exe
     Common\
         opc\GBDA_Install_Prereq_x86.msi
@@ -301,8 +300,8 @@ HKLM\Software\TaijiControl
     InstallPath = _dirCompany
     TaiJiMPC5\APPPath = ...\TaiJiMPC5\TaiJiMPC.exe
     TaiJiMPC5\Version = 5.2.41.1
-    PythonEnv\InstallPath = ...\WinPy312\python
-    PythonEnv\Version = 3.12
+    PythonEnv\InstallPath = ...\WinPy313\python
+    PythonEnv\Version = 3.13
 
 HKLM\Software\WOW6432Node\TaijiControl   ← 32位兼容副本
 

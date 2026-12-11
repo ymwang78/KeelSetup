@@ -11,7 +11,8 @@ local ROOT = "C:\\Test path\\中文"
 local KEELHOST = ROOT .. "\\KeelHost\\"
 local LEGACY = ROOT .. "\\HostVM\\"
 local STALE = KEELHOST .. "modules\\py\\zcepy.dll"
-local fs, deletes, errors, logs, calls, failDelete
+local PYHOSTVM = ROOT .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm"
+local fs, deletes, moves, errors, logs, calls, failDelete, failMove
 
 -- Everything PostSetup() might call past the KeelHost checks is recorded, so a case can tell that
 -- the setup stopped before it.
@@ -25,6 +26,13 @@ installx = setmetatable({
         fs[path] = nil
         return true
     end,
+    FilePathMove = function(src, dst)
+        table.insert(moves, src .. " -> " .. dst)
+        if failMove or not fs[src] then return false, 5 end
+        fs[dst] = fs[src]
+        fs[src] = nil
+        return true, 0
+    end,
     LogPrint = function(message) table.insert(logs, message) end,
 }, {
     __index = function(_, name)
@@ -36,7 +44,7 @@ assert(loadfile("projects/TaijiMPC6/Install/Install.lua"))()
 ResetInstallPath(ROOT)
 
 local function reset()
-    deletes, errors, logs, calls, failDelete = {}, {}, {}, {}, false
+    deletes, moves, errors, logs, calls, failDelete, failMove = {}, {}, {}, {}, {}, false, false
     fs = {
         [KEELHOST .. "zce.dll"] = "zce",
         [KEELHOST .. "zcepy.dll"] = "zcepy",
@@ -65,16 +73,34 @@ reset(); fs[KEELHOST .. "zcepy.dll"] = nil; fs[STALE] = "zcepy of this package";
 assert(fs[STALE] == "zcepy of this package" and #deletes == 0)
 assert(#logs == 1 and logs[1]:find("Keep", 1, true))
 
--- Forbidden legacy entries inside KeelHost\ are removed (preventing KeelHost.exe startup refusal).
+-- Forbidden legacy entries inside KeelHost\ are handled safely: binaries/scripts are deleted,
+-- while stray hostvm.xml / hostvm.d are moved to safe backup names (R1-07) so KeelHost.exe starts
+-- without silently discarding user files.
 reset()
 for _, entry in ipairs({"HostVM.exe", "hostctrl.exe", "hostvm.xml", "hostvm.default.xml", "hostvm.d", "install_python_env.bat"}) do
     fs[KEELHOST .. entry] = "legacy"
 end
 check(true)
-assert(#deletes == 6)
+assert(#deletes == 4, "expected 4 binary/script deletes, got " .. #deletes)
+assert(#moves == 2, "expected 2 config/dir backup moves, got " .. #moves)
 for _, entry in ipairs({"HostVM.exe", "hostctrl.exe", "hostvm.xml", "hostvm.default.xml", "hostvm.d", "install_python_env.bat"}) do
-    assert(fs[KEELHOST .. entry] == nil, "should have deleted " .. entry)
+    assert(fs[KEELHOST .. entry] == nil, "should have cleared " .. entry)
 end
+assert(fs[KEELHOST .. "legacy-backup-hostvm.xml"] == "legacy")
+assert(fs[KEELHOST .. "legacy-backup-hostvm.d"] == "legacy")
+
+-- R1-02: Legacy WinPy313 pyhostvm package directory is deleted so old modules never linger.
+reset()
+fs[PYHOSTVM] = "legacy pyhostvm"
+check(true)
+assert(fs[PYHOSTVM] == nil and #deletes == 1 and deletes[1] == PYHOSTVM)
+
+-- Failure deleting legacy pyhostvm fails setup.
+reset()
+fs[PYHOSTVM] = "locked pyhostvm"
+failDelete = true
+check(false)
+assert(fs[PYHOSTVM] == "locked pyhostvm" and errors[1]:find("pyhostvm", 1, true))
 
 -- Legacy HostVM\ executables are removed while HostVM\hostvm.xml backup is preserved.
 reset()

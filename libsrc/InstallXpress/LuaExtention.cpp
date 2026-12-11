@@ -649,16 +649,35 @@ static int l_HostVMSubvmNames(lua_State* L)
     return 1;
 }
 
-// HostVMInfoAttribute(path, name): the attribute of hostvm.xml's hostvm_info element, e.g.
-// projects_dir, as written there; false when the element has no such attribute, nil when the file
-// cannot be read or is not a main config.
+static int l_HostVMPyVmPaths(lua_State* L)
+{
+    std::wstring path = Utf82Unicode(luaL_checkstring(L, 1));
+    const wchar_t* root = lua_toboolean(L, 2) ? L"hostvm_fragment" : L"hostvm_server";
+    std::vector<std::wstring> vmpaths;
+    if (!readHostVMPyVmPaths(path, root, vmpaths)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_newtable(L);
+    int index = 1;
+    for (const auto& vmpath : vmpaths) {
+        lua_pushstring(L, UnicodeToUtf8(vmpath).c_str());
+        lua_rawseti(L, -2, index++);
+    }
+    return 1;
+}
+
+// HostVMInfoAttribute(path, name[, element]): the attribute of hostvm_info (or `element`) in a
+// main config (keelhost.xml / hostvm.xml), e.g. projects_dir; false when the element lacks it,
+// nil when the file cannot be read or is not a main config.
 static int l_HostVMInfoAttribute(lua_State* L)
 {
     std::wstring path = Utf82Unicode(luaL_checkstring(L, 1));
     std::wstring name = Utf82Unicode(luaL_checkstring(L, 2));
+    std::wstring element = lua_isstring(L, 3) ? Utf82Unicode(lua_tostring(L, 3)) : L"hostvm_info";
     std::wstring value;
     bool found = false;
-    if (!readHostVMInfoAttribute(path, name.c_str(), value, found)) {
+    if (!readHostVMElementAttribute(path, element.c_str(), name.c_str(), value, found)) {
         lua_pushnil(L);
     } else if (!found) {
         lua_pushboolean(L, false);
@@ -742,6 +761,121 @@ static int l_FilePathListFiles(lua_State* L)
         return 2;
     }
     return 1;
+}
+
+// Returns immediate subdirectory names (excluding "." and ".."), or nil plus a Win32 error.
+static int l_FilePathListDirs(lua_State* L)
+{
+    std::wstring directory = Utf82Unicode(luaL_checkstring(L, 1));
+    std::wstring pattern = directory + L"\\*";
+    WIN32_FIND_DATAW entry = {};
+    HANDLE search = FindFirstFileW(pattern.c_str(), &entry);
+    if (search == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND) {
+            lua_newtable(L);
+            return 1;
+        }
+        lua_pushnil(L);
+        lua_pushinteger(L, error);
+        return 2;
+    }
+    lua_newtable(L);
+    int index = 1;
+    do {
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            wcscmp(entry.cFileName, L".") != 0 && wcscmp(entry.cFileName, L"..") != 0) {
+            lua_pushstring(L, UnicodeToUtf8(entry.cFileName).c_str());
+            lua_rawseti(L, -2, index++);
+        }
+    } while (FindNextFileW(search, &entry));
+    DWORD error = GetLastError();
+    FindClose(search);
+    if (error != ERROR_NO_MORE_FILES) {
+        lua_pop(L, 1);
+        lua_pushnil(L);
+        lua_pushinteger(L, error);
+        return 2;
+    }
+    return 1;
+}
+
+// Atomically moves/renames a file or directory on the same volume without overwriting an existing destination.
+static int l_FilePathMove(lua_State* L)
+{
+    const char* srcPath = luaL_checkstring(L, 1);
+    const char* dstPath = luaL_checkstring(L, 2);
+    APPLOG(LOG_TRACE)("%s: %s -> %s\n", "FilePathMove", srcPath, dstPath);
+    BOOL ok = MoveFileExW(Utf82Unicode(srcPath).c_str(), Utf82Unicode(dstPath).c_str(), 0);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    lua_pushboolean(L, ok);
+    lua_pushinteger(L, error);
+    return 2;
+}
+
+// Reads a UTF-8 text file (up to 4 MiB) using Win32 wide APIs so non-ASCII paths work reliably.
+static int l_FileReadText(lua_State* L)
+{
+    std::wstring path = Utf82Unicode(luaL_checkstring(L, 1));
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        lua_pushnil(L);
+        return 1;
+    }
+    LARGE_INTEGER size = {};
+    constexpr LONGLONG kMaxBytes = 4 * 1024 * 1024;
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || size.QuadPart > kMaxBytes) {
+        CloseHandle(file);
+        lua_pushnil(L);
+        return 1;
+    }
+    std::string content(static_cast<size_t>(size.QuadPart), '\0');
+    size_t offset = 0;
+    while (offset < content.size()) {
+        DWORD chunk = 0;
+        if (!ReadFile(file, &content[offset], static_cast<DWORD>(content.size() - offset), &chunk, nullptr)) {
+            CloseHandle(file);
+            lua_pushnil(L);
+            return 1;
+        }
+        if (chunk == 0) break;
+        offset += chunk;
+    }
+    CloseHandle(file);
+    lua_pushlstring(L, content.data(), offset);
+    return 1;
+}
+
+// Writes UTF-8 text to a file using Win32 wide APIs.
+static int l_FileWriteText(lua_State* L)
+{
+    std::wstring path = Utf82Unicode(luaL_checkstring(L, 1));
+    size_t length = 0;
+    const char* data = luaL_checklstring(L, 2, &length);
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        lua_pushboolean(L, false);
+        lua_pushinteger(L, GetLastError());
+        return 2;
+    }
+    size_t offset = 0;
+    while (offset < length) {
+        DWORD written = 0;
+        if (!WriteFile(file, data + offset, static_cast<DWORD>(length - offset), &written, nullptr)) {
+            DWORD error = GetLastError();
+            CloseHandle(file);
+            lua_pushboolean(L, false);
+            lua_pushinteger(L, error);
+            return 2;
+        }
+        offset += written;
+    }
+    CloseHandle(file);
+    lua_pushboolean(L, true);
+    lua_pushinteger(L, ERROR_SUCCESS);
+    return 2;
 }
 
 extern "C"
@@ -1658,7 +1792,12 @@ static const luaL_Reg reglib[] = {
     {"FilePathDelete", l_FilePathDelete},
     {"FilePathExists", l_FilePathExists},
     {"FilePathListFiles", l_FilePathListFiles},
+    {"FilePathListDirs", l_FilePathListDirs},
+    {"FilePathMove", l_FilePathMove},
+    {"FileReadText", l_FileReadText},
+    {"FileWriteText", l_FileWriteText},
     {"HostVMSubvmNames", l_HostVMSubvmNames},
+    {"HostVMPyVmPaths", l_HostVMPyVmPaths},
     {"HostVMInfoAttribute", l_HostVMInfoAttribute},
     {"FilePathCreateDirectory", l_FilePathCreateDirectory},
     {"FilePathSecure", l_FilePathSecure},

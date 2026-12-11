@@ -78,7 +78,7 @@ KeelTrend 随客户端安装，可在「新建本地工程」中创建，使用 
 3. 选了 Server 且服务在运行：`KeelHost.exe service stop <服务>`（等到服务和工作进程都停下）。
    服务不删不重建，现场改过的登录账户、恢复选项都保留。
 4. 解压选中的组件包。
-5. Server：`keelhost.xml` 不存在时（若有历史 `hostvm.xml` 先迁移并删除，防止新版 `KeelHost.exe` 拒载），从 `keelhost.default.xml` 生成 `keelhost.xml`
+5. Server：`keelhost.xml` 不存在时（若有历史 `hostvm.xml` 先迁入 `keelhost.xml` 再移到备份名 `legacy-backup-hostvm.xml`，`hostvm.d\` 迁入缺失片段后移到备份名 `legacy-backup-hostvm.d`，防止新版 `KeelHost.exe` 拒载且不丢失现场文件），从 `keelhost.default.xml` 生成 `keelhost.xml`
    （两者同时存在 KeelHost 拒绝启动）；`keelhost.d\020-kbase.xml` 不存在、且现场没在主配置或别的片段里
    声明模板里的 subvm 时从模板生成；只声明了一部分时报错中止。新建默认主配置时，如果 `Data\kbase01`
    下还没有 `kbase_server.json` 或旧版 `config.json`，写入 REST `7828` 和数据 `7829`。升级沿用现场配置。
@@ -87,7 +87,7 @@ KeelTrend 随客户端安装，可在「新建本地工程」中创建，使用 
    KeelBase 的 OPC DA/HDA 服务和它的客户端都要它；KeelBase 不自带接口代理。
 8. 注册表：只写 `HKLM\Software\TaijiControl\KeelBase`（`InstallPath`、`Version`、`ServiceName`、
    `Components\<组件>`）和卸载项 `...\Uninstall\KeelBase`。
-9. Server：服务不存在时 `service install <服务>`，然后 `service start <服务>`，再观察 5 秒：服务没在运行
+9. Server：服务不存在时 `service install <服务>`；已有服务若仍指向旧版 `Host\HostVM.exe` 则用 `sc.exe config` 原地更新 `binPath`（保留登录账户与恢复策略，不删建服务），并读回 `ImagePath` 校验后再 `service start <服务>`，再观察 5 秒：服务没在运行
    （端口被占、现场配置有误）就报安装失败（静默安装退出码 1），提示看 `Host\log`。要观察而不是立刻读状态，
    是因为 libzce 在 KeelHost 打开端口之前就把服务报成了 RUNNING。只装工具时不碰服务。
 

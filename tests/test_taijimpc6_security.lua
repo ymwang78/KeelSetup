@@ -39,6 +39,7 @@ local function exists(path)
                   ["hostvm.default.xml"] = true, ["hostvm.d"] = true, ["install_python_env.bat"] = true})[leaf:lower()] then
         if startsWith(path, root .. "\\KeelHost\\") then return false end
     end
+    if key == lower(root .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm") then return false end
     for item, marker in pairs(MARKERS) do
         local base = root .. "\\" .. marker
         if installed[item] and (key == lower(base) or startsWith(path, base .. "\\")) then return true end
@@ -116,7 +117,24 @@ installx = {
     DuiWindowPos = function() return true end,
     DuiProgress = function() return true end,
     DuiMessage = function() return true end,
-    ProcessExecute = function(command) table.insert(commands, "exec " .. command) return true end,
+    ProcessExecute = function(command)
+        table.insert(commands, "exec " .. command)
+        local exe, svc = command:match('^"([^"]+)"%s+service%s+install%s+(%S+)')
+        if exe and svc then
+            registry["system\\currentcontrolset\\services\\" .. lower(svc)] = {
+                imagepath = '"' .. exe .. '" daemon ' .. svc,
+            }
+        else
+            local scSvc, scBin = command:match('^sc%.exe%s+config%s+(%S+)%s+binPath=%s+"(.+)"$')
+            if scSvc and scBin then
+                scBin = scBin:gsub('\\"', '"')
+                registry["system\\currentcontrolset\\services\\" .. lower(scSvc)] = {
+                    imagepath = scBin,
+                }
+            end
+        end
+        return true
+    end,
     ProcessKill = function(name) table.insert(commands, "kill " .. name) return true end,
     ProcessStopAtPath = function(path) table.insert(commands, "stoppath " .. path) return true, 0 end,
     FilePathMkdir = function() return true end,
@@ -127,7 +145,11 @@ installx = {
         return true
     end,
     FilePathCopy = function(_, destination) files[lower(destination)] = true return true, 0 end,
+    FilePathMove = function(src, dst) files[lower(src)] = false files[lower(dst)] = true return true, 0 end,
     FilePathDelete = function(path) files[lower(path)] = false return true end,
+    FileReadText = function() return nil, 2 end,
+    FileWriteText = function() return true, 0 end,
+    HostVMPyVmPaths = function() return {} end,
     FilePathListFiles = function(dir)
         if lower(dir) == lower(root .. "\\KeelHost\\keelhost.d") then return {"100-tjsysid.xml"} end
         return {}
@@ -281,24 +303,37 @@ scenario({installed = {"Common.Runtime", "TaijiSim.PYSim"}, missing = {181}, arg
 StartSetup()
 check(secured() == "Common,Uninstall,TaiJiPYSim,Tools", "installed without archive: " .. secured())
 
--- Legacy site upgrading only Tool.RUS (not KeelHost): secures existing HostVM{hostvm.d} without
--- creating an empty KeelHost\, and secures projects directory from HostVM\hostvm.xml.
+-- Legacy site upgrading only Tool.RUS (not KeelHost): secures existing HostVM{hostvm.d;keelhost.d}
+-- without creating an empty KeelHost\, and secures projects directory from HostVM\hostvm.xml.
 scenario({installed = {"Common.Runtime"}, legacyHostVM = true, args = {components = "Tool.RUS"},
           info = {projects_dir = "../LegacyProjects", metadb_path = "../LegacyProjects/subvm.db"}})
 StartSetup()
-check(secured() == "Common,Uninstall,HostVM{hostvm.d},Tools,LegacyProjects", "legacy site non-host upgrade: " .. secured())
+check(secured() == "Common,Uninstall,HostVM{hostvm.d;keelhost.d},Tools,LegacyProjects", "legacy site non-host upgrade: " .. secured())
 check(securedFirst(), "legacy site non-host upgrade secured first")
 
--- Legacy site upgrading HostVM -> KeelHost: secures KeelHost{keelhost.d} and private keelhost.d\,
--- secures projects directory from legacy HostVM\hostvm.xml BEFORE stopping HostVM, and not again in PostSetup.
+-- Legacy site upgrading HostVM -> KeelHost (R1-01): secures KeelHost{keelhost.d}, private keelhost.d\,
+-- AND the legacy migration source HostVM{hostvm.d;keelhost.d} (without creating missing subdirs under
+-- HostVM\) plus projects directory BEFORE stopping HostVM or copying anything, and not again in PostSetup.
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident"}, legacyHostVM = true,
           args = {components = "TaijiMPC.KeelHost"}})
 StartSetup()
-check(secured() == "Common,Uninstall,WinPy313,KeelHost{keelhost.d},KeelHost\\keelhost.d private,TaiJiMPC_Projects",
+check(secured() == "Common,Uninstall,WinPy313,KeelHost{keelhost.d},KeelHost\\keelhost.d private,HostVM{hostvm.d;keelhost.d},TaiJiMPC_Projects",
       "legacy HostVM->KeelHost upgrade secured: " .. secured())
+check(indexOf("secure " .. ROOT .. "\\HostVM{hostvm.d;keelhost.d}") < indexOf("service stop HostVM"), "HostVM secured before stop")
 check(indexOf("secure " .. ROOT .. "\\TaiJiMPC_Projects") < indexOf("service stop HostVM"), "projects before the stop")
 check(securedFirst(), "legacy HostVM->KeelHost upgrade secured first")
 check(PostSetup() == true and count_of("secure " .. ROOT .. "\\TaiJiMPC_Projects") == 1, "projects secured once")
+
+-- Refused legacy HostVM\ (planted file / junction) aborts HostVM -> KeelHost migration BEFORE stopping
+-- services or extracting anything (never launders untrusted files into SYSTEM-private KeelHost\).
+scenario({args = {s = true, components = "TaijiMPC.KeelHost"},
+          installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident"},
+          legacyHostVM = true, unsafe = {ROOT .. "\\HostVM"}})
+StartSetup()
+check(failed ~= nil and failed:find(ROOT .. "\\HostVM\\junction", 1, true) ~= nil and failed:find("4395", 1, true) ~= nil,
+      "refused legacy HostVM reported: " .. tostring(failed))
+check(indexOf("service stop") == nil and indexOf("kill ") == nil and unzipped == nil,
+      "refused legacy HostVM stops before services or extraction")
 
 -- KeelHost upgraded: the projects directory is secured before KeelHost is stopped, and not again later.
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost"},
