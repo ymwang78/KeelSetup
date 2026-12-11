@@ -1160,8 +1160,12 @@ except ModuleNotFoundError as exc:
 tj010_start.RegistMeta()
 ]]
 check(ScriptImportsPyHostVM(OFFICIAL_START_TJMPC6) == false, "R3-01: official start_tjmpc6.py must not match pyhostvm import")
+check(ScriptImportsPyHostVM("\239\187\191" .. OFFICIAL_START_TJMPC6) == false,
+      "R4-01: BOM-prefixed official start_tjmpc6.py must not match pyhostvm import")
 check(ScriptImportsPyHostVM('# import pyhostvm\n"""from pyhostvm import x"""\nimport my_pyhostvm\n') == false,
       "R3-01: comments, docstrings, and unrelated module names must not match")
+check(ScriptImportsPyHostVM('msg = "import_module(\'pyhostvm\')"\n') == false,
+      "R4-01: string literal mentioning import_module must not false-trigger")
 for _, snippet in ipairs({
     "import pyhostvm\n",
     "import os, pyhostvm as ph\n",
@@ -1172,8 +1176,19 @@ for _, snippet in ipairs({
     "m = importlib.import_module('pyhostvm.tj010_start')\n",
     'm = __import__("pyhostvm")\n',
     "m = __import__('pyhostvm.foo')\n",
+    -- R4-01 edge cases: UTF-8 BOM, single-line compound statements, backslash continuations,
+    -- triple quotes inside normal strings, and comment with unclosed quote before import.
+    "\239\187\191from pyhostvm import tj010_start\n",
+    "\239\187\191import pyhostvm\n",
+    "try: from pyhostvm import x\nexcept ImportError: pass\n",
+    "if True: import pyhostvm\n",
+    "from \\\n    pyhostvm import x\n",
+    'Q = "\'\'\'"\nfrom pyhostvm import tj010_start\n',
+    "Q = '\"\"\"'\nimport pyhostvm\n",
+    'a = "\\\\"\nfrom pyhostvm import x\n',
+    '# "unclosed quote in comment\nfrom pyhostvm import x\n',
 }) do
-    check(ScriptImportsPyHostVM(snippet) == true, "R3-01: real pyhostvm import must match: " .. snippet)
+    check(ScriptImportsPyHostVM(snippet) == true, "R3-01/R4-01: real pyhostvm import must match: " .. snippet)
 end
 
 -- R3-01 end-to-end: Clean TaijiMPC6 upgrade with real official KeelHost\start_tjmpc6.py cleans

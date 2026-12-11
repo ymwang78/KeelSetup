@@ -1014,6 +1014,24 @@ tj010_start.RegistMeta()
     assert(env2.PostSetup() ~= false)
     assert(state2.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm")] == true,
            "R3-01: dynamic importlib.import_module('pyhostvm...') in KeelHost\\ must preserve pyhostvm")
+
+    -- R4-01: Direct ScriptImportsPyHostVM coverage on MPC5 side (BOM, compound statements,
+    -- backslash line continuation, triple quotes inside normal strings, and official scripts).
+    assert(env2.ScriptImportsPyHostVM(officialScript) == false)
+    assert(env2.ScriptImportsPyHostVM("\239\187\191" .. officialScript) == false)
+    assert(env2.ScriptImportsPyHostVM('# import pyhostvm\n"""from pyhostvm import x"""\n') == false)
+    for _, snippet in ipairs({
+        "\239\187\191from pyhostvm import tj010_start\n",
+        "\239\187\191import pyhostvm\n",
+        "try: from pyhostvm import x\nexcept ImportError: pass\n",
+        "if True: import pyhostvm\n",
+        "from \\\n    pyhostvm import x\n",
+        'Q = "\'\'\'"\nfrom pyhostvm import tj010_start\n',
+        'm = importlib.import_module("pyhostvm")\n',
+        "m = __import__('pyhostvm.tj010_start')\n",
+    }) do
+        assert(env2.ScriptImportsPyHostVM(snippet) == true, "R4-01 MPC5 must detect: " .. snippet)
+    end
     count = count + 1
 end
 

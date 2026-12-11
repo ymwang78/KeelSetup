@@ -1555,101 +1555,103 @@ local function IsForbiddenLegacyScriptName(name)
     return low:find("hostvm", 1, true) ~= nil or low:find("hostctrl", 1, true) ~= nil
 end
 
--- True when Python source text contains a real import of `pyhostvm` (static `import pyhostvm`,
--- `from pyhostvm...`, or dynamic `import_module("pyhostvm...")` / `__import__("pyhostvm...")`).
--- Strips triple-quoted strings, inline comments, and regular string literals (for static checks)
--- so diagnostic strings such as official start_tjmpc6.py's "legacy pyhostvm is no longer supported"
--- never cause false positives.
+-- True when Python source text depends on `pyhostvm` (static imports / code references or
+-- dynamic `import_module("pyhostvm...")` / `__import__("pyhostvm...")`).
+-- Strips a leading UTF-8 BOM, performs a single-pass lexical scan covering `#` comments, single/
+-- double-quoted strings, and triple-quoted strings (with backslash escape handling), detects
+-- dynamic imports while scanning string literals, masks all comments and string contents to spaces,
+-- and conservatively matches standalone identifier `pyhostvm` in the masked code stream.
 function ScriptImportsPyHostVM(body)
-    if type(body) ~= "string" or not body:lower():find("pyhostvm", 1, true) then
+    if type(body) ~= "string" then
         return false
     end
-    -- Strip triple-quoted strings while keeping line breaks so comments/lines stay aligned.
-    local cleaned = {}
-    local i, n = 1, #body
-    local inTriple = nil
-    while i <= n do
-        if inTriple then
-            if body:sub(i, i + 2) == inTriple then
-                inTriple = nil
-                i = i + 3
-            elseif body:sub(i, i) == "\\" then
-                i = i + 2
-            else
-                if body:sub(i, i) == "\n" then table.insert(cleaned, "\n") end
-                i = i + 1
-            end
-        else
-            local c3 = body:sub(i, i + 2)
-            if c3 == '"""' or c3 == "'''" then
-                inTriple = c3
-                table.insert(cleaned, '""')
-                i = i + 3
-            else
-                local c = body:sub(i, i)
-                table.insert(cleaned, c)
-                i = i + 1
-            end
-        end
+    body = body:gsub("^\239\187\191", "")
+    if not body:lower():find("pyhostvm", 1, true) then
+        return false
     end
-    local text = table.concat(cleaned)
 
-    for line in (text .. "\n"):gmatch("([^\r\n]*)\r?\n") do
-        -- Strip inline comment and build a string-masked copy of the line.
-        local rawChars, codeChars = {}, {}
-        local q = nil
-        local j, len = 1, #line
-        while j <= len do
-            local ch = line:sub(j, j)
-            if q then
-                table.insert(rawChars, ch)
-                if ch == "\\" and j < len then
-                    j = j + 1
-                    table.insert(rawChars, line:sub(j, j))
-                elseif ch == q then
-                    q = nil
-                    table.insert(codeChars, '""')
-                end
-            else
-                if ch == "#" then
-                    break
-                elseif ch == '"' or ch == "'" then
-                    q = ch
-                    table.insert(rawChars, ch)
+    local code = {}
+    local i, n = 1, #body
+    local mode = "code"
+    local delim = nil
+    local strBuf = nil
+
+    local function codeEndsWithDynImport()
+        local tail = table.concat(code, "", math.max(1, #code - 64), #code)
+        return tail:match("import_module%s*%(%s*[rRuUbBfF]?[rRuUbBfF]?$") ~= nil
+            or tail:match("__import__%s*%(%s*[rRuUbBfF]?[rRuUbBfF]?$") ~= nil
+    end
+
+    while i <= n do
+        local ch = body:sub(i, i)
+        if mode == "code" then
+            if ch == "#" then
+                mode = "comment"
+                table.insert(code, " ")
+                i = i + 1
+            elseif ch == "'" or ch == '"' then
+                local c3 = body:sub(i, i + 2)
+                if c3 == "'''" or c3 == '"""' then
+                    delim = c3
+                    i = i + 3
                 else
-                    table.insert(rawChars, ch)
-                    table.insert(codeChars, ch)
+                    delim = ch
+                    i = i + 1
                 end
+                mode = "str"
+                strBuf = codeEndsWithDynImport() and {} or nil
+                table.insert(code, " ")
+            else
+                table.insert(code, ch)
+                i = i + 1
             end
-            j = j + 1
-        end
-        local rawLine = table.concat(rawChars)
-        local codeLine = table.concat(codeChars)
-        -- Dynamic imports: importlib.import_module("pyhostvm...") or __import__("pyhostvm...")
-        if rawLine:match("import_module%s*%(%s*[\"']pyhostvm[\"']")
-           or rawLine:match("import_module%s*%(%s*[\"']pyhostvm%.")
-           or rawLine:match("__import__%s*%(%s*[\"']pyhostvm[\"']")
-           or rawLine:match("__import__%s*%(%s*[\"']pyhostvm%.") then
-            return true
-        end
-        -- Static imports: split by semicolon to handle compound single-line statements.
-        for stmt in (codeLine .. ";"):gmatch("([^;]*);") do
-            local s = stmt:match("^%s*(.-)%s*$")
-            if s:match("^from%s+pyhostvm[%s%.]") then
-                return true
+        elseif mode == "comment" then
+            if ch == "\n" or ch == "\r" then
+                mode = "code"
+                table.insert(code, ch)
+            else
+                table.insert(code, " ")
             end
-            local impTail = s:match("^import%s+(.+)$")
-            if impTail then
-                for item in (impTail .. ","):gmatch("([^,]*),") do
-                    local mod = item:match("^%s*([%w_%.]+)")
-                    if mod == "pyhostvm" or (mod ~= nil and mod:sub(1, 9) == "pyhostvm.") then
+            i = i + 1
+        else
+            if ch == "\\" and i < n then
+                if strBuf then
+                    table.insert(strBuf, ch)
+                    table.insert(strBuf, body:sub(i + 1, i + 1))
+                end
+                i = i + 2
+            elseif #delim == 3 and body:sub(i, i + 2) == delim then
+                if strBuf then
+                    local s = table.concat(strBuf)
+                    if s == "pyhostvm" or s:sub(1, 9) == "pyhostvm." then
                         return true
                     end
                 end
+                mode, delim, strBuf = "code", nil, nil
+                i = i + 3
+            elseif #delim == 1 and ch == delim then
+                if strBuf then
+                    local s = table.concat(strBuf)
+                    if s == "pyhostvm" or s:sub(1, 9) == "pyhostvm." then
+                        return true
+                    end
+                end
+                mode, delim, strBuf = "code", nil, nil
+                i = i + 1
+            elseif #delim == 1 and (ch == "\n" or ch == "\r") then
+                mode, delim, strBuf = "code", nil, nil
+                table.insert(code, ch)
+                i = i + 1
+            else
+                if strBuf then table.insert(strBuf, ch) end
+                if ch == "\n" or ch == "\r" then table.insert(code, ch) end
+                i = i + 1
             end
         end
     end
-    return false
+
+    local maskedCode = table.concat(code)
+    return maskedCode:find("%f[%w_]pyhostvm%f[^%w_]") ~= nil
 end
 
 local function RecordPyHostVMReferenceIfAny(dst)
