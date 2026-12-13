@@ -9,7 +9,7 @@ local RES = {
     BACKGROUND = 138, -- IDB_RES_BACKGROUND
 }
 
-local _VERSION = "5.2.41.3"
+local _VERSION = "5.3.43.37"
 -- apps/TaiJiMPC5/build_package.py writes the file version of the Common\vcredist\vc_redist.x64.exe it
 -- packs here at build time and restores it afterwards: the programs need at least the VC++ runtime of
 -- the toolset that built them, which is the one bundled.
@@ -32,10 +32,11 @@ local _strResourceCN = {
 	SPACE_HINT = "系统空间不足，需要500M以上空间，请另外选择安装位置",
 	MKDIR_FAILED = "创建目录失败: ",
 	LOADING = "正在加载",
+	MPC5_PYTHON_MISSING = "缺少 MPC5 专用 Python 文件: ",
 	HOSTVM5_CONFIG_FAILED = "无法迁移或生成 HostVM5 配置文件: ",
 	HOSTVM5_STALE_FAILED = "无法删除旧版本留下的 HostVM5 文件: ",
 	HOSTVM5_SERVICE_FAILED = "HostVM5 服务配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
-	WINPY_MISSING_PYKEELHOST = "检测到 TaijiMPC6 宿主或数据采集服务正在运行而跳过 WinPy313，但当前 WinPy313 缺少 pykeelhost，无法启动 HostVM5。请先升级 TaijiMPC6 的 WinPy313，或停止相关服务后重试",
+	WINPY_MISSING_RUNTIME = "共享 WinPy313 正在使用，缺少 python313.dll。请先修复 Python 3.13 运行环境。",
 	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 HostVM5 无法启动。请重启计算机后以管理员身份运行 %s",
 	VC_RUNTIME_NONE = "未安装",
 }
@@ -48,10 +49,11 @@ local _strResourceEN = {
 	SPACE_HINT = "System space is not enough, need more than 500M, please choose another install path",
 	MKDIR_FAILED = "Make dir failed: ",
 	LOADING = "Loading",
+	MPC5_PYTHON_MISSING = "Missing MPC5 private Python file: ",
 	HOSTVM5_CONFIG_FAILED = "Failed to migrate or create the HostVM5 config: ",
 	HOSTVM5_STALE_FAILED = "Failed to delete a legacy HostVM5 file: ",
 	HOSTVM5_SERVICE_FAILED = "HostVM5 service configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
-	WINPY_MISSING_PYKEELHOST = "Skipped WinPy313 because TaijiMPC6 host or TaiJiDataCollector is running, but the installed WinPy313 lacks pykeelhost. Upgrade TaijiMPC6 WinPy313 or stop those services and retry",
+	WINPY_MISSING_RUNTIME = "Shared WinPy313 is in use but python313.dll is missing. Repair the Python 3.13 runtime first.",
 	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and HostVM5 need %s or newer to start. Restart the computer and run %s as administrator",
 	VC_RUNTIME_NONE = "not installed",
 }
@@ -323,9 +325,8 @@ function StartSetup()
 	installx.LogPrint("Require Admin Promote ...")
     isAdmin = installx.RunAsAdmin()
 
-	-- Preflight shared WinPy313 BEFORE stopping any running HostVM5/MPC5 processes or locking the
-	-- UI: if a coexisting TaijiMPC6 / DataCollector service forces us to skip WinPy313.7z, the
-	-- existing WinPy313 MUST already contain pykeelhost (coexisting legacy pyhostvm is tolerated).
+	-- HostVM5 carries its own adapter, protocol and algorithm in Win32.7z.
+	-- Check the shared runtime before touching processes, without requiring pykeelhost.
 	local _dirTaiJiDataSvc = _dirCompany .. "\\TaiJiDataSvc"
 	local hostvm6Running = IsTaijiMPC6HostVMRunning()
 	local dataCollectorRunning = ServiceActiveUnderDir("TaiJiDataCollector", "TaiJiDataClient")
@@ -336,9 +337,9 @@ function StartSetup()
 	local _dirPYSim = _dirCompany .. "\\TaiJiPYSim"
 	local skipWinPy313 = (hostvm6Running or dataCollectorRunning) and installx.FilePathExists(_dirWinPy313)
 	if skipWinPy313 then
-		local pykeelhostEntry = _dirCompany .. "\\WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py"
-		if not installx.FilePathExists(pykeelhostEntry) then
-			local msg = _strResource.WINPY_MISSING_PYKEELHOST
+		local runtime = _dirWinPy313 .. "\\python\\python313.dll"
+		if not installx.FilePathExists(runtime) then
+			local msg = _strResource.WINPY_MISSING_RUNTIME
 			installx.LogPrint(msg)
 			ErrorHint(msg)
 			if installx.SysGetArg and installx.SysGetArg("s") then
@@ -1019,7 +1020,31 @@ function PrepareHostVM5Config()
     return true
 end
 
+-- The shared interpreter may belong to a running MPC6. Never install into its
+-- site-packages or rely on its version of pykeelhost when WinPy313 is skipped.
+local function CheckMpc5Python()
+    local host = _dirCompany .. "\\HostVM5\\"
+    for _, name in ipairs({
+        "start_tjmpc5.py",
+        "mpc5_python\\tj010_0432_start.py",
+        "mpc5_python\\tj010.ptl",
+        "mpc5_python\\tj010_0432\\__init__.py",
+        "mpc5_python\\tj010_0432\\tj007pyInterface\\Controller007.cp313-win_amd64.pyd",
+    }) do
+        if not installx.FilePathExists(host .. name) then
+            local msg = _strResource.MPC5_PYTHON_MISSING .. host .. name
+            installx.LogPrint(msg)
+            ErrorHint(msg)
+            return false
+        end
+    end
+    return true
+end
+
 function PostSetup()
+    if not _installWinPy313 and not CheckMpc5Python() then
+        return false
+    end
 
 	local percent = 94
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
@@ -1064,16 +1089,20 @@ function PostSetup()
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl", "InstallPath", _dirCompany)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC5", "APPPath", _dirExeFullPath)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC5", "Version", _VERSION)
-    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "InstallPath", pythonDir)
-    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "PythonPath", pythonDir)
-    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "Version", "3.13")
+    if _installWinPy313 then
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "InstallPath", pythonDir)
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "PythonPath", pythonDir)
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\PythonEnv", "Version", "3.13")
+    end
 
 	installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl", "InstallPath", _dirCompany)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\TaiJiMPC5", "APPPath", _dirExeFullPath)
     installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\TaiJiMPC5", "Version", _VERSION)
-    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "InstallPath", pythonDir)
-    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "PythonPath", pythonDir)
-    installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "Version", "3.13")
+    if _installWinPy313 then
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "InstallPath", pythonDir)
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "PythonPath", pythonDir)
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "Version", "3.13")
+    end
 
     local desktopDir = installx.FilePathGetSpecialLocation(CSIDL.COMMON_DESKTOPDIRECTORY)
     installx.FilePathCreateShortCut(desktopDir .. "\\TaiJiMPC5.lnk", _dirExeFullPath, _dirExeHomeDir, "TaiJiMPC5")
@@ -1155,7 +1184,7 @@ function _FinishInstall()
     end
 
     local setPyEnv = installx.DuiOptionSelect("pyenvbtn")
-    if (setPyEnv) then
+    if setPyEnv and _installWinPy313 then
         local issucess, errdesc = installx.SysPathAdd(_dirCompany .. "\\WinPy313\\python")
         if not issucess then
             installx.LogPrint(errdesc)

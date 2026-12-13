@@ -399,7 +399,7 @@ for _, spec in ipairs({
         files = {
             "C:\\TaijiControl",
             "C:\\TaijiControl\\WinPy313",
-            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py",
+            "C:\\TaijiControl\\WinPy313\\python\\python313.dll",
             "C:\\TaijiControl\\Common",
             "C:\\TaijiControl\\TaiJiDataSvc",
         },
@@ -430,11 +430,11 @@ end
 
 ----------------------------------------------------------------------------------------------------
 -- 3b. R2-01 + R2-02: Coexisting TaijiMPC6 skipping WinPy313 fails closed BEFORE KillProcesses or
---     locking the UI when pykeelhost is missing; coexisting pyhostvm alongside pykeelhost is allowed
+--     locking the UI when python313.dll is missing; coexisting pyhostvm alongside python313.dll is allowed
 ----------------------------------------------------------------------------------------------------
 do
     -- Non-silent install with running legacy HostVM + running HostVM5: must NOT stop HostVM5 or
-    -- disable closebtn / hide starinstallbtn when pykeelhost is missing!
+    -- disable closebtn / hide starinstallbtn when python313.dll is missing!
     local env, state = loadScript(INSTALL_SCRIPT, {
         files = {
             "C:\\TaijiControl",
@@ -451,13 +451,13 @@ do
         },
         services = {HostVM = "running", HostVM5 = "running"},
     })
-    assert(env.StartSetup() == false, "R2-01: must fail closed when skipped WinPy313 lacks pykeelhost")
+    assert(env.StartSetup() == false, "R2-01: must fail closed when skipped WinPy313 lacks python313.dll")
     assert(#state.unzipCalls == 0, "R2-01: must abort before extraction")
-    assert(#state.executed == 0, "R2-01: must NOT stop HostVM5 before pykeelhost preflight")
+    assert(#state.executed == 0, "R2-01: must NOT stop HostVM5 before python313.dll preflight")
     assert(#state.stoppedAtPath == 0 and #state.killed == 0, "R2-01: must NOT kill any process before preflight")
     assert(state.uiEnabled["closebtn"] ~= false, "R2-01: close button must stay enabled")
     assert(state.uiVisible["starinstallbtn"] ~= false, "R2-01: install button must not be hidden")
-    assert(state.errorHint and state.errorHint:find("pykeelhost", 1, true))
+    assert(state.errorHint and state.errorHint:find("python313.dll", 1, true))
     count = count + 1
 
     -- Silent mode also calls SetupFailed and does not stop HostVM5.
@@ -480,18 +480,24 @@ do
     })
     assert(envSilent.StartSetup() == false)
     assert(#stateSilent.executed == 0 and #stateSilent.stoppedAtPath == 0)
-    assert(stateSilent.setupFailed and stateSilent.setupFailed:find("pykeelhost", 1, true))
+    assert(stateSilent.setupFailed and stateSilent.setupFailed:find("python313.dll", 1, true))
     count = count + 1
 
-    -- R2-02: Coexisting pyhostvm alongside pykeelhost in shared WinPy313 MUST succeed!
+    -- R2-02: Legacy pyhostvm without pykeelhost in shared WinPy313 MUST succeed!
     local env2, state2 = loadScript(INSTALL_SCRIPT, {
         files = {
             "C:\\TaijiControl",
             "C:\\TaijiControl\\WinPy313",
-            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py",
+            "C:\\TaijiControl\\WinPy313\\python\\python313.dll",
             "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm",
         },
         registry = {
+            ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
+                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+            },
+            ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
+                DrvPkgVersion = "10.33",
+            },
             ["SYSTEM\\CurrentControlSet\\Services\\KeelHost"] = {
                 ImagePath = "\"C:\\TaijiControl\\KeelHost\\KeelHost.exe\" daemon KeelHost",
             },
@@ -499,8 +505,22 @@ do
         services = {KeelHost = "running"},
     })
     env2.StartSetup()
-    assert(#state2.unzipCalls == 1, "R2-02: pykeelhost + coexisting pyhostvm must proceed")
+    assert(#state2.unzipCalls == 1, "R2-02: legacy pyhostvm without pykeelhost must proceed")
     assert(listContains(state2.unzipCalls[1].skip, "WinPy313"))
+    assert(not listContains(state2.unzipCalls[1].skip, "HostVM5"))
+    assert(env2.PostSetup() == false, "Missing private adapter must block HostVM5 startup")
+    assert(state2.errorHint:find("start_tjmpc5.py", 1, true))
+    local host = "C:\\TaijiControl\\HostVM5\\"
+    for _, name in ipairs({"start_tjmpc5.py", "mpc5_python\\tj010_0432_start.py",
+        "mpc5_python\\tj010.ptl", "mpc5_python\\tj010_0432\\__init__.py"}) do
+        state2.files[norm(host .. name)] = true
+    end
+    assert(env2.PostSetup() == false)
+    assert(state2.errorHint:find("Controller007", 1, true))
+    state2.files[norm(host .. "mpc5_python\\tj010_0432\\tj007pyInterface\\Controller007.cp313-win_amd64.pyd")] = true
+    assert(env2.PostSetup() ~= false, "MPC5 private adapter must work without shared pykeelhost")
+    assert(state2.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm")])
+    assert(not state2.registry[norm("Software\\TaijiControl\\PythonEnv")])
     count = count + 1
 end
 
@@ -512,7 +532,7 @@ do
         files = {
             "C:\\TaijiControl",
             "C:\\TaijiControl\\WinPy313",
-            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py",
+            "C:\\TaijiControl\\WinPy313\\python\\python313.dll",
         },
         registry = {
             ["SYSTEM\\CurrentControlSet\\Services\\KeelHost"] = {
@@ -600,7 +620,7 @@ do
         files = {
             "C:\\TaijiControl",
             "C:\\TaijiControl\\WinPy313",
-            "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py",
+            "C:\\TaijiControl\\WinPy313\\python\\python313.dll",
             "C:\\TaijiControl\\TaiJiDataClient",
             "C:\\TaijiControl\\TaiJiPYSim",
         },
