@@ -1187,7 +1187,8 @@ end
 -- StopSelectedComponents recorded for it, if any, is dropped only once the start is confirmed:
 -- the service still is the one recorded (`exe`, when given, is its executable as just configured
 -- and verified, e.g. KeelHost.exe after the HostVM migration) and the service control manager
--- reports it running, or starting after a command that succeeded (a database that starts slowly).
+-- reports it running, or "start_pending" after a command that succeeded (a database that starts
+-- slowly). "continue_pending" is not handed over: the restore waits for it and reports it.
 -- Otherwise the entry stays, and RestorePausedServices starts it again, waits for it, and keeps
 -- and reports it when it does not run.
 local function HandOverSelectedService(name, commandOk, exe)
@@ -1198,7 +1199,7 @@ local function HandOverSelectedService(name, commandOk, exe)
             end
             local state, err = QueryServiceState(name)
             local idOk = VerifyPausedServiceIdentity(entry)
-            if idOk and (state == "running" or (commandOk and STARTING[state])) then
+            if idOk and (state == "running" or (commandOk and state == "start_pending")) then
                 ForgetSelectedService(name)
             else
                 installx.LogPrint("Service " .. name .. " not confirmed started (state=" .. DescribeServiceState(state, err)
@@ -3295,18 +3296,19 @@ local function RunPostSetupBody()
                     return FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
                 end
             end
-            -- The service now runs keelhostExe (verified above, or registered so already). It is no
-            -- longer restored from _pausedServices once its start is confirmed; otherwise
-            -- RestorePausedServices starts it again from that path and reports it if it fails.
-            HandOverSelectedService(svcName, KeelHost("service start " .. svcName), keelhostExe)
         else
             KeelHost("service install " .. svcName)
             local verified = ServiceExecutable(svcName)
             if not SamePath(verified, keelhostExe) then
                 return FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
             end
-            KeelHost("service start " .. svcName)
         end
+        -- The service now runs keelhostExe (verified above, or registered so already), also when the
+        -- legacy HostVM registration stopped by this setup was removed and is registered again here.
+        -- It is no longer restored from _pausedServices once its start is confirmed; otherwise
+        -- RestorePausedServices starts it again from that path and reports it if it fails. A fresh
+        -- install has no record: nothing to hand over.
+        HandOverSelectedService(svcName, KeelHost("service start " .. svcName), keelhostExe)
     end
     if #serviceConflicts > 0 then
         return FailServices(nil)

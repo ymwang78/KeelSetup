@@ -2502,4 +2502,107 @@ check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 2
 check(#PendingPausedServices() == 1 and #errors == 1 and errors[1]:find("HostVM", 1, true) ~= nil,
       "R6 #6: kept recorded and reported: " .. tostring(errors[1]))
 
+-- Runs PostSetup with installx.LogPrint recording; returns its result and whether a line containing
+-- every one of `patterns` was logged.
+local function postSetupLogging(...)
+    local patterns = {...}
+    local origLog = installx.LogPrint
+    local logged = false
+    installx.LogPrint = function(message)
+        local all = true
+        for _, p in ipairs(patterns) do
+            if not tostring(message):find(p, 1, true) then all = false break end
+        end
+        logged = logged or all
+    end
+    local ok = PostSetup()
+    installx.LogPrint = origLog
+    return ok, logged
+end
+
+-- R7 #1: R6 #7 with "continue_pending" instead: a host resuming from a pause is not a start that
+-- succeeded, it is not handed over; the restore waits for it and, as it never runs, keeps and reports it.
+multiSelectScenario()
+StartSetup()
+local hostResuming = {}
+for i = 1, 40 do hostResuming[i] = "continue_pending" end
+serviceStateSeq["KeelHost"] = hostResuming
+commands, errors = {}, {}
+local r7ok, r7kept = postSetupLogging("Service KeelHost not confirmed started", "state=continue_pending", "command ok")
+check(r7ok == false and r7kept and countCommand("service start KeelHost") == 1,
+      "R7 #1: host still continue_pending after a successful command is not handed over, PostSetup fails")
+check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "KeelHost"
+      and #errors == 1 and errors[1]:find("KeelHost", 1, true) ~= nil,
+      "R7 #1: kept recorded and reported: " .. tostring(errors[1]))
+
+-- R7 #2: the same host running by the time the restore reads it again: confirmed there, not
+-- started a second time, PostSetup succeeds.
+multiSelectScenario()
+StartSetup()
+serviceStateSeq["KeelHost"] = {"continue_pending", "running"}
+commands, errors = {}, {}
+r7ok, r7kept = postSetupLogging("Service KeelHost not confirmed started", "state=continue_pending")
+check(r7ok == true and r7kept and ownRunning() and countCommand("service start KeelHost") == 1
+      and #PendingPausedServices() == 0 and #errors == 0,
+      "R7 #2: continue_pending then running is confirmed by the restore, PostSetup succeeds")
+
+-- R7 #3/#4: R6 #6 with the legacy HostVM registration removed after StartSetup stopped it (absent
+-- until PostSetup registers it again for KeelHost.exe): the record follows the re-registered path as
+-- it follows a migrated one, whether the start succeeds or not.
+local function reregisteredHostVM(failStart)
+    scenario({
+        installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+        keelhostXml = false,
+        services = {"HostVM"},
+        failStartService = failStart and "HostVM" or nil,
+        files = {
+            ROOT .. "\\HostVM\\HostVM.exe",
+            ROOT .. "\\HostVM\\hostvm.xml",
+            ROOT .. "\\HostVM\\hostvm.d",
+            ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml",
+        },
+        dirFiles = {
+            [ROOT .. "\\HostVM\\hostvm.d"] = {"100-tjsysid.xml"},
+            [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        },
+    })
+    StartSetup()
+    local recorded = #PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM"
+    registry[serviceKey("HostVM")] = nil
+    serviceStates["HostVM"] = nil
+    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+    files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
+    -- A service registered again exists, stopped.
+    local origExecute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        local result = origExecute(command, ...)
+        if command:find("service install HostVM", 1, true) then
+            serviceStates["HostVM"] = "stopped"
+        end
+        return result
+    end
+    commands, errors = {}, {}
+    local ok = PostSetup()
+    installx.ProcessExecute = origExecute
+    return recorded, ok
+end
+
+local r7recorded
+r7recorded, r7ok = reregisteredHostVM(false)
+check(r7recorded and r7ok == true and hasCommand("KeelHost\\KeelHost.exe\" service install HostVM")
+      and not hasCommand("sc.exe config HostVM") and serviceStates["HostVM"] == "running",
+      "R7 #3: HostVM registered again for KeelHost.exe and started, PostSetup succeeds")
+check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 1
+      and not hasCommand("HostVM\\HostVM.exe\" service start") and #PendingPausedServices() == 0 and #errors == 0,
+      "R7 #3: start confirmed and handed over, no false failure: " .. tostring(errors[1]))
+
+r7recorded, r7ok = reregisteredHostVM(true)
+check(r7recorded and r7ok == false and hasCommand("KeelHost\\KeelHost.exe\" service install HostVM")
+      and serviceStates["HostVM"] == "stopped", "R7 #4: HostVM registered again does not start, PostSetup fails")
+check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 2
+      and not hasCommand("HostVM\\HostVM.exe\" service start"), "R7 #4: started again from the registered path only")
+check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM"
+      and #errors == 1 and errors[1]:find("HostVM", 1, true) ~= nil,
+      "R7 #4: kept recorded and reported: " .. tostring(errors[1]))
+
 print("Component selection: " .. count .. " cases passed")
