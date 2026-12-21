@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -321,8 +322,9 @@ inline UnzipSubmitResult SubmitUnzipRequest(const UnzipRequest& request, const U
     }
 }
 
-// Coalesces high-frequency extraction progress updates into a single pending UI notification so
-// archives with 50,000+ entries never flood the Windows 10,000-message queue limit.
+// The progress one archive (its notifyId, the resource ID) reported since the last drain: the
+// latest file index, file count and archive size it reported, and the bytes of every file it
+// extracted in that time.
 struct CoalescedProgressSnapshot {
     int notifyId = 0;
     unsigned int totalFileNum = 0;
@@ -331,13 +333,19 @@ struct CoalescedProgressSnapshot {
     unsigned long long accumulatedBytes = 0;
 };
 
+// Coalesces high-frequency extraction progress updates into a single pending UI notification so
+// archives with 50,000+ entries never flood the Windows 10,000-message queue limit. Archives
+// extracted in parallel each keep their own entry: one never overwrites another's file index or
+// size, and their bytes are never added together, so the UI receives the last progress of every
+// archive even when several reported before it read them.
 class CoalescedProgressQueue {
 public:
     using PostFn = std::function<bool()>;
 
-    // Records one file's extracted bytes and posts at most one pending UI notification at a time.
-    // If `postFn` fails (returns false), resets the armed flag so a future update or poll timer
-    // still flushes all accumulated bytes without losing progress or leaking memory.
+    // Records one file of archive `notifyId` (its index, the archive's file count and size, and the
+    // file's extracted bytes) and posts at most one pending UI notification at a time, whichever
+    // archives report. If `postFn` fails (returns false), resets the armed flag so a future update
+    // or poll timer still flushes every archive's progress without losing any or leaking memory.
     bool Enqueue(int notifyId,
                  unsigned int totalFileNum,
                  unsigned int currentFileIndex,
@@ -347,12 +355,12 @@ public:
         bool shouldPost = false;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            m_snapshot.notifyId = notifyId;
-            m_snapshot.totalFileNum = totalFileNum;
-            m_snapshot.currentFileIndex = currentFileIndex;
-            m_snapshot.totalSize = totalSize;
-            m_snapshot.accumulatedBytes += currentSizeDelta;
-            m_hasData = true;
+            CoalescedProgressSnapshot& entry = m_pending[notifyId];
+            entry.notifyId = notifyId;
+            entry.totalFileNum = totalFileNum;
+            entry.currentFileIndex = currentFileIndex;
+            entry.totalSize = totalSize;
+            entry.accumulatedBytes += currentSizeDelta;
             if (!m_notifyArmed) {
                 m_notifyArmed = true;
                 shouldPost = true;
@@ -368,30 +376,33 @@ public:
         return true;
     }
 
-    // Consumes all accumulated progress since the last drain and re-arms notification posting.
-    bool Drain(CoalescedProgressSnapshot& out) {
+    // Takes the progress of every archive that reported since the last drain, one entry each in
+    // ascending notifyId order (whatever order the extraction threads reported in), and re-arms
+    // notification posting. Returns false, with `out` empty, when none reported.
+    bool Drain(std::vector<CoalescedProgressSnapshot>& out) {
         std::lock_guard<std::mutex> lock(m_mutex);
         m_notifyArmed = false;
-        if (!m_hasData) {
+        out.clear();
+        if (m_pending.empty()) {
             return false;
         }
-        out = m_snapshot;
-        m_snapshot.accumulatedBytes = 0;
-        m_hasData = false;
+        out.reserve(m_pending.size());
+        for (const auto& pending : m_pending) {
+            out.push_back(pending.second);
+        }
+        m_pending.clear();
         return true;
     }
 
     void Reset() {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_snapshot = CoalescedProgressSnapshot{};
-        m_hasData = false;
+        m_pending.clear();
         m_notifyArmed = false;
     }
 
 private:
     std::mutex m_mutex;
-    CoalescedProgressSnapshot m_snapshot;
-    bool m_hasData = false;
+    std::map<int, CoalescedProgressSnapshot> m_pending;   // by notifyId
     bool m_notifyArmed = false;
 };
 

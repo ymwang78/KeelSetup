@@ -319,10 +319,17 @@ void CMainFrame::DrainCoalescedProgress()
     if (m_bWindowDestroyed.load() || m_bLuaBusyOnWorker.load() || m_luaPtr == nullptr) {
         return;
     }
-    installxpress::CoalescedProgressSnapshot snap;
-    if (m_progressQueue.Drain(snap)) {
-        m_luaPtr->OnUnzipProgress(snap.notifyId, (int)snap.totalFileNum, (int)snap.currentFileIndex,
-                                  (long long)snap.totalSize, (long long)snap.accumulatedBytes);
+    // One entry per archive that reported since the last drain, in ascending notifyId order: each
+    // archive's latest file index and size with its own bytes, reported to Lua one ID at a time.
+    std::vector<installxpress::CoalescedProgressSnapshot> pending;
+    if (m_progressQueue.Drain(pending)) {
+        for (const installxpress::CoalescedProgressSnapshot& snap : pending) {
+            if (m_bWindowDestroyed.load() || m_luaPtr == nullptr) {
+                break;
+            }
+            m_luaPtr->OnUnzipProgress(snap.notifyId, (int)snap.totalFileNum, (int)snap.currentFileIndex,
+                                      (long long)snap.totalSize, (long long)snap.accumulatedBytes);
+        }
     }
 }
 

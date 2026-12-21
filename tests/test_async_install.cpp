@@ -81,13 +81,15 @@ TEST(AsyncInstallState, CoalescedProgressQueueBoundsNotificationsAndPreservesByt
     // 20,000 file updates must coalesce into exactly 1 pending UI notification.
     EXPECT_EQ(postCount, 1);
 
-    CoalescedProgressSnapshot snap;
-    ASSERT_TRUE(queue.Drain(snap));
-    EXPECT_EQ(snap.notifyId, 152);
-    EXPECT_EQ(snap.totalFileNum, (unsigned int)kFiles);
-    EXPECT_EQ(snap.currentFileIndex, (unsigned int)(kFiles - 1));
-    EXPECT_EQ(snap.accumulatedBytes, 20000000ULL);
-    EXPECT_FALSE(queue.Drain(snap));
+    std::vector<CoalescedProgressSnapshot> drained;
+    ASSERT_TRUE(queue.Drain(drained));
+    ASSERT_EQ(drained.size(), 1u);
+    EXPECT_EQ(drained[0].notifyId, 152);
+    EXPECT_EQ(drained[0].totalFileNum, (unsigned int)kFiles);
+    EXPECT_EQ(drained[0].currentFileIndex, (unsigned int)(kFiles - 1));
+    EXPECT_EQ(drained[0].accumulatedBytes, 20000000ULL);
+    EXPECT_FALSE(queue.Drain(drained));
+    EXPECT_TRUE(drained.empty());
 
     // Injected PostMessage failure must not lose bytes and allows fallback timer drain.
     int failedPosts = 0;
@@ -96,8 +98,172 @@ TEST(AsyncInstallState, CoalescedProgressQueueBoundsNotificationsAndPreservesByt
         return false;
     }));
     EXPECT_EQ(failedPosts, 1);
-    ASSERT_TRUE(queue.Drain(snap));
-    EXPECT_EQ(snap.accumulatedBytes, 4096ULL);
+    ASSERT_TRUE(queue.Drain(drained));
+    ASSERT_EQ(drained.size(), 1u);
+    EXPECT_EQ(drained[0].accumulatedBytes, 4096ULL);
+}
+
+// Round 8 P2: archives extracted in parallel report progress through the same queue. Updates of
+// several archives interleaved before one read must each keep their own last file index, file
+// count, archive size and bytes (Rto's Install.lua weighs progress per archive by its file index),
+// still behind one UI notification, and come out in ascending notifyId order.
+TEST(AsyncInstallState, CoalescedProgressQueueKeepsEachArchiveSeparately) {
+    struct Archive {
+        int notifyId;
+        unsigned int files;
+        unsigned long long totalSize;
+        unsigned long long bytesPerFile;
+    };
+    // Reported first by the highest ID, so report order differs from notifyId order.
+    const Archive archives[] = {
+        { 153, 300, 300ULL * 1000ULL, 1000ULL },
+        { 150, 200, 200ULL * 4096ULL, 4096ULL },
+        { 151,  50,  50ULL * 7ULL,    7ULL },
+    };
+
+    CoalescedProgressQueue queue;
+    int postCount = 0;
+    auto post = [&postCount]() { ++postCount; return true; };
+    for (unsigned int i = 0; i < 300; ++i) {
+        for (const Archive& a : archives) {
+            if (i < a.files) {
+                EXPECT_TRUE(queue.Enqueue(a.notifyId, a.files, i, a.totalSize, a.bytesPerFile, post));
+            }
+        }
+    }
+    // Archive 150 reported its last file (index 199) and 153 reported files after it before the
+    // read: one notification for all of them, and 150's last progress is not lost.
+    EXPECT_EQ(postCount, 1);
+
+    std::vector<CoalescedProgressSnapshot> drained;
+    ASSERT_TRUE(queue.Drain(drained));
+    ASSERT_EQ(drained.size(), 3u);
+    const Archive* expected[] = { &archives[1], &archives[2], &archives[0] };   // 150, 151, 153
+    for (size_t k = 0; k < 3; ++k) {
+        const Archive& a = *expected[k];
+        EXPECT_EQ(drained[k].notifyId, a.notifyId) << "entry " << k;
+        EXPECT_EQ(drained[k].totalFileNum, a.files) << "archive " << a.notifyId;
+        EXPECT_EQ(drained[k].currentFileIndex, a.files - 1) << "archive " << a.notifyId;
+        EXPECT_EQ(drained[k].totalSize, a.totalSize) << "archive " << a.notifyId;
+        EXPECT_EQ(drained[k].accumulatedBytes, a.files * a.bytesPerFile) << "archive " << a.notifyId;
+    }
+    EXPECT_FALSE(queue.Drain(drained));
+    EXPECT_TRUE(drained.empty());
+
+    // After a read, only the archives that report again come back, with only their new bytes; the
+    // next update posts one notification again.
+    EXPECT_TRUE(queue.Enqueue(153, 300, 299, 300000ULL, 1ULL, post));
+    EXPECT_TRUE(queue.Enqueue(153, 300, 299, 300000ULL, 2ULL, post));
+    EXPECT_EQ(postCount, 2);
+    ASSERT_TRUE(queue.Drain(drained));
+    ASSERT_EQ(drained.size(), 1u);
+    EXPECT_EQ(drained[0].notifyId, 153);
+    EXPECT_EQ(drained[0].accumulatedBytes, 3ULL);
+
+    // PostMessage keeps failing while two archives interleave: every update tries to post again
+    // (none is left armed without a message), and the poll timer's read gets both archives whole.
+    int failedPosts = 0;
+    auto failPost = [&failedPosts]() { ++failedPosts; return false; };
+    for (unsigned int i = 0; i < 10; ++i) {
+        EXPECT_FALSE(queue.Enqueue(160, 10, i, 10000ULL, 1000ULL, failPost));
+        if (i < 4) {
+            EXPECT_FALSE(queue.Enqueue(152, 4, i, 400ULL, 100ULL, failPost));
+        }
+    }
+    EXPECT_EQ(failedPosts, 14);
+    ASSERT_TRUE(queue.Drain(drained));
+    ASSERT_EQ(drained.size(), 2u);
+    EXPECT_EQ(drained[0].notifyId, 152);
+    EXPECT_EQ(drained[0].currentFileIndex, 3u);
+    EXPECT_EQ(drained[0].totalFileNum, 4u);
+    EXPECT_EQ(drained[0].totalSize, 400ULL);
+    EXPECT_EQ(drained[0].accumulatedBytes, 400ULL);
+    EXPECT_EQ(drained[1].notifyId, 160);
+    EXPECT_EQ(drained[1].currentFileIndex, 9u);
+    EXPECT_EQ(drained[1].totalFileNum, 10u);
+    EXPECT_EQ(drained[1].totalSize, 10000ULL);
+    EXPECT_EQ(drained[1].accumulatedBytes, 10000ULL);
+
+    // A failed post followed by one that works: one more notification, both archives in it.
+    EXPECT_FALSE(queue.Enqueue(150, 2, 0, 20ULL, 10ULL, failPost));
+    EXPECT_TRUE(queue.Enqueue(151, 2, 0, 20ULL, 10ULL, post));
+    EXPECT_TRUE(queue.Enqueue(150, 2, 1, 20ULL, 10ULL, post));
+    EXPECT_EQ(postCount, 3);
+    ASSERT_TRUE(queue.Drain(drained));
+    ASSERT_EQ(drained.size(), 2u);
+    EXPECT_EQ(drained[0].notifyId, 150);
+    EXPECT_EQ(drained[0].currentFileIndex, 1u);
+    EXPECT_EQ(drained[0].accumulatedBytes, 20ULL);
+    EXPECT_EQ(drained[1].notifyId, 151);
+    EXPECT_EQ(drained[1].accumulatedBytes, 10ULL);
+
+    // Reset (a new install) drops what is pending.
+    EXPECT_TRUE(queue.Enqueue(150, 2, 0, 20ULL, 10ULL, post));
+    queue.Reset();
+    EXPECT_FALSE(queue.Drain(drained));
+}
+
+// Three extraction threads report at once while the UI thread reads: every archive's bytes add
+// up to its size, each read's file index of an archive never goes back, the last read of each is
+// its last file, and there is never more than one notification per read.
+TEST(AsyncInstallState, CoalescedProgressQueueParallelArchivesWithConcurrentReads) {
+    constexpr int kArchives = 3;
+    constexpr unsigned int kFiles = 20000;
+    CoalescedProgressQueue queue;
+    std::atomic<int> posts(0);
+    std::atomic<int> producersDone(0);
+    std::vector<std::thread> producers;
+    for (int a = 0; a < kArchives; ++a) {
+        producers.emplace_back([&queue, &posts, &producersDone, a]() {
+            for (unsigned int i = 0; i < kFiles; ++i) {
+                queue.Enqueue(150 + a, kFiles, i, (unsigned long long)kFiles * (a + 1), (unsigned long long)(a + 1),
+                              [&posts]() { posts.fetch_add(1); return true; });
+            }
+            producersDone.fetch_add(1);
+        });
+    }
+
+    unsigned long long bytes[kArchives] = {};
+    unsigned int lastIndex[kArchives] = {};
+    bool seen[kArchives] = {};
+    bool indexWentBack = false;
+    bool badEntry = false;
+    int drains = 0;
+    std::vector<CoalescedProgressSnapshot> drained;
+    auto read = [&]() {
+        ++drains;
+        if (!queue.Drain(drained)) return;
+        for (size_t k = 0; k < drained.size(); ++k) {
+            const CoalescedProgressSnapshot& s = drained[k];
+            const int a = s.notifyId - 150;
+            if (a < 0 || a >= kArchives || s.totalFileNum != kFiles
+                || s.totalSize != (unsigned long long)kFiles * (a + 1)
+                || (k > 0 && drained[k - 1].notifyId >= s.notifyId)) {
+                badEntry = true;
+                continue;
+            }
+            if (seen[a] && s.currentFileIndex < lastIndex[a]) indexWentBack = true;
+            seen[a] = true;
+            lastIndex[a] = s.currentFileIndex;
+            bytes[a] += s.accumulatedBytes;
+        }
+    };
+    while (producersDone.load() < kArchives) {
+        read();
+        std::this_thread::yield();
+    }
+    for (std::thread& t : producers) t.join();
+    read();   // the poll timer's last read
+
+    EXPECT_FALSE(badEntry);
+    EXPECT_FALSE(indexWentBack);
+    for (int a = 0; a < kArchives; ++a) {
+        EXPECT_TRUE(seen[a]) << "archive " << (150 + a);
+        EXPECT_EQ(lastIndex[a], kFiles - 1) << "archive " << (150 + a);
+        EXPECT_EQ(bytes[a], (unsigned long long)kFiles * (a + 1)) << "archive " << (150 + a);
+    }
+    EXPECT_GE(posts.load(), 1);
+    EXPECT_LE(posts.load(), drains + 1);
 }
 
 TEST(AsyncInstallState, FallbackDrainRecoversFromInjectedPostMessageFailure) {
