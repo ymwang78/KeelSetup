@@ -2225,6 +2225,7 @@ local function multiSelectScenario(options)
             TaiJiDataCollector = {options.collectorState or "running", COLLECTOR_IMAGE},
         },
         failUnzip = options.failUnzip,
+        failStartService = options.failStartService,
         args = {components = "TaijiMPC.KeelHost,DataService.Svr,DataService.Client"},
     })
 end
@@ -2357,5 +2358,148 @@ serviceStateSeq["TaiJiDataSvc"] = slowStart
 commands, errors = {}, {}
 check(PostSetup() == true and #errors == 0 and #PendingPausedServices() == 0
       and countCommand("net.exe start TaiJiDataSvc") == 1, "R5 #9: slow start of a set-up service is not a failure")
+
+----------------------------------------------------------------------------------------------------
+-- Round 6 review regression tests: a selected service of this installation that PostSetup starts
+-- again is only dropped from the restore table once the service control manager reports it running
+-- (or starting, after a start command that succeeded). One that does not start is started again by
+-- the restore, and when it still does not run, it stays recorded, is reported and fails PostSetup.
+----------------------------------------------------------------------------------------------------
+
+-- R6 #1: R5 #1 with KeelHost failing to start every time.
+multiSelectScenario({failStartService = "KeelHost"})
+StartSetup()
+commands, errors = {}, {}
+check(PostSetup() == false and serviceStates["KeelHost"] == "stopped" and serviceStates["TaiJiDataSvc"] == "running"
+      and serviceStates["TaiJiDataCollector"] == "running", "R6 #1: KeelHost does not start, PostSetup fails")
+check(countCommand("service start KeelHost") == 2 and #PendingPausedServices() == 1
+      and PendingPausedServices()[1] == "KeelHost", "R6 #1: started again by the restore, still kept recorded")
+check(#errors == 1 and errors[1]:find("KeelHost", 1, true) ~= nil and errors[1]:find("未能恢复运行", 1, true) ~= nil,
+      "R6 #1: KeelHost reported: " .. tostring(errors[1]))
+
+-- R6 #2: the same with TaiJiDataSvc failing to start.
+multiSelectScenario({failStartService = "TaiJiDataSvc"})
+StartSetup()
+commands, errors = {}, {}
+check(PostSetup() == false and serviceStates["TaiJiDataSvc"] == "stopped" and serviceStates["KeelHost"] == "running"
+      and serviceStates["TaiJiDataCollector"] == "running", "R6 #2: TaiJiDataSvc does not start, PostSetup fails")
+check(countCommand("net.exe start TaiJiDataSvc") == 2 and #PendingPausedServices() == 1
+      and PendingPausedServices()[1] == "TaiJiDataSvc", "R6 #2: started again by the restore, still kept recorded")
+check(#errors == 1 and errors[1]:find("TaiJiDataSvc", 1, true) ~= nil, "R6 #2: TaiJiDataSvc reported: " .. tostring(errors[1]))
+
+-- R6 #3: R5 #4 (collector taken over after the extraction) with KeelHost failing to start: the
+-- other installation's collector is not started, and one report names both.
+for _, failing in ipairs({"KeelHost", "TaiJiDataSvc"}) do
+    multiSelectScenario({failStartService = failing})
+    StartSetup()
+    registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
+    commands, errors = {}, {}
+    check(PostSetup() == false and not hasCommand("net.exe start TaiJiDataCollector")
+          and serviceStates["TaiJiDataCollector"] == "stopped" and serviceStates[failing] == "stopped",
+          "R6 #3 " .. failing .. ": foreign collector not started, " .. failing .. " does not start")
+    local pending = table.concat(PendingPausedServices(), ",")
+    check(pending:find(failing, 1, true) ~= nil and pending:find("TaiJiDataCollector", 1, true) ~= nil
+          and #PendingPausedServices() == 2, "R6 #3 " .. failing .. ": both kept recorded: " .. pending)
+    check(#errors == 1 and errors[1]:find("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe", 1, true) ~= nil
+          and errors[1]:find(failing, 1, true) ~= nil,
+          "R6 #3 " .. failing .. ": one report with the conflict and the failed service: " .. tostring(errors[1]))
+end
+
+-- R6 #4: KeelHost fails to start once and starts on the restore's attempt: PostSetup goes through.
+do
+    multiSelectScenario()
+    StartSetup()
+    local origExecute = installx.ProcessExecute
+    local refused = false
+    installx.ProcessExecute = function(command, ...)
+        if not refused and command:find("service start KeelHost", 1, true) then
+            refused = true
+            table.insert(commands, "exec " .. command)
+            return false
+        end
+        return origExecute(command, ...)
+    end
+    commands, errors = {}, {}
+    local ok = PostSetup()
+    installx.ProcessExecute = origExecute
+    check(ok == true and ownRunning() and countCommand("service start KeelHost") == 2
+          and #PendingPausedServices() == 0 and #errors == 0, "R6 #4: started on the second attempt, PostSetup succeeds")
+end
+
+-- R6 #5: the state decides, not the command's result: a start command reported failed while the
+-- service runs is a confirmed start; one reported failed while it is still starting is followed by
+-- the restore, which sees it running.
+do
+    local origExecute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        local result = origExecute(command, ...)
+        if command:find("net.exe start TaiJiDataSvc", 1, true) then
+            return false
+        end
+        return result
+    end
+    multiSelectScenario()
+    StartSetup()
+    commands, errors = {}, {}
+    check(PostSetup() == true and countCommand("net.exe start TaiJiDataSvc") == 1 and #PendingPausedServices() == 0,
+          "R6 #5: command failed but the service runs, confirmed")
+    multiSelectScenario()
+    StartSetup()
+    serviceStateSeq["TaiJiDataSvc"] = {"start_pending", "running"}
+    commands, errors = {}, {}
+    check(PostSetup() == true and countCommand("net.exe start TaiJiDataSvc") == 1 and #PendingPausedServices() == 0
+          and serviceStates["TaiJiDataSvc"] == "running", "R6 #5: command failed while starting, the restore confirms it")
+    multiSelectScenario()
+    StartSetup()
+    local stuck = {}
+    for i = 1, 25 do stuck[i] = "start_pending" end
+    serviceStateSeq["TaiJiDataSvc"] = stuck
+    commands, errors = {}, {}
+    check(PostSetup() == false and #PendingPausedServices() == 1 and PendingPausedServices()[1] == "TaiJiDataSvc"
+          and #errors == 1 and errors[1]:find("TaiJiDataSvc", 1, true) ~= nil,
+          "R6 #5: command failed and never leaves start_pending: kept and reported, unlike R5 #9")
+    installx.ProcessExecute = origExecute
+end
+
+-- R6 #7: like R5 #9 for the host: KeelHost still "start_pending" after a start command that
+-- succeeded (KeelHost(...) returns what ProcessExecute did) is handed over, PostSetup succeeds.
+multiSelectScenario()
+StartSetup()
+local hostStarting = {}
+for i = 1, 25 do hostStarting[i] = "start_pending" end
+serviceStateSeq["KeelHost"] = hostStarting
+commands, errors = {}, {}
+check(PostSetup() == true and #errors == 0 and #PendingPausedServices() == 0
+      and countCommand("service start KeelHost") == 1, "R6 #7: slow host start after a successful command is handed over")
+
+-- R6 #6: the legacy HostVM service, migrated to KeelHost.exe, does not start: the record follows the
+-- verified new path, and the restore starts it from KeelHost.exe, never from the removed HostVM.exe.
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    failStartService = "HostVM",
+    files = {
+        ROOT .. "\\HostVM\\HostVM.exe",
+        ROOT .. "\\HostVM\\hostvm.xml",
+        ROOT .. "\\HostVM\\hostvm.d",
+        ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml",
+    },
+    dirFiles = {
+        [ROOT .. "\\HostVM\\hostvm.d"] = {"100-tjsysid.xml"},
+        [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+    },
+})
+StartSetup()
+check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM", "R6 #6: running HostVM recorded")
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
+commands, errors = {}, {}
+check(PostSetup() == false and hasCommand("sc.exe config HostVM") and serviceStates["HostVM"] == "stopped",
+      "R6 #6: migrated HostVM does not start, PostSetup fails")
+check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 2
+      and not hasCommand("HostVM\\HostVM.exe\" service start"), "R6 #6: started again from the migrated path only")
+check(#PendingPausedServices() == 1 and #errors == 1 and errors[1]:find("HostVM", 1, true) ~= nil,
+      "R6 #6: kept recorded and reported: " .. tostring(errors[1]))
 
 print("Component selection: " .. count .. " cases passed")

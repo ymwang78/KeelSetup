@@ -1182,8 +1182,36 @@ local function ForgetSelectedService(name)
     _pausedServices = kept
 end
 
+-- PostSetup has issued the start of the service `name` of a selected component (`commandOk`: what
+-- ProcessExecute returned, the result of waiting for the command, not its exit code). The entry
+-- StopSelectedComponents recorded for it, if any, is dropped only once the start is confirmed:
+-- the service still is the one recorded (`exe`, when given, is its executable as just configured
+-- and verified, e.g. KeelHost.exe after the HostVM migration) and the service control manager
+-- reports it running, or starting after a command that succeeded (a database that starts slowly).
+-- Otherwise the entry stays, and RestorePausedServices starts it again, waits for it, and keeps
+-- and reports it when it does not run.
+local function HandOverSelectedService(name, commandOk, exe)
+    for _, entry in ipairs(_pausedServices) do
+        if entry.selected and tostring(entry.name):lower() == tostring(name):lower() then
+            if exe then
+                entry.exe = exe
+            end
+            local state, err = QueryServiceState(name)
+            local idOk = VerifyPausedServiceIdentity(entry)
+            if idOk and (state == "running" or (commandOk and STARTING[state])) then
+                ForgetSelectedService(name)
+            else
+                installx.LogPrint("Service " .. name .. " not confirmed started (state=" .. DescribeServiceState(state, err)
+                    .. ", command " .. (commandOk and "ok" or "failed") .. ", identity " .. (idOk and "ok" or "changed")
+                    .. "): kept for restoring")
+            end
+            return
+        end
+    end
+end
+
 local function KeelHost(args)
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\KeelHost\\KeelHost.exe\" " .. args)
+    return installx.ProcessExecute("\"" .. _dirCompany .. "\\KeelHost\\KeelHost.exe\" " .. args)
 end
 
 -- Stops the processes running the executable at `path`, and only those: never one of the same
@@ -1224,7 +1252,7 @@ end
 
 -- Pauses this root's host service (KeelHost, or legacy HostVM) when it is running, and otherwise
 -- ends a stray host process at its registered path. `selected`: the host is being upgraded, and
--- PostSetup configures and starts it again (ForgetSelectedService); until then, and on every exit
+-- PostSetup configures and starts it again (HandOverSelectedService); until then, and on every exit
 -- path that does not get there, RestorePausedServices restores it. Returns true or false, errMsg.
 local function PauseHostService(selected)
     if not ServiceBelongsToInstallRoot(_hostServiceName) then
@@ -1528,24 +1556,26 @@ end
 -- name that is not this installation's (its ImagePath read again here, outside the component's
 -- directory or unreadable) is never started: that would run the other installation's copy while
 -- this one's is not registered. Returns true, or false and the conflict. A service this setup
--- stopped and starts again here is no longer restored from _pausedServices; one in conflict stays
--- recorded, and RestorePausedServices refuses to start it (its ImagePath changed).
+-- stopped and starts again here is no longer restored from _pausedServices once its start is
+-- confirmed (HandOverSelectedService); one that did not start, or one in conflict, stays recorded:
+-- RestorePausedServices starts it again or refuses to (its ImagePath changed), and reports it.
 local function SetupComponentService(key, waitSec)
     local service = SERVICES[key]
     if not ComponentSelected(key) then
         return true
     end
+    local commandOk
     if ServiceExists(service.name) then
         local conflict = ComponentServiceConflict(service)
         if conflict then
             installx.LogPrint("ERROR: not starting " .. service.name .. ": " .. conflict)
             return false, conflict
         end
-        installx.ProcessExecute("net.exe start " .. service.name, true, waitSec)
+        commandOk = installx.ProcessExecute("net.exe start " .. service.name, true, waitSec)
     else
-        RunBatchFile(_dirCompany .. "\\" .. service.install, waitSec)
+        commandOk = RunBatchFile(_dirCompany .. "\\" .. service.install, waitSec)
     end
-    ForgetSelectedService(service.name)
+    HandOverSelectedService(service.name, commandOk)
     return true
 end
 
@@ -3265,7 +3295,10 @@ local function RunPostSetupBody()
                     return FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
                 end
             end
-            KeelHost("service start " .. svcName)
+            -- The service now runs keelhostExe (verified above, or registered so already). It is no
+            -- longer restored from _pausedServices once its start is confirmed; otherwise
+            -- RestorePausedServices starts it again from that path and reports it if it fails.
+            HandOverSelectedService(svcName, KeelHost("service start " .. svcName), keelhostExe)
         else
             KeelHost("service install " .. svcName)
             local verified = ServiceExecutable(svcName)
@@ -3274,8 +3307,6 @@ local function RunPostSetupBody()
             end
             KeelHost("service start " .. svcName)
         end
-        -- Configured and started again: no longer restored from _pausedServices.
-        ForgetSelectedService(svcName)
     end
     if #serviceConflicts > 0 then
         return FailServices(nil)
