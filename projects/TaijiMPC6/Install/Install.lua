@@ -56,6 +56,7 @@ local _strResourceCN = {
 	MIGRATION_NOTICE_PYHOSTVM = "已迁移脚本仍导入旧版 pyhostvm，请尽快改为 pykeelhost：%s",
 	MIGRATION_NOTICE_PYHOSTVM_AND_KEPT = "提示：迁移脚本 %s 仍导入旧版 pyhostvm，已保留兼容模块，请尽快改为 pykeelhost",
 	MIGRATION_NOTICE_MISSING_SCRIPT = "迁移配置引用了缺失的 Python 脚本：%s",
+	MIGRATION_NOTICE_DISABLED_FRAGMENTS = "已禁用缺少模块的旧配置（.disabled）：%s",
 	MIGRATION_NOTICE_KEPT_PYHOSTVM = "已保留共享 WinPy313 中的旧版 pyhostvm（%s）",
 	MIGRATION_NOTICE_KEPT_HOSTVM5 = "兼容共存的 HostVM5",
 	MIGRATION_NOTICE_KEPT_SCRIPT = "兼容脚本：%s",
@@ -109,6 +110,7 @@ local _strResourceEN = {
 	MIGRATION_NOTICE_PYHOSTVM = "Migrated scripts still import legacy pyhostvm (update to pykeelhost): %s",
 	MIGRATION_NOTICE_PYHOSTVM_AND_KEPT = "Notice: Migrated script(s) %s still import pyhostvm (compatibility kept); please update to pykeelhost",
 	MIGRATION_NOTICE_MISSING_SCRIPT = "Migrated config references missing Python scripts: %s",
+	MIGRATION_NOTICE_DISABLED_FRAGMENTS = "Disabled legacy config(s) for uninstalled modules (.disabled): %s",
 	MIGRATION_NOTICE_KEPT_PYHOSTVM = "Kept legacy pyhostvm in shared WinPy313 (%s)",
 	MIGRATION_NOTICE_KEPT_HOSTVM5 = "coexisting HostVM5 compatibility",
 	MIGRATION_NOTICE_KEPT_SCRIPT = "script: %s",
@@ -2544,9 +2546,181 @@ function InstallHostConfig()
     return true
 end
 
+-- Strips a leading UTF-8 BOM and XML comments so commented-out tags never match.
+local function StripXmlCommentsAndBom(xml)
+    if type(xml) ~= "string" then return "" end
+    local text = xml:gsub("^\239\187\191", "")
+    return (text:gsub("<!%-%-.-%-%->", " "))
+end
+
+local function ExtractXmlAttr(attrs, attrName)
+    if type(attrs) ~= "string" then return nil end
+    local val = attrs:match('%f[%w_]' .. attrName .. '%s*=%s*"([^"]*)"')
+    if val == nil then
+        val = attrs:match("%f[%w_]" .. attrName .. "%s*=%s*'([^']*)'")
+    end
+    return val
+end
+
+-- Extracts all active <vmtype name="..." /> names from a KeelHost module.xml manifest.
+function ExtractModuleManifestVmTypes(xml)
+    local out, seen = {}, {}
+    local clean = StripXmlCommentsAndBom(xml)
+    for attrs in clean:gmatch("<vmtype%s([^>]-)>") do
+        local name = ExtractXmlAttr(attrs, "name")
+        if name and name ~= "" and not seen[name] then
+            seen[name] = true
+            table.insert(out, name)
+        end
+    end
+    return out
+end
+
+-- Extracts all active <subvm_info ... vmtype="..." ...> values from a fragment XML.
+function ExtractFragmentVmTypes(xml)
+    local out, seen = {}, {}
+    local clean = StripXmlCommentsAndBom(xml)
+    for attrs in clean:gmatch("<subvm_info%s([^>]-)>") do
+        local vt = ExtractXmlAttr(attrs, "vmtype")
+        if vt and vt ~= "" and not seen[vt] then
+            seen[vt] = true
+            table.insert(out, vt)
+        end
+    end
+    return out
+end
+
+local function ResolveUnderHostDir(hostDir, rawPath)
+    if type(rawPath) ~= "string" or rawPath == "" then return nil end
+    local p = rawPath:gsub("/", "\\")
+    if p:match("^\\") or (p:match("^%a:") and not IsLocalAbsolutePath(p)) then
+        return nil
+    elseif not IsLocalAbsolutePath(p) then
+        p = hostDir .. "\\" .. p
+    end
+    return CollapsePath(p)
+end
+
+-- Scans installed KeelHost module manifests (KeelHost\modules\*\module.xml, plus any custom
+-- module_dir or <module_info path="..."> declared in KeelHost\keelhost.xml) and built-in "lua".
+-- Returns (vmtypesSet, hasModuleManifests). When hasModuleManifests is false (e.g. modules\ was
+-- not present or could not be scanned), callers fail safe and avoid disabling fragments.
+function CollectInstalledHostVmTypes(keelhostDir)
+    local vmtypes = {lua = true}
+    local hasManifests = false
+    if not installx.FileReadText then
+        return vmtypes, false
+    end
+    local function scanManifest(manifestPath)
+        if not manifestPath or not installx.FilePathExists(manifestPath) then return end
+        local xml = installx.FileReadText(manifestPath)
+        if type(xml) ~= "string" then return end
+        hasManifests = true
+        for _, vt in ipairs(ExtractModuleManifestVmTypes(xml)) do
+            vmtypes[vt] = true
+        end
+    end
+    local function scanModulesRoot(dir)
+        if not dir or not installx.FilePathListDirs or not installx.FilePathExists(dir) then return end
+        local subdirs = installx.FilePathListDirs(dir)
+        if type(subdirs) ~= "table" then return end
+        table.sort(subdirs)
+        for _, sub in ipairs(subdirs) do
+            scanManifest(dir .. "\\" .. sub .. "\\module.xml")
+        end
+    end
+
+    scanModulesRoot(keelhostDir .. "\\modules")
+
+    local siteConfig = keelhostDir .. "\\keelhost.xml"
+    if installx.FilePathExists(siteConfig) then
+        if installx.HostVMInfoAttribute then
+            local customDir = installx.HostVMInfoAttribute(siteConfig, "module_dir")
+            local resolved = ResolveUnderHostDir(keelhostDir, customDir)
+            if resolved then
+                scanModulesRoot(resolved)
+            end
+        end
+        local siteXml = installx.FileReadText(siteConfig)
+        if type(siteXml) == "string" then
+            local clean = StripXmlCommentsAndBom(siteXml)
+            for attrs in clean:gmatch("<module_info%s([^>]-)>") do
+                local enable = ExtractXmlAttr(attrs, "enable")
+                local modPath = ExtractXmlAttr(attrs, "path")
+                if enable ~= "0" and modPath and modPath ~= "" then
+                    local resolved = ResolveUnderHostDir(keelhostDir, modPath)
+                    if resolved then
+                        scanManifest(resolved .. "\\module.xml")
+                    end
+                end
+            end
+        end
+    end
+    return vmtypes, hasManifests
+end
+
+-- Returns an ordered list of vmtypes declared in `xmlPath` that are absent from `installedVmTypes`.
+local function FindMissingFragmentVmTypes(xmlPath, installedVmTypes, hasManifests)
+    if not hasManifests or not installx.FileReadText then
+        return {}
+    end
+    local xml = installx.FileReadText(xmlPath)
+    if type(xml) ~= "string" then
+        return {}
+    end
+    local missing = {}
+    for _, vt in ipairs(ExtractFragmentVmTypes(xml)) do
+        if not installedVmTypes[vt] then
+            table.insert(missing, vt)
+        end
+    end
+    return missing
+end
+
+-- Picks a non-conflicting `<name>.disabled[-N]` path inside `directory` for disabling an active
+-- fragment in place without overwriting an earlier backup.
+local function NextDisabledFragmentPath(directory, name)
+    local base = directory .. "\\" .. name .. ".disabled"
+    if not installx.FilePathExists(base) then
+        return base
+    end
+    local idx = 1
+    while installx.FilePathExists(base .. "-" .. idx) do
+        idx = idx + 1
+    end
+    return base .. "-" .. idx
+end
+
+local function DisableActiveFragmentFile(directory, name)
+    local src = directory .. "\\" .. name
+    local dst = NextDisabledFragmentPath(directory, name)
+    if installx.FilePathMove then
+        local ok, moveErr = installx.FilePathMove(src, dst)
+        if ok then
+            return true, dst
+        end
+        installx.LogPrint("Failed to disable fragment " .. src .. " -> " .. dst .. ": ", moveErr)
+        return false, dst
+    end
+    local ok = installx.FilePathCopy(src, dst, true)
+    if not ok then return false, dst end
+    if not installx.FilePathDelete(src) then return false, src end
+    return true, dst
+end
+
+local function RecordUniqueName(list, name)
+    local low = name:lower()
+    for _, existing in ipairs(list) do
+        if existing:lower() == low then return end
+    end
+    table.insert(list, name)
+end
+
 -- Migrates *.xml fragments from `srcDir` into `dstDir` without overwriting files already in `dstDir`.
+-- Fragments declaring a vmtype not provided by any installed KeelHost module are backed up as
+-- `<name>.disabled` instead of activated so KeelHost never enters a crash-loop.
 -- Returns migrated count (or nil and offending path on error).
-local function MigrateFragmentsFromDir(srcDir, dstDir)
+local function MigrateFragmentsFromDir(srcDir, dstDir, installedVmTypes, hasManifests, disabledNames)
     if not installx.FilePathExists(srcDir) then
         return 0
     end
@@ -2559,9 +2733,25 @@ local function MigrateFragmentsFromDir(srcDir, dstDir)
     local migrated = 0
     for _, name in ipairs(srcFiles) do
         if name:lower():match("%.xml$") then
+            local src = srcDir .. "\\" .. name
             local dst = dstDir .. "\\" .. name
-            if not installx.FilePathExists(dst) then
-                local src = srcDir .. "\\" .. name
+            local missing = FindMissingFragmentVmTypes(src, installedVmTypes, hasManifests)
+            if #missing > 0 then
+                if not installx.FilePathExists(dst) then
+                    local disabledDst = dstDir .. "\\" .. name .. ".disabled"
+                    if not installx.FilePathExists(disabledDst) then
+                        local ok, copyErr = installx.FilePathCopy(src, disabledDst, true)
+                        if not ok and copyErr ~= 80 and copyErr ~= 183 then
+                            if installx.FilePathExists(disabledDst) then installx.FilePathDelete(disabledDst) end
+                            installx.LogPrint("Failed to back up disabled fragment " .. src .. " -> " .. disabledDst .. ": ", copyErr)
+                            return nil, disabledDst
+                        end
+                    end
+                    installx.LogPrint("WARNING: disabled legacy fragment " .. name .. " -> " .. name
+                                      .. ".disabled (missing module for vmtype: " .. table.concat(missing, ", ") .. ")")
+                    if disabledNames then RecordUniqueName(disabledNames, name) end
+                end
+            elseif not installx.FilePathExists(dst) then
                 local ok, copyErr = installx.FilePathCopy(src, dst, true)
                 if not ok and copyErr ~= 80 and copyErr ~= 183 then
                     if installx.FilePathExists(dst) then installx.FilePathDelete(dst) end
@@ -2581,9 +2771,11 @@ end
 -- Templates never overwrite site XML. On legacy HostVM upgrades (when KeelHost\keelhost.d\ has no
 -- .xml files yet, or when resuming an interrupted migration marked by .keelhost-migration.pending),
 -- atomically migrates *.xml fragments from HostVM\keelhost.d\ and HostVM\hostvm.d\ plus any
--- relative vmtype="py" scripts they reference into KeelHost\. Any stray KeelHost\hostvm.d\ is
--- migrated and moved to a backup name so KeelHost.exe never refuses to start. Pending markers
--- prevent partial migrations or template copies from being accepted as complete site config.
+-- relative vmtype="py" scripts they reference into KeelHost\. Any legacy fragment whose vmtype is
+-- not provided by an installed module in KeelHost\modules\ (or built-in lua) is backed up as
+-- `<name>.disabled` instead of activated. Any stray KeelHost\hostvm.d\ is migrated and moved to a
+-- backup name so KeelHost.exe never refuses to start. Pending markers prevent partial migrations or
+-- template copies from being accepted as complete site config.
 function InstallHostFragments()
     local keelhostDir = _dirCompany .. "\\KeelHost"
     local directory = keelhostDir .. "\\keelhost.d"
@@ -2603,10 +2795,20 @@ function InstallHostFragments()
         return failed(legacyPending)
     end
 
+    local installedVmTypes, hasModuleManifests = CollectInstalledHostVmTypes(keelhostDir)
+    local disabledNames = {}
+    local function emitDisabledNotice()
+        if #disabledNames > 0 then
+            AddMigrationNotice(string.format(_strResource.MIGRATION_NOTICE_DISABLED_FRAGMENTS,
+                                             table.concat(disabledNames, ", ")))
+        end
+    end
+
     -- Migrate and back up any stray KeelHost\hostvm.d\ (KeelHost.exe refuses to start with it).
     local strayDir = keelhostDir .. "\\hostvm.d"
     if installx.FilePathExists(strayDir) then
-        local moved, badPath = MigrateFragmentsFromDir(strayDir, directory)
+        local moved, badPath = MigrateFragmentsFromDir(strayDir, directory, installedVmTypes,
+                                                       hasModuleManifests, disabledNames)
         if moved == nil then return failed(badPath) end
         if not MoveToLegacyBackup(strayDir, keelhostDir, "hostvm.d") then
             ErrorHint(_strResource.KEELHOST_STALE_FAILED .. strayDir)
@@ -2629,6 +2831,48 @@ function InstallHostFragments()
     local resumingMigration = installx.FilePathExists(migrationPending)
     if hasExistingXml and not resumingMigration then
         installx.LogPrint("Keep existing KeelHost fragments: " .. directory)
+        -- On an already-upgraded machine re-running the installer, disable leftover active .xml
+        -- fragments that were migrated from legacy HostVM\ and reference a missing module, while
+        -- leaving manually created custom fragments (absent from legacy HostVM\) untouched.
+        if hasModuleManifests then
+            local legacyFragmentNames = {}
+            for _, legacyDir in ipairs({_dirCompany .. "\\HostVM\\keelhost.d", _dirCompany .. "\\HostVM\\hostvm.d"}) do
+                if installx.FilePathExists(legacyDir) then
+                    local srcFiles = installx.FilePathListFiles(legacyDir)
+                    if type(srcFiles) == "table" then
+                        for _, lname in ipairs(srcFiles) do
+                            if lname:lower():match("%.xml$") then
+                                legacyFragmentNames[lname:lower()] = true
+                            end
+                        end
+                    end
+                end
+            end
+            table.sort(files)
+            for _, name in ipairs(files) do
+                if name:lower():match("%.xml$") then
+                    local path = directory .. "\\" .. name
+                    local missing = FindMissingFragmentVmTypes(path, installedVmTypes, hasModuleManifests)
+                    if #missing > 0 then
+                        if legacyFragmentNames[name:lower()] then
+                            local ok, disabledPath = DisableActiveFragmentFile(directory, name)
+                            if not ok then
+                                return failed(disabledPath)
+                            end
+                            installx.LogPrint("WARNING: disabled leftover migrated fragment " .. path .. " -> "
+                                              .. disabledPath .. " (missing module for vmtype: "
+                                              .. table.concat(missing, ", ") .. ")")
+                            RecordUniqueName(disabledNames, name)
+                        else
+                            installx.LogPrint("WARNING: existing KeelHost fragment " .. path
+                                              .. " references vmtype not found in KeelHost\\modules\\: "
+                                              .. table.concat(missing, ", ") .. " (left untouched)")
+                        end
+                    end
+                end
+            end
+        end
+        emitDisabledNotice()
         return true
     end
 
@@ -2645,7 +2889,7 @@ function InstallHostFragments()
             for _, name in ipairs(srcFiles) do
                 if name:lower():match("%.xml$") and not seenNames[name:lower()] then
                     seenNames[name:lower()] = true
-                    table.insert(legacySources, {src = legacyDir .. "\\" .. name, dst = directory .. "\\" .. name})
+                    table.insert(legacySources, {name = name, src = legacyDir .. "\\" .. name, dst = directory .. "\\" .. name})
                 end
             end
         end
@@ -2655,23 +2899,51 @@ function InstallHostFragments()
         if not resumingMigration and not installx.FilePathCreateDirectory(migrationPending) then
             return failed(migrationPending)
         end
-        local migrated = 0
+        local migrated, disabled = 0, 0
         for _, entry in ipairs(legacySources) do
-            if not installx.FilePathExists(entry.dst) then
-                local ok, copyErr = installx.FilePathCopy(entry.src, entry.dst, true)
-                if not ok and copyErr ~= 80 and copyErr ~= 183 then
-                    if installx.FilePathExists(entry.dst) then installx.FilePathDelete(entry.dst) end
-                    -- Retain migrationPending so a retry resumes and copies the remaining fragments.
-                    installx.LogPrint("Legacy fragment migration interrupted at " .. entry.dst .. "; retry will resume")
-                    return failed(entry.dst)
+            local missing = FindMissingFragmentVmTypes(entry.src, installedVmTypes, hasModuleManifests)
+            if #missing > 0 then
+                if installx.FilePathExists(entry.dst) then
+                    local ok, disabledPath = DisableActiveFragmentFile(directory, entry.name)
+                    if not ok then
+                        installx.LogPrint("Legacy fragment disable interrupted at " .. entry.dst .. "; retry will resume")
+                        return failed(disabledPath)
+                    end
+                    disabled = disabled + 1
+                    installx.LogPrint("WARNING: disabled legacy fragment " .. entry.dst .. " -> " .. disabledPath
+                                      .. " (missing module for vmtype: " .. table.concat(missing, ", ") .. ")")
+                else
+                    local disabledDst = directory .. "\\" .. entry.name .. ".disabled"
+                    if not installx.FilePathExists(disabledDst) then
+                        local ok, copyErr = installx.FilePathCopy(entry.src, disabledDst, true)
+                        if not ok and copyErr ~= 80 and copyErr ~= 183 then
+                            if installx.FilePathExists(disabledDst) then installx.FilePathDelete(disabledDst) end
+                            installx.LogPrint("Legacy fragment backup interrupted at " .. disabledDst .. "; retry will resume")
+                            return failed(disabledDst)
+                        end
+                    end
+                    disabled = disabled + 1
+                    installx.LogPrint("WARNING: disabled legacy fragment " .. entry.name .. " -> " .. entry.name
+                                      .. ".disabled (missing module for vmtype: " .. table.concat(missing, ", ") .. ")")
                 end
-                if ok then
-                    migrated = migrated + 1
-                    installx.LogPrint("Migrated legacy fragment: " .. entry.src .. " -> " .. entry.dst)
+                RecordUniqueName(disabledNames, entry.name)
+            else
+                if not installx.FilePathExists(entry.dst) then
+                    local ok, copyErr = installx.FilePathCopy(entry.src, entry.dst, true)
+                    if not ok and copyErr ~= 80 and copyErr ~= 183 then
+                        if installx.FilePathExists(entry.dst) then installx.FilePathDelete(entry.dst) end
+                        -- Retain migrationPending so a retry resumes and copies the remaining fragments.
+                        installx.LogPrint("Legacy fragment migration interrupted at " .. entry.dst .. "; retry will resume")
+                        return failed(entry.dst)
+                    end
+                    if ok then
+                        migrated = migrated + 1
+                        installx.LogPrint("Migrated legacy fragment: " .. entry.src .. " -> " .. entry.dst)
+                    end
                 end
-            end
-            if not MigratePyScriptsForXml(entry.dst, true) then
-                return false
+                if not MigratePyScriptsForXml(entry.dst, true) then
+                    return false
+                end
             end
         end
         if not MigrateCompanionScriptsFromDir(_dirCompany .. "\\HostVM", keelhostDir) then
@@ -2680,8 +2952,10 @@ function InstallHostFragments()
         if not installx.FilePathDelete(migrationPending) then
             return failed(migrationPending)
         end
+        emitDisabledNotice()
         if #legacySources > 0 or hasExistingXml then
-            installx.LogPrint("Completed legacy fragment migration into " .. directory .. " (" .. migrated .. " copied)")
+            installx.LogPrint("Completed legacy fragment migration into " .. directory .. " (" .. migrated
+                              .. " copied, " .. disabled .. " disabled)")
             return true
         end
     end

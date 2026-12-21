@@ -2605,4 +2605,98 @@ check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM"
       and #errors == 1 and errors[1]:find("HostVM", 1, true) ~= nil,
       "R7 #4: kept recorded and reported: " .. tostring(errors[1]))
 
+----------------------------------------------------------------------------------------------------
+-- Missing-module fragment guard end-to-end (CN + EN bilingual completion notice & re-install safety)
+----------------------------------------------------------------------------------------------------
+local function setupMissingFragmentScenario(extra)
+    local opts = {
+        installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+        keelhostXml = false,
+        services = {"HostVM"},
+        files = {
+            ROOT .. "\\HostVM\\HostVM.exe",
+            ROOT .. "\\HostVM\\hostvm.xml",
+            ROOT .. "\\HostVM\\hostvm.d",
+            ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml",
+            ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml",
+            ROOT .. "\\KeelHost\\modules",
+            ROOT .. "\\KeelHost\\modules\\ident",
+            ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+            ROOT .. "\\KeelHost\\modules\\py",
+            ROOT .. "\\KeelHost\\modules\\py\\module.xml",
+            ROOT .. "\\KeelHost\\modules\\TaijiMPC",
+            ROOT .. "\\KeelHost\\modules\\TaijiMPC\\module.xml",
+            ROOT .. "\\KeelHost\\modules\\KeelTask",
+            ROOT .. "\\KeelHost\\modules\\KeelTask\\module.xml",
+        },
+        fileText = {
+            [ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml"] =
+                '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident" vmpath="_ident"/></hostvm_fragment>',
+            [ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml"] =
+                '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="frontsensor" vmport="22610"/></hostvm_fragment>',
+            [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+                '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+            [ROOT .. "\\KeelHost\\modules\\py\\module.xml"] =
+                '<module name="py" version="3.26.12.2"><library windows="kh_py.dll"/><vmtype name="py"/></module>',
+            [ROOT .. "\\KeelHost\\modules\\TaijiMPC\\module.xml"] =
+                '<module name="TaijiMPC" version="0.1"><library windows="kh_taijimpc.dll"/><vmtype name="TaijiMPC"/></module>',
+            [ROOT .. "\\KeelHost\\modules\\KeelTask\\module.xml"] =
+                '<module name="KeelTask" version="0.1"><library windows="kh_keeltask.dll"/><vmtype name="KeelTask"/></module>',
+        },
+        dirFiles = {
+            [ROOT .. "\\HostVM\\hostvm.d"] = {"100-tjsysid.xml", "200-frontsensor.xml"},
+            [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        },
+        dirSubdirs = {
+            [ROOT .. "\\KeelHost\\modules"] = {"ident", "KeelTask", "py", "TaijiMPC"},
+        },
+        args = {components = "TaijiMPC.KeelHost"},
+    }
+    if extra then
+        for k, v in pairs(extra) do opts[k] = v end
+    end
+    scenario(opts)
+end
+
+-- Chinese locale: legacy HostVM -> KeelHost migration disables 200-frontsensor.xml as .disabled,
+-- keeps 100-tjsysid.xml active, and displays a concise Chinese banner on the finish screen.
+setupMissingFragmentScenario()
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "missing-module fragment migration succeeds (CN)")
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml")] == true,
+      "valid 100-tjsysid.xml migrated active")
+check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")]
+      and files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")] == true,
+      "missing-module 200-frontsensor.xml disabled as .disabled")
+check(ui.visible["errortiplab"] == true
+      and tostring(ui.text["errortiplab"]):find("已禁用缺少模块的旧配置", 1, true) ~= nil
+      and tostring(ui.text["errortiplab"]):find("200-frontsensor.xml", 1, true) ~= nil,
+      "CN finish banner shows concise disabled-fragment notice: " .. tostring(ui.text["errortiplab"]))
+
+-- English locale: same upgrade displays concise English banner on the finish screen.
+do
+    local origDuiText = installx.DuiText
+    local skinTexts = {
+        installprogress = "Loading",
+        titletext = "Taiji MPC Installation Program",
+        lookprotbtn = "License Agreement",
+    }
+    installx.DuiText = function(name, val)
+        if val == nil then return skinTexts[name] or "" end
+        ui.text[name] = val
+        return true
+    end
+    setupMissingFragmentScenario()
+    StartSetup()
+    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+    commands = {}
+    check(PostSetup() == true, "missing-module fragment migration succeeds (EN)")
+    check(ui.visible["errortiplab"] == true
+          and tostring(ui.text["errortiplab"]):find("Disabled legacy config(s) for uninstalled modules (.disabled): 200-frontsensor.xml", 1, true) ~= nil,
+          "EN finish banner shows concise disabled-fragment notice: " .. tostring(ui.text["errortiplab"]))
+    installx.DuiText = origDuiText
+end
+
 print("Component selection: " .. count .. " cases passed")

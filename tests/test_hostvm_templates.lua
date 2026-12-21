@@ -30,6 +30,19 @@ installx = {
         end
         return result
     end,
+    FilePathListDirs = function(dir)
+        local result = {}
+        local prefix = dir .. "\\"
+        for path, kind in pairs(fs) do
+            if kind == "dir" and path:sub(1, #prefix) == prefix then
+                local leaf = path:sub(#prefix + 1)
+                if not leaf:find("\\", 1, true) then
+                    table.insert(result, leaf)
+                end
+            end
+        end
+        return result
+    end,
     HostVMSubvmNames = function(path, fragment)
         if not fragment then
             assert(path == ROOT .. "\\KeelHost\\keelhost.xml", "unexpected main config path: " .. tostring(path))
@@ -261,5 +274,169 @@ reset()
 fs[strayHostvmD] = "dir"
 failMove = strayHostvmD
 check(false, 0)
+
+----------------------------------------------------------------------------------------------------
+-- Missing-module fragment guard: scans KeelHost\modules\*\module.xml (+ built-in lua), disables
+-- migrated fragments whose vmtype is absent from installed modules as `<name>.disabled`, emits
+-- concise localized migration notices, and preserves custom modules on re-install.
+----------------------------------------------------------------------------------------------------
+local modulesDir = ROOT .. "\\KeelHost\\modules"
+local function installDefaultModules()
+    fs[modulesDir] = "dir"
+    for _, mod in ipairs({
+        {"ident", '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/><requires name="py"/></module>'},
+        {"KeelTask", '<module name="KeelTask" version="0.1"><library windows="kh_keeltask.dll"/><vmtype name="KeelTask"/></module>'},
+        {"py", '<module name="py" version="3.26.12.2"><library windows="kh_py.dll"/><vmtype name="py"/></module>'},
+        {"TaijiMPC", '<module name="TaijiMPC" version="0.1"><library windows="kh_taijimpc.dll"/><vmtype name="TaijiMPC"/><requires name="py"/></module>'},
+    }) do
+        fs[modulesDir .. "\\" .. mod[1]] = "dir"
+        fs[modulesDir .. "\\" .. mod[1] .. "\\module.xml"] = "file"
+        fileText[modulesDir .. "\\" .. mod[1] .. "\\module.xml"] = mod[2]
+    end
+end
+
+-- 1. First-time legacy migration: valid ident/py/TaijiMPC/KeelTask/lua fragments migrate active;
+--    missing-module fragments (SoftSensor, FrontSensor, KeelBase, KeelSim, rto) become .disabled
+--    and record one concise Chinese migration notice.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[legacyHostvmD] = "dir"
+local validFragments = {
+    ["100-tjsysid.xml"] = '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident" vmpath="_ident"/></hostvm_fragment>',
+    ["110-tjmpc5.xml"]  = '<hostvm_fragment><subvm_info vmtype="py" vmname="main" vmpath="start_tjmpc5.py"/></hostvm_fragment>',
+    ["130-mpc.xml"]     = '<hostvm_fragment><subvm_info vmtype="TaijiMPC" vmname="mpc1" vmpath=""/></hostvm_fragment>',
+    ["140-task.xml"]    = '<hostvm_fragment><subvm_info vmtype="KeelTask" vmname="task1" vmpath=""/></hostvm_fragment>',
+    ["150-lua.xml"]     = '<hostvm_fragment><subvm_info vmtype="lua" vmname="lua1" vmpath="app.lua"/></hostvm_fragment>',
+}
+local missingFragments = {
+    ["200-frontsensor.xml"] = '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="frontsensor" vmport="22610"/></hostvm_fragment>',
+    ["210-keelbase.xml"]    = '<hostvm_fragment><subvm_info vmtype="KeelBase" vmname="kbase01"/></hostvm_fragment>',
+    ["220-rto.xml"]         = '<hostvm_fragment><subvm_info vmtype="rto" vmname="rto01"/></hostvm_fragment>',
+}
+for k, v in pairs(validFragments) do
+    fs[legacyHostvmD .. "\\" .. k] = "file"
+    fileText[legacyHostvmD .. "\\" .. k] = v
+end
+for k, v in pairs(missingFragments) do
+    fs[legacyHostvmD .. "\\" .. k] = "file"
+    fileText[legacyHostvmD .. "\\" .. k] = v
+end
+check(true, 8)  -- 5 active .xml + 3 .disabled backups
+for k in pairs(validFragments) do
+    assert(fs[directory .. "\\" .. k] == "file", "valid fragment migrated active: " .. k)
+    assert(not fs[directory .. "\\" .. k .. ".disabled"], "valid fragment not disabled: " .. k)
+end
+for k in pairs(missingFragments) do
+    assert(not fs[directory .. "\\" .. k], "missing-module fragment must not be active .xml: " .. k)
+    assert(fs[directory .. "\\" .. k .. ".disabled"] == "file", "missing-module fragment backed up as .disabled: " .. k)
+end
+assert(#_migrationNotices == 1, "single aggregated notice for disabled fragments")
+assert(_migrationNotices[1]:find("200-frontsensor.xml", 1, true)
+       and _migrationNotices[1]:find("210-keelbase.xml", 1, true)
+       and _migrationNotices[1]:find("220-rto.xml", 1, true),
+       "notice lists all disabled fragments: " .. tostring(_migrationNotices[1]))
+assert(logged("missing module for vmtype: SoftSensor"), "install log names missing vmtype")
+
+-- 2. Comments, single-quoted attributes, multi-subvm mixed XML, and case-sensitivity boundaries.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[legacyHostvmD] = "dir"
+-- Commented-out SoftSensor + active single-quoted ident -> allowed!
+fs[legacyHostvmD .. "\\201-commented.xml"] = "file"
+fileText[legacyHostvmD .. "\\201-commented.xml"] =
+    "\239\187\191<hostvm_fragment><!-- <subvm_info vmtype='SoftSensor' vmname='old'/> --><subvm_info vmtype='ident' vmname='id1'/></hostvm_fragment>"
+-- Multi-subvm mixed fragment (valid ident + missing SoftSensor) -> disabled!
+fs[legacyHostvmD .. "\\202-mixed.xml"] = "file"
+fileText[legacyHostvmD .. "\\202-mixed.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="ident" vmname="id2"/><subvm_info vmtype="SoftSensor" vmname="fs2"/></hostvm_fragment>'
+-- Case-sensitivity boundary: "taijimpc" does NOT match installed "TaijiMPC" -> disabled!
+fs[legacyHostvmD .. "\\203-wrongcase.xml"] = "file"
+fileText[legacyHostvmD .. "\\203-wrongcase.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="taijimpc" vmname="mpc_badcase"/></hostvm_fragment>'
+check(true, 3)
+assert(fs[directory .. "\\201-commented.xml"] == "file", "commented-out missing vmtype ignored and single quotes parsed")
+assert(not fs[directory .. "\\202-mixed.xml"] and fs[directory .. "\\202-mixed.xml.disabled"] == "file",
+       "mixed fragment with one missing vmtype disabled")
+assert(not fs[directory .. "\\203-wrongcase.xml"] and fs[directory .. "\\203-wrongcase.xml.disabled"] == "file",
+       "vmtype matching is case-sensitive like KeelHost ModuleRegistry")
+
+-- 3. Already-upgraded machine re-install: leftover migrated fragment disabled in-place, while
+--    manually installed extension module (in modules\) and manually created custom fragment
+--    (absent from legacy HostVM\) are both preserved untouched.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[modulesDir .. "\\CustomMod"] = "dir"
+fs[modulesDir .. "\\CustomMod\\module.xml"] = "file"
+fileText[modulesDir .. "\\CustomMod\\module.xml"] =
+    '<module name="CustomMod" version="1.0"><library windows="kh_custom.dll"/><vmtype name="CustomMod"/></module>'
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-frontsensor.xml"] = "file"
+fs[directory .. "\\100-tjsysid.xml"] = "file"
+fileText[directory .. "\\100-tjsysid.xml"] = '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident"/></hostvm_fragment>'
+fs[directory .. "\\200-frontsensor.xml"] = "file"
+fileText[directory .. "\\200-frontsensor.xml"] = '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="frontsensor"/></hostvm_fragment>'
+fs[directory .. "\\210-custom-mod.xml"] = "file"
+fileText[directory .. "\\210-custom-mod.xml"] = '<hostvm_fragment><subvm_info vmtype="CustomMod" vmname="c1"/></hostvm_fragment>'
+fs[directory .. "\\220-manual-extpath.xml"] = "file"
+fileText[directory .. "\\220-manual-extpath.xml"] = '<hostvm_fragment><subvm_info vmtype="ExternalPathMod" vmname="e1"/></hostvm_fragment>'
+check(true, 0)
+assert(fs[directory .. "\\100-tjsysid.xml"] == "file", "valid active fragment kept")
+assert(not fs[directory .. "\\200-frontsensor.xml"] and fs[directory .. "\\200-frontsensor.xml.disabled"] == "file",
+       "leftover migrated missing-module fragment disabled in-place")
+assert(fs[directory .. "\\210-custom-mod.xml"] == "file", "custom module in modules\\ kept active")
+assert(fs[directory .. "\\220-manual-extpath.xml"] == "file", "manual fragment absent from legacy HostVM\\ left untouched")
+assert(#_migrationNotices == 1 and _migrationNotices[1]:find("200-frontsensor.xml", 1, true),
+       "notice reports disabled leftover migrated fragment")
+
+-- 4. External module pinned via <module_info path="..."> in keelhost.xml is recognized as installed.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[ROOT .. "\\KeelHost\\keelhost.xml"] = "file"
+fileText[ROOT .. "\\KeelHost\\keelhost.xml"] =
+    '<hostvm_server><module_info name="SiteMod" path="../SiteMod"/></hostvm_server>'
+fs[ROOT .. "\\SiteMod\\module.xml"] = "file"
+fileText[ROOT .. "\\SiteMod\\module.xml"] =
+    '<module name="SiteMod" version="1.0"><library windows="kh_site.dll"/><vmtype name="SiteMod"/></module>'
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-sitemod.xml"] = "file"
+fileText[legacyHostvmD .. "\\200-sitemod.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="site1"/></hostvm_fragment>'
+check(true, 1)
+assert(fs[directory .. "\\200-sitemod.xml"] == "file" and #_migrationNotices == 0,
+       "pinned module_info vmtype recognized and migrated active")
+
+-- 5. Stray KeelHost\hostvm.d\ missing-module fragment is disabled as .disabled instead of active.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[directory .. "\\100-ident.xml"] = "file"
+fileText[directory .. "\\100-ident.xml"] = '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident"/></hostvm_fragment>'
+fs[strayHostvmD] = "dir"
+fs[strayHostvmD .. "\\200-frontsensor.xml"] = "file"
+fileText[strayHostvmD .. "\\200-frontsensor.xml"] = '<hostvm_fragment><subvm_info vmtype="FrontSensor" vmname="frontsensor"/></hostvm_fragment>'
+check(true, 1)
+assert(not fs[directory .. "\\200-frontsensor.xml"] and fs[directory .. "\\200-frontsensor.xml.disabled"] == "file",
+       "stray hostvm.d missing-module fragment backed up as .disabled")
+
+-- 6. Atomic retry when backing up a disabled fragment fails mid-migration.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-frontsensor.xml"] = "file"
+fileText[legacyHostvmD .. "\\200-frontsensor.xml"] = '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="frontsensor"/></hostvm_fragment>'
+failCopy = "200-frontsensor.xml.disabled"
+partial = true
+check(false, 0)
+assert(fs[migrationPending] == "dir", "migration pending marker retained on disabled backup copy error")
+failCopy = nil
+copied = {}
+check(true, 1)
+assert(not fs[migrationPending] and fs[directory .. "\\200-frontsensor.xml.disabled"] == "file",
+       "retry completes disabled fragment backup and clears pending marker")
 
 print("KeelHost template installer: " .. count .. " cases passed")
