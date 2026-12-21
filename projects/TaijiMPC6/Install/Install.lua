@@ -46,6 +46,7 @@ local _strResourceCN = {
 	SERVICE_IDENTITY_CHANGED = "服务 %s 的可执行路径已变更（%s），出于安全原因未自动重启，请人工核查",
 	SERVICE_QUERY_FAILED = "无法查询服务 %s 的状态（错误 %s），不能确认它已停止或已恢复运行，请检查该服务",
 	SERVICE_STOP_UNCONFIRMED = "已请求停止的服务 %s 仍未停止，暂无法恢复运行，请待其停止后手动启动该服务",
+	SERVICE_OWNER_UNKNOWN = "Windows 服务 %s 已存在，但读不到它的可执行路径，无法确认它属于本安装目录，请先核查或删除该服务后重试",
 	LICENSE_RES = RES.LICENSE,
 	KEELHOST_CONFIG_FAILED = "无法生成 KeelHost 配置文件: ",
 	KEELHOST_STALE_FAILED = "无法删除旧版本留下的宿主文件: ",
@@ -98,6 +99,7 @@ local _strResourceEN = {
 	SERVICE_IDENTITY_CHANGED = "Service %s executable path changed (%s); skipped automatic restart for safety, please verify manually",
 	SERVICE_QUERY_FAILED = "Cannot query the state of service %s (error %s), so it cannot be confirmed stopped or restarted; please check the service",
 	SERVICE_STOP_UNCONFIRMED = "Service %s was asked to stop but has not stopped yet, so it cannot be restarted now; start it manually once it has stopped",
+	SERVICE_OWNER_UNKNOWN = "The Windows service %s exists but its executable path cannot be read, so it cannot be confirmed to belong to this install directory. Check or remove that service, then retry",
 	LICENSE_RES = RES.LICENSE_EN,
 	KEELHOST_CONFIG_FAILED = "Failed to create the KeelHost config: ",
 	KEELHOST_STALE_FAILED = "Failed to delete a host file left by an earlier version: ",
@@ -1033,6 +1035,53 @@ local function IsUnderAnyDir(path, dirs)
     return false
 end
 
+-- A component's service is this installation's when its ImagePath, read again on every call, runs
+-- from the component's directory under the install root. Returns owned and the executable (nil when
+-- the ImagePath cannot be read, which is never owned).
+local function ComponentServiceOwned(service)
+    local exe = ServiceExecutable(service.name)
+    return exe ~= nil and IsUnderDir(exe, _dirCompany .. "\\" .. service.dir), exe
+end
+
+local function ServiceConflictMessage(name, exe)
+    if exe == nil then
+        return string.format(_strResource.SERVICE_OWNER_UNKNOWN, name)
+    end
+    return string.format(_strResource.SERVICE_TAKEN, name, exe)
+end
+
+-- The conflict when a service named like a component's exists but is not this installation's
+-- (registered to another directory, or its ImagePath unreadable); nil when there is no such service
+-- or it is ours. A conflicting service is never stopped, started or recorded by this setup.
+local function ComponentServiceConflict(service)
+    if not ServiceExists(service.name) then
+        return nil
+    end
+    local owned, exe = ComponentServiceOwned(service)
+    if owned then
+        return nil
+    end
+    return ServiceConflictMessage(service.name, exe)
+end
+
+-- Fails closed before anything is stopped or extracted when the service name of a selected
+-- component is taken by another installation, as CheckHostServiceOwner does for the host service:
+-- the component's install script refuses to register a service that exists, and starting that one
+-- would run the other installation's copy. Returns true, or false and the conflict.
+local function CheckComponentServiceOwners()
+    for _, item in ipairs(_order) do
+        local service = SERVICES[item.key]
+        if service and ComponentSelected(item.key) then
+            local conflict = ComponentServiceConflict(service)
+            if conflict then
+                installx.LogPrint("ERROR: " .. conflict)
+                return false, conflict
+            end
+        end
+    end
+    return true
+end
+
 -- installx.ServiceState: the state's name; nil when there is no such service; "unknown" and a
 -- Win32 error when the service control manager cannot tell, which is neither stopped nor absent.
 local function QueryServiceState(name)
@@ -1264,10 +1313,15 @@ function StopSelectedComponents()
             local paused = not selected and pythonChanges and _installed[item.key] and service.python ~= nil
             -- The service is this installation's when it runs from the component's directory here.
             local serviceDir = _dirCompany .. "\\" .. service.dir
-            local svcExe = ServiceExecutable(service.name)
-            local owned = svcExe ~= nil and IsUnderDir(svcExe, serviceDir)
+            local owned, svcExe = ComponentServiceOwned(service)
             local exists = ServiceExists(service.name)
-            if (selected or (paused and service.servicePython)) and exists and not owned then
+            if selected and exists and not owned then
+                -- StartSetup refused this (CheckComponentServiceOwners); the service changed since.
+                -- Nothing of it is stopped, and nothing is extracted for a service that cannot run.
+                local msg = ServiceConflictMessage(service.name, svcExe)
+                installx.LogPrint("ERROR: " .. msg)
+                return false, msg
+            elseif paused and service.servicePython and exists and not owned then
                 installx.LogPrint("Skip service " .. service.name .. " of another installation (" .. tostring(svcExe) .. ")")
             elseif selected and exists then
                 installx.LogPrint("Stop service " .. service.name .. " ...")
@@ -1306,16 +1360,75 @@ function StopSelectedComponents()
     return true
 end
 
+-- nil while `entry` still is the service that was paused (same executable, under the expected
+-- directories), otherwise the SERVICE_IDENTITY_CHANGED message. Read again after every wait: the
+-- ImagePath may change while the state is polled.
+local function PausedServiceIdentityError(entry)
+    local idOk, curExe = VerifyPausedServiceIdentity(entry)
+    if idOk then
+        return nil
+    end
+    local msg = string.format(_strResource.SERVICE_IDENTITY_CHANGED, entry.name, tostring(curExe))
+    installx.LogPrint("ERROR: " .. msg)
+    return msg
+end
+
+-- Restores one paused service: nil once it is confirmed running and still is the service that was
+-- paused, otherwise the message (the entry then stays recorded).
+local function RestorePausedService(entry)
+    local idErr = PausedServiceIdentityError(entry)
+    if idErr then
+        return idErr
+    end
+    local state, err = PollServiceState(entry.name, STOPPING)
+    if state == "stopped" then
+        -- Waiting out a late stop takes up to 10 s: the service is started by its name only if it
+        -- still is the one paused.
+        idErr = PausedServiceIdentityError(entry)
+        if idErr then
+            return idErr
+        end
+        if not entry.stopConfirmed then
+            installx.LogPrint("Paused service " .. entry.name .. " stopped late")
+            entry.stopConfirmed = true
+        end
+        installx.LogPrint("Restart paused service " .. entry.name .. " ...")
+        if entry.useHostExe and entry.exe and installx.FilePathExists(entry.exe) then
+            installx.ProcessExecute("\"" .. entry.exe .. "\" service start " .. entry.name)
+        else
+            installx.ProcessExecute("net.exe start " .. entry.name, true, 60)
+        end
+        state, err = PollServiceState(entry.name, STARTING)
+    elseif STARTING[state] then
+        state, err = PollServiceState(entry.name, STARTING)
+    end
+    local msg
+    if state == "stop_pending" then
+        msg = string.format(_strResource.SERVICE_STOP_UNCONFIRMED, entry.name)
+    elseif state == "unknown" then
+        msg = string.format(_strResource.SERVICE_QUERY_FAILED, entry.name, tostring(err))
+    elseif state ~= "running" then
+        msg = string.format(_strResource.SERVICE_RESTART_FAILED, entry.name)
+    end
+    if msg then
+        installx.LogPrint("ERROR: " .. msg .. " (state=" .. DescribeServiceState(state, err) .. ")")
+        return msg
+    end
+    -- Running: the entry is only dropped while the service still is the one paused.
+    return PausedServiceIdentityError(entry)
+end
+
 -- Restores all services paused by StopSelectedComponents() (idempotent), whether or not their stop
 -- was confirmed. For every pending entry:
 --   1. Re-verifies executable path & install-root identity (refuses to start if tampered);
 --   2. Reads the state again, waiting while it is "stop_pending": a stop that completed late is
 --      restored like any other, and a service running again needs nothing;
---   3. Starts a stopped one via SCM (or owned host executable) and polls ServiceState until a
---      terminal state;
+--   3. Verifies the identity again, then starts a stopped one via SCM (or owned host executable)
+--      and polls ServiceState until a terminal state;
 --   4. Removes the entry from _pausedServices ONLY when confirmed in "running" state (never
---      accepts "start_pending" or "continue_pending" as restored). One still stopping, one whose
---      state cannot be read and one that does not start stay recorded, each with its error.
+--      accepts "start_pending" or "continue_pending" as restored) AND its identity verified once
+--      more. One still stopping, one whose state cannot be read, one that does not start and one
+--      whose ImagePath changed at any of these points stay recorded, each with its error.
 -- Returns (true) when all paused services are confirmed running, or (false, errMsg) while
 -- keeping any failed entries in _pausedServices.
 function RestorePausedServices()
@@ -1325,39 +1438,7 @@ function RestorePausedServices()
     local remaining = {}
     local errs = {}
     for _, entry in ipairs(_pausedServices) do
-        local msg
-        local idOk, curExe = VerifyPausedServiceIdentity(entry)
-        if not idOk then
-            msg = string.format(_strResource.SERVICE_IDENTITY_CHANGED, entry.name, tostring(curExe))
-            installx.LogPrint("ERROR: " .. msg)
-        else
-            local state, err = PollServiceState(entry.name, STOPPING)
-            if state == "stopped" then
-                if not entry.stopConfirmed then
-                    installx.LogPrint("Paused service " .. entry.name .. " stopped late")
-                    entry.stopConfirmed = true
-                end
-                installx.LogPrint("Restart paused service " .. entry.name .. " ...")
-                if entry.useHostExe and entry.exe and installx.FilePathExists(entry.exe) then
-                    installx.ProcessExecute("\"" .. entry.exe .. "\" service start " .. entry.name)
-                else
-                    installx.ProcessExecute("net.exe start " .. entry.name, true, 60)
-                end
-                state, err = PollServiceState(entry.name, STARTING)
-            elseif STARTING[state] then
-                state, err = PollServiceState(entry.name, STARTING)
-            end
-            if state == "stop_pending" then
-                msg = string.format(_strResource.SERVICE_STOP_UNCONFIRMED, entry.name)
-            elseif state == "unknown" then
-                msg = string.format(_strResource.SERVICE_QUERY_FAILED, entry.name, tostring(err))
-            elseif state ~= "running" then
-                msg = string.format(_strResource.SERVICE_RESTART_FAILED, entry.name)
-            end
-            if msg then
-                installx.LogPrint("ERROR: " .. msg .. " (state=" .. DescribeServiceState(state, err) .. ")")
-            end
-        end
+        local msg = RestorePausedService(entry)
         if msg then
             table.insert(remaining, entry)
             table.insert(errs, msg)
@@ -1388,17 +1469,26 @@ function OnInstallAborted()
 end
 
 -- A selected component's service: registered by its install_*.bat on a fresh install, started
--- again on an upgrade (the scripts refuse to register a service that exists).
+-- again on an upgrade (the scripts refuse to register a service that exists). A service of that
+-- name that is not this installation's (its ImagePath read again here, outside the component's
+-- directory or unreadable) is never started: that would run the other installation's copy while
+-- this one's is not registered. Returns true, or false and the conflict.
 local function SetupComponentService(key, waitSec)
     local service = SERVICES[key]
     if not ComponentSelected(key) then
-        return
+        return true
     end
     if ServiceExists(service.name) then
+        local conflict = ComponentServiceConflict(service)
+        if conflict then
+            installx.LogPrint("ERROR: not starting " .. service.name .. ": " .. conflict)
+            return false, conflict
+        end
         installx.ProcessExecute("net.exe start " .. service.name, true, waitSec)
     else
         RunBatchFile(_dirCompany .. "\\" .. service.install, waitSec)
     end
+    return true
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -1728,6 +1818,10 @@ function StartSetup()
     local ownerOk, ownerError = CheckHostServiceOwner()
     if not ownerOk then
         return FailSetup(ownerError)
+    end
+    local servicesOk, serviceConflict = CheckComponentServiceOwners()
+    if not servicesOk then
+        return FailSetup(serviceConflict)
     end
 
 	installx.LogPrint("CheckDiskSpace ...")
@@ -3041,9 +3135,19 @@ local function RunPostSetupBody()
         installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE, COMPONENTS_KEY, "TaijiMPC.HostVM")
     end
 
-    SetupComponentService("DataService.Svr", 30)
-    SetupComponentService("DataService.Client", 30)
-    SetupComponentService("TaijiSim.PYSim", 30)
+    -- A service name taken by another installation since StartSetup checked it: the others are
+    -- still set up, then the setup fails with the conflict rather than report this one ready.
+    local serviceConflicts = {}
+    for _, key in ipairs({"DataService.Svr", "DataService.Client", "TaijiSim.PYSim"}) do
+        local serviceOk, conflict = SetupComponentService(key, 30)
+        if not serviceOk then
+            table.insert(serviceConflicts, conflict)
+        end
+    end
+    if #serviceConflicts > 0 then
+        ErrorHint(table.concat(serviceConflicts, _strResource.HINT_SEP))
+        return false
+    end
 
 	Progress(97)
     if client then

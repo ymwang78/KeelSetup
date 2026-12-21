@@ -1985,17 +1985,19 @@ check(PostSetup() == true and not hasCommand("net.exe start TaiJiDataCollector")
       "R3 P1 #2a: foreign collector not restarted")
 
 -- R3 P1 #2b: upgrading the collector itself while the service of that name belongs to another
--- directory leaves that service and its processes alone.
+-- directory leaves that service and its processes alone. Since Round 4 the setup refuses before
+-- anything is stopped or extracted, as for a foreign host service (R1-09).
 scenario({
     installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
     serviceSpecs = {TaiJiDataCollector = {"running", FOREIGN_COLLECTOR_IMAGE}},
     args = {components = "DataService.Client"},
 })
 StartSetup()
-check(unzipped ~= nil and not hasCommand("net.exe stop TaiJiDataCollector")
+check(unzipped == nil and not hasCommand("net.exe stop TaiJiDataCollector")
       and serviceStates["TaiJiDataCollector"] == "running", "R3 P1 #2b: foreign service of a selected component not stopped")
-check(onlyStopsUnderRoot() and hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\DataCollector.exe"),
-      "R3 P1 #2b: only this root's collector processes stopped")
+check(not hasCommand("stoppath ") and not hasCommand("kill ") and hasError("TaiJiDataCollector")
+      and hasError("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe"),
+      "R3 P1 #2b: no process stopped, the name conflict reported with the other installation's path")
 
 -- R3 P1 #2c: this root's own collector (same image name as any other copy) is paused by full path
 -- only, as is everything else this setup stops, including the identification worker.
@@ -2010,5 +2012,199 @@ check(unzipped ~= nil and hasCommand("net.exe stop TaiJiDataCollector") and #Pen
       "R3 P1 #2c: own collector and KeelHost paused")
 check(onlyStopsUnderRoot() and hasCommand("stoppath " .. ROOT .. "\\Common\\Ident32\\TaijiIdent32.exe"),
       "R3 P1 #2c: every process stopped by its full path under this root")
+
+----------------------------------------------------------------------------------------------------
+-- Round 4 review regression tests
+----------------------------------------------------------------------------------------------------
+
+-- The three components whose install script registers a service, with an ImagePath of this
+-- installation and one of another installation for each.
+local COMPONENT_SERVICES = {
+    {key = "DataService.Svr", name = "TaiJiDataSvc",
+     own = "\"" .. ROOT .. "\\TaiJiDataSvc\\bin\\pg_ctl.exe\" runservice -N \"TaiJiDataSvc\"",
+     foreign = "\"D:\\Other\\TaiJiDataSvc\\bin\\pg_ctl.exe\" runservice -N \"TaiJiDataSvc\"",
+     foreignExe = "D:\\Other\\TaiJiDataSvc\\bin\\pg_ctl.exe"},
+    {key = "DataService.Client", name = "TaiJiDataCollector", own = COLLECTOR_IMAGE,
+     foreign = FOREIGN_COLLECTOR_IMAGE, foreignExe = "D:\\Other\\TaiJiDataClient\\bin\\nssm.exe"},
+    {key = "TaijiSim.PYSim", name = "TaiJiOPCSim",
+     own = ROOT .. "\\TaiJiPYSim\\opcserver_win_i386\\taiji-opcsim-server.exe -s",
+     foreign = "D:\\Other\\TaiJiPYSim\\opcserver_win_i386\\taiji-opcsim-server.exe -s",
+     foreignExe = "D:\\Other\\TaiJiPYSim\\opcserver_win_i386\\taiji-opcsim-server.exe"},
+}
+local function serviceKey(name)
+    return lower("SYSTEM\\CurrentControlSet\\Services\\" .. name)
+end
+
+for _, c in ipairs(COMPONENT_SERVICES) do
+    -- R4 P1 #1a: the complete installation of a selected component whose service name belongs to
+    -- another directory, that service stopped: refused before anything is stopped or extracted,
+    -- the conflict reported; and should PostSetup run all the same, the service is not started.
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313"},
+        serviceSpecs = {[c.name] = {"stopped", c.foreign}},
+        args = {components = c.key, s = true},
+    })
+    StartSetup()
+    check(failed ~= nil and failed:find(c.name, 1, true) ~= nil and failed:find(c.foreignExe, 1, true) ~= nil,
+          "R4 P1 #1a " .. c.key .. ": foreign service name conflict fails the setup: " .. tostring(failed))
+    check(unzipped == nil and not hasCommand("secure ") and not hasCommand("net.exe stop")
+          and not hasCommand("stoppath ") and #PendingPausedServices() == 0,
+          "R4 P1 #1a " .. c.key .. ": nothing secured, stopped, paused or extracted")
+    commands, errors = {}, {}
+    check(PostSetup() == false and not hasCommand("net.exe start " .. c.name) and not hasCommand("bat ")
+          and serviceStates[c.name] == "stopped" and hasError(c.foreignExe),
+          "R4 P1 #1a " .. c.key .. ": PostSetup neither starts the foreign service nor reports it ready")
+
+    -- R4 P1 #1b: the service is this installation's when the setup starts, and another
+    -- installation's by the time PostSetup sets it up: not started, the conflict reported, the
+    -- setup failed.
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313"},
+        serviceSpecs = {[c.name] = {"stopped", c.own}},
+        args = {components = c.key},
+    })
+    StartSetup()
+    check(unzipped ~= nil and #errors == 0, "R4 P1 #1b " .. c.key .. ": own service, the setup goes on")
+    registry[serviceKey(c.name)].imagepath = c.foreign
+    commands, errors = {}, {}
+    check(PostSetup() == false and not hasCommand("net.exe start " .. c.name) and serviceStates[c.name] == "stopped"
+          and hasError(c.name) and hasError(c.foreignExe),
+          "R4 P1 #1b " .. c.key .. ": service taken over before PostSetup is not started, conflict reported")
+
+    -- R4 P1 #1c: a service of that name whose ImagePath cannot be read may belong to anyone: the
+    -- setup refuses it like a foreign one, and PostSetup does not start it.
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313"},
+        serviceSpecs = {[c.name] = {"stopped", c.own}},
+        args = {components = c.key},
+    })
+    registry[serviceKey(c.name)].imagepath = nil
+    StartSetup()
+    check(unzipped == nil and hasError(c.name) and hasError("读不到它的可执行路径") and not hasCommand("net.exe stop"),
+          "R4 P1 #1c " .. c.key .. ": service of unknown ownership refused before extraction")
+    commands, errors = {}, {}
+    check(PostSetup() == false and not hasCommand("net.exe start " .. c.name) and hasError("读不到它的可执行路径"),
+          "R4 P1 #1c " .. c.key .. ": service of unknown ownership not started by PostSetup")
+
+    -- R4 P1 #1d: this installation's own service, stopped, is still started again by PostSetup.
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313"},
+        serviceSpecs = {[c.name] = {"stopped", c.own}},
+        args = {components = c.key},
+    })
+    StartSetup()
+    commands, errors = {}, {}
+    check(unzipped ~= nil and PostSetup() == true and hasCommand("net.exe start " .. c.name)
+          and serviceStates[c.name] == "running" and #errors == 0,
+          "R4 P1 #1d " .. c.key .. ": own stopped service started again")
+end
+
+-- R4 P1 #1e: with all three selected and only the collector taken over before PostSetup, the other
+-- two are still set up, the collector is not started, and the setup fails with its conflict.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        TaiJiDataSvc = {"stopped", COMPONENT_SERVICES[1].own},
+        TaiJiDataCollector = {"stopped", COLLECTOR_IMAGE},
+        TaiJiOPCSim = {"stopped", COMPONENT_SERVICES[3].own},
+    },
+    args = {components = "DataService.Svr,DataService.Client,TaijiSim.PYSim"},
+})
+StartSetup()
+check(unzipped ~= nil, "R4 P1 #1e: all three services ours, the setup goes on")
+registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
+commands, errors = {}, {}
+check(PostSetup() == false and hasCommand("net.exe start TaiJiDataSvc") and hasCommand("net.exe start TaiJiOPCSim")
+      and not hasCommand("net.exe start TaiJiDataCollector") and serviceStates["TaiJiDataCollector"] == "stopped",
+      "R4 P1 #1e: own services started, the taken-over collector not")
+check(#errors == 1 and errors[1]:find("TaiJiDataCollector", 1, true) ~= nil
+      and errors[1]:find("TaiJiDataSvc", 1, true) == nil and errors[1]:find("TaiJiOPCSim", 1, true) == nil,
+      "R4 P1 #1e: only the collector reported: " .. tostring(errors[1]))
+
+-- R4 P1 #1f: the service of a selected component is taken over between StartSetup and the
+-- preparation on the worker thread: the preparation stops before stopping or extracting anything.
+do
+    local origRunAsync = installx.RunAsyncPrepare
+    installx.RunAsyncPrepare = function(name) return name == "PrepareInstall" end
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+        serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+        args = {components = "DataService.Client"},
+    })
+    StartSetup()
+    registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
+    check(PrepareInstall() == false and unzipped == nil and not hasCommand("net.exe stop TaiJiDataCollector")
+          and serviceStates["TaiJiDataCollector"] == "running" and hasError("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe"),
+          "R4 P1 #1f: service taken over before the preparation is neither stopped nor extracted for")
+    installx.RunAsyncPrepare = origRunAsync
+end
+
+-- R4 P1 #2: the ImagePath of a paused service changes while RestorePausedServices polls its state.
+-- installx.Sleep runs between the polls; here it changes the ImagePath on its `at`-th call.
+local function changeImagePathDuringSleep(name, imagePath, at)
+    local sleeps = 0
+    installx.Sleep = function()
+        sleeps = sleeps + 1
+        if sleeps == at then
+            registry[serviceKey(name)].imagepath = imagePath
+        end
+    end
+end
+
+-- R4 P1 #2a: while waiting out a late stop ("stop_pending" -> "stopped"): not started, kept.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+    stopPendingService = "TaiJiDataCollector",
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(#PendingPausedServices() == 1, "R4 P1 #2a: late stop recorded")
+serviceStateSeq["TaiJiDataCollector"] = {"stop_pending", "stop_pending", "stopped"}
+changeImagePathDuringSleep("TaiJiDataCollector", FOREIGN_COLLECTOR_IMAGE, 1)
+commands, errors = {}, {}
+local restoredOk = OnInstallAborted()
+installx.Sleep = nil
+check(restoredOk == false and not hasCommand("net.exe start TaiJiDataCollector")
+      and serviceStates["TaiJiDataCollector"] == "stopped",
+      "R4 P1 #2a: ImagePath changed while the stop completed, the service not started")
+check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "TaiJiDataCollector"
+      and hasError("可执行路径已变更") and hasError("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe"),
+      "R4 P1 #2a: entry kept, identity change reported")
+
+-- R4 P1 #2b: while confirming the start ("start_pending" -> "running"): the entry is not dropped.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+    stopPendingService = "TaiJiDataCollector",
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+serviceStateSeq["TaiJiDataCollector"] = {"stopped", "start_pending", "running"}
+changeImagePathDuringSleep("TaiJiDataCollector", FOREIGN_COLLECTOR_IMAGE, 1)
+commands, errors = {}, {}
+restoredOk = OnInstallAborted()
+installx.Sleep = nil
+check(restoredOk == false and hasCommand("net.exe start TaiJiDataCollector")
+      and serviceStates["TaiJiDataCollector"] == "running",
+      "R4 P1 #2b: started while still this installation's")
+check(#PendingPausedServices() == 1 and hasError("可执行路径已变更"),
+      "R4 P1 #2b: ImagePath changed before running was confirmed, entry kept and reported")
+
+-- R4 P1 #2c: the same polls without any change restore and drop the entry as before.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+    stopPendingService = "TaiJiDataCollector",
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+serviceStateSeq["TaiJiDataCollector"] = {"stop_pending", "stopped", "start_pending", "running"}
+changeImagePathDuringSleep("TaiJiDataCollector", COLLECTOR_IMAGE, 1)
+commands, errors = {}, {}
+restoredOk = OnInstallAborted()
+installx.Sleep = nil
+check(restoredOk == true and hasCommand("net.exe start TaiJiDataCollector") and #PendingPausedServices() == 0
+      and #errors == 0, "R4 P1 #2c: unchanged identity through both polls, restored and dropped")
 
 print("Component selection: " .. count .. " cases passed")
