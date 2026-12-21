@@ -1,5 +1,9 @@
 #pragma once
 
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <string>
 #include <vector>
 #include <Utility/DirUtility.h>
 #include <Utility/ResourceHandler.h>
@@ -50,6 +54,9 @@ public:
 	void InstallZipParallel(const std::vector<ResourceHandler*>& resources, const std::vector<InstallXpress_UnzipJob>& jobs);
 	void SplitStringW(const WCHAR *pSrc, WCHAR chMark, std::vector<std::wstring> &vecStrings, BOOL bOnce);
 	void OnInstallFailed(const char* stage);
+	bool IsOnUiThread() const;
+	void InvokeOnUiThread(const std::function<void()>& fn);
+	bool RunAsyncPrepare(const std::string& luaFuncName);
 	
 public:
 	static	unsigned int _stdcall InstallThread(void* param);
@@ -57,19 +64,29 @@ public:
 	const CDirUtility& DirUtility() const { return m_dirUtility; }
 	CPaintManagerUI& PaintManager() { return m_PaintManager; }
 
-private: 
+private:
+	void SetWorkerThread(HANDLE hThread);
+	void StartAsyncPostSetup();
+
     InstallXpress_Init_t* m_pInit;
 	bool m_bcloseInstall;
 	bool m_bWindowInitialized;
 	std::wstring m_strAppExePath;
 
 	CDirUtility  m_dirUtility;
+	std::mutex m_resMutex;
 	std::map<UINT, ResourceHandler*> m_resHandlerMap;
 	InstallLua* m_luaPtr;
 
 	CButtonUI*	  m_pCloseBtn;
 	CLabelUI*     m_pTipLabel;
 	CProgressUI*  m_pProgress;
+
+	DWORD m_uiThreadId;
+	std::atomic<bool> m_bLuaBusyOnWorker;
+	std::mutex m_pendingUnzipMutex;
+	std::vector<InstallXpress_UnzipJob> m_pendingUnzipJobs;
+	bool m_hasPendingUnzip;
 
 	HANDLE m_hThread;
 };

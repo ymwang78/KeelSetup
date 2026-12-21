@@ -7,8 +7,11 @@
 
 -- Resource ID constants (mirrors resource.h)
 local RES = {
-    LICENSE  = 133,  -- IDR_REGCONTENT1
-    BACKGROUND = 138, -- IDB_RES_BACKGROUND
+    LICENSE  = 133,     -- IDR_REGCONTENT1
+    LICENSE_EN = 143,   -- IDR_REGCONTENT_EN
+    BACKGROUND = 138,   -- IDB_RES_BACKGROUND
+    PNG_CN = 130,       -- IDB_RES_PNG
+    PNG_EN = 142,       -- IDB_RES_PNG_EN
 }
 
 -- apps/KeelDeck/build_TaijiMPC6.py writes the release version here at build time and restores it afterwards.
@@ -34,14 +37,20 @@ local _strResourceCN = {
 	BAD_PATH = "安装路径必须是本机磁盘上的绝对路径: ",
 	UNSAFE_PATH = "无法安全地使用安装目录（%s，错误 %s）：路径上或目录里有链接点，或者目录、或目录里的文件是其他用户创建的。请检查并删除它，或换一个目录",
 	LOADING = "正在加载",
+	PREPARING = "正在准备安装...",
+	STOPPING_SERVICES = "正在停止服务...",
+	LICENSE_RES = RES.LICENSE,
 	KEELHOST_CONFIG_FAILED = "无法生成 KeelHost 配置文件: ",
 	KEELHOST_STALE_FAILED = "无法删除旧版本留下的宿主文件: ",
 	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s），请安装到那个目录或先处理该服务",
 	SERVICE_CONFIG_FAILED = "Windows 服务 %s 配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
 	WINPY_NEEDS_PYKEELHOST = "当前 WinPy313 缺少 pykeelhost，安装/升级 KeelHost 必须同时升级 WinPy313",
 	MIGRATION_NOTICE_PYHOSTVM = "已迁移脚本仍导入旧版 pyhostvm，请尽快改为 pykeelhost：%s",
+	MIGRATION_NOTICE_PYHOSTVM_AND_KEPT = "提示：迁移脚本 %s 仍导入旧版 pyhostvm，已保留兼容模块，请尽快改为 pykeelhost",
 	MIGRATION_NOTICE_MISSING_SCRIPT = "迁移配置引用了缺失的 Python 脚本：%s",
-	MIGRATION_NOTICE_KEPT_PYHOSTVM = "保留共享 WinPy313 中的 pyhostvm（共存兼容：%s）",
+	MIGRATION_NOTICE_KEPT_PYHOSTVM = "已保留共享 WinPy313 中的旧版 pyhostvm（%s）",
+	MIGRATION_NOTICE_KEPT_HOSTVM5 = "兼容共存的 HostVM5",
+	MIGRATION_NOTICE_KEPT_SCRIPT = "兼容脚本：%s",
 	RELATIVE_PATH_MIGRATE_FAILED = "迁移老配置失败：%s 的相对路径 %s 依赖原 HostVM 目录基准且无法自动改写，请先修正配置后重试",
 	ICU_FAILED = "无法部署 ICU 运行库: ",
 	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 KeelHost 无法启动。请重启计算机后以管理员身份运行 %s",
@@ -62,7 +71,7 @@ local _strResourceCN = {
 }
 
 local _strResourceEN = {
-	SETUP = "Setup",
+	SETUP = "Taiji MPC Installation Program",
 	CHOOSE_INSTALL_PATH = "Choose Install Path",
 	LICENSE = "License Agreement",
 	COMPONENTS = "Select Components",
@@ -73,14 +82,20 @@ local _strResourceEN = {
 	BAD_PATH = "The install path must be an absolute path on a local drive: ",
 	UNSAFE_PATH = "Cannot use the install path safely (%s, error %s): a junction or link is on the way or inside, or another user created the directory or a file in it. Check and delete it, or choose another path",
 	LOADING = "Loading",
+	PREPARING = "Preparing installation...",
+	STOPPING_SERVICES = "Stopping services...",
+	LICENSE_RES = RES.LICENSE_EN,
 	KEELHOST_CONFIG_FAILED = "Failed to create the KeelHost config: ",
 	KEELHOST_STALE_FAILED = "Failed to delete a host file left by an earlier version: ",
 	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). Install into that directory or remove the conflicting service first",
 	SERVICE_CONFIG_FAILED = "Windows service %s configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
 	WINPY_NEEDS_PYKEELHOST = "The installed WinPy313 lacks pykeelhost; upgrading KeelHost requires upgrading WinPy313 together",
 	MIGRATION_NOTICE_PYHOSTVM = "Migrated scripts still import legacy pyhostvm (update to pykeelhost): %s",
+	MIGRATION_NOTICE_PYHOSTVM_AND_KEPT = "Notice: Migrated script(s) %s still import pyhostvm (compatibility kept); please update to pykeelhost",
 	MIGRATION_NOTICE_MISSING_SCRIPT = "Migrated config references missing Python scripts: %s",
-	MIGRATION_NOTICE_KEPT_PYHOSTVM = "Kept legacy pyhostvm in shared WinPy313 for coexistence (%s)",
+	MIGRATION_NOTICE_KEPT_PYHOSTVM = "Kept legacy pyhostvm in shared WinPy313 (%s)",
+	MIGRATION_NOTICE_KEPT_HOSTVM5 = "coexisting HostVM5 compatibility",
+	MIGRATION_NOTICE_KEPT_SCRIPT = "script: %s",
 	RELATIVE_PATH_MIGRATE_FAILED = "Failed to migrate legacy config: %s has relative path %s tied to the old HostVM directory and could not be rewritten automatically",
 	ICU_FAILED = "Failed to deploy the ICU runtime: ",
 	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and KeelHost need %s or newer to start. Restart the computer and run %s as administrator",
@@ -109,6 +124,8 @@ local PYKEELHOST_MARKER = "WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj0
 local PYHOSTVM_DIR = "WinPy313\\python\\Lib\\site-packages\\pyhostvm"
 _migrationNotices = {}
 local _pyhostvmMigratedScripts = {}
+local _keptPyHostVMInfo = nil
+local _pendingPlan = nil
 
 -- True when the installed WinPy313 provides pykeelhost. Coexisting legacy pyhostvm is tolerated
 -- because pykeelhost and pyhostvm are independent top-level packages and an un-upgraded coexisting
@@ -317,8 +334,11 @@ local COMPONENTS = {
 -- Installed components and the version that installed them, for upgrades and the uninstaller.
 local COMPONENTS_KEY = "Software\\TaijiControl\\TaiJiMPC6\\Components"
 -- A group whose items are only partly selected draws a blue square inside its empty checkbox:
--- a solid patch of the checked checkbox in setup.png (IDB_RES_PNG), scaled into the middle.
-local PARTIAL_IMAGE = "res='130' restype='png' source='602,3,606,7' dest='5,5,13,13'"
+-- a solid patch of the checked checkbox in setup.png / setupEn.png, scaled into the middle.
+local function PartialImage()
+    local resId = (_lang == 2) and RES.PNG_EN or RES.PNG_CN
+    return "res='" .. resId .. "' restype='png' source='602,3,606,7' dest='5,5,13,13'"
+end
 local MB = 1024 * 1024
 
 local _order = {}      -- items in page order
@@ -690,10 +710,11 @@ function RefreshComponentPage()
         installx.DuiText(group.control, L(group.name))
         installx.DuiOptionSelect(group.control, state == "all", false)
         installx.DuiEnable(group.control, selectable)
-        SetAttribute(group.control, "foreimage", state == "partial" and PARTIAL_IMAGE or "")
+        SetAttribute(group.control, "foreimage", state == "partial" and PartialImage() or "")
     end
     installx.DuiText("compbackbtn", _strResource.COMPONENTS_BACK)
     installx.DuiText("comphintlab", _hint or "")
+    SetAttribute("comphintlab", "tooltip", _hint or "")
     installx.DuiTextColor("comphintlab", 0xFF5DA5FF)
     local need, free = ComponentSpaceNeeded(), FreeSpaceAt(_dirCompany)
     installx.DuiText("compspacelab", string.format(_strResource.SPACE_LABEL, FormatSize(need), free and FormatSize(free) or "?"))
@@ -725,14 +746,42 @@ local function ShowComponentPage()
     RefreshComponentPage()
 end
 
-function OnInitialize()
-	local acp = installx.SysACP()
-	if acp == 936 then
-		_strResource, _lang = _strResourceCN, 1
-	else
+-- Keep Lua string resources strictly aligned with the Windows UI display language selected by
+-- Install.cpp (same pattern as projects/Rto/Install/Install.lua). Falls back to SysUILang() and
+-- finally SysACP() for standalone Lua test harnesses where DuiText returns a stub boolean.
+function SelectStringResource()
+	local progressText = installx.DuiText("installprogress")
+	local titleText = installx.DuiText("titletext")
+	local licenseText = installx.DuiText("lookprotbtn")
+
+	if progressText == "Loading" or titleText == _strResourceEN.SETUP or licenseText == _strResourceEN.LICENSE then
 		_strResource, _lang = _strResourceEN, 2
+		installx.LogPrint("Language resource: en (from skin)")
+	elseif progressText == "正在载入" or titleText == _strResourceCN.SETUP or licenseText == _strResourceCN.LICENSE then
+		_strResource, _lang = _strResourceCN, 1
+		installx.LogPrint("Language resource: zh-CN (from skin)")
+	elseif installx.SysUILang then
+		local uiLang = installx.SysUILang()
+		if uiLang == "zh" then
+			_strResource, _lang = _strResourceCN, 1
+			installx.LogPrint("Language resource: zh-CN (from SysUILang)")
+		else
+			_strResource, _lang = _strResourceEN, 2
+			installx.LogPrint("Language resource: en (from SysUILang)")
+		end
+	else
+		local acp = installx.SysACP()
+		if acp == 936 then
+			_strResource, _lang = _strResourceCN, 1
+		else
+			_strResource, _lang = _strResourceEN, 2
+		end
+		installx.LogPrint("Language resource fallback ACP: ", acp)
 	end
-	installx.LogPrint("ACP: ", acp)
+end
+
+function OnInitialize()
+	SelectStringResource()
 
 	-- /path=, else the root the TaijiControl products were installed to, else the default. A bad
 	-- /path is replaced by that and reported like a bad /components, so a silent install stops; on
@@ -833,7 +882,7 @@ function OnButtonClick(btnName)
         installx.DuiVisible("custombtn", false)
         installx.DuiText("titletext", _strResource.LICENSE)
         installx.DuiTextColor("titletext", 0xFF5DA5FF)
-        installx.DuiText("portcontent", RES.LICENSE)
+        installx.DuiText("portcontent", _strResource.LICENSE_RES)
         installx.DuiSetBkImage("mainlayout", "res='" .. RES.BACKGROUND .. "' restype='png' source='20,210,80,216'")
     elseif (btnName == "starinstallbtn") then
         StartSetup()
@@ -944,6 +993,8 @@ local SERVICES = {
 local _hostServiceName = nil     -- "KeelHost" on fresh installs, "HostVM" on legacy sites
 local _restartHostService = false -- host service was stopped only because files it loads are upgraded
 local _restartHostExe = nil      -- executable used to restart the paused host service
+local _restartCoexistingHostVM5 = false -- coexisting HostVM5 service paused while upgrading shared WinPy313
+local _restartCoexistingHostVM5Exe = nil
 local _restartServices = {}      -- the same for component services that use WinPy313
 
 -- Whether a service is running (or on its way there). A pause for an upgrade of files it loads
@@ -992,6 +1043,8 @@ function StopSelectedComponents()
     _hostServiceName = ActiveHostServiceName()
     _restartHostService = false
     _restartHostExe = nil
+    _restartCoexistingHostVM5 = false
+    _restartCoexistingHostVM5Exe = nil
     _restartServices = {}
     if ComponentSelected("TaijiMPC.TaijiMPC6") then
         installx.LogPrint("Stop TaiJiMPC6 client: " .. _dirExeFullPath)
@@ -1021,6 +1074,26 @@ function StopSelectedComponents()
     end
 
     local pythonChanges = ComponentSelected("Common.WinPy313")
+    -- When upgrading an already-installed shared WinPy313, pause a coexisting HostVM5 service
+    -- under the same install root if it is running so its loaded .pyd/.dll files do not trigger
+    -- sharing violations during extraction; PostSetup restarts it without modifying its config.
+    if pythonChanges and _installed["Common.WinPy313"] then
+        local hostvm5Exe = ServiceExecutable("HostVM5")
+        if hostvm5Exe ~= nil and IsUnderDir(hostvm5Exe, _dirCompany .. "\\HostVM5") and ServiceRunning("HostVM5") then
+            _restartCoexistingHostVM5 = true
+            _restartCoexistingHostVM5Exe = hostvm5Exe
+            installx.LogPrint("Pause coexisting HostVM5 service during WinPy313 upgrade ...")
+            if installx.FilePathExists(hostvm5Exe) then
+                if hostvm5Exe:lower():match("\\hostvm%.exe$") then
+                    installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --stop HostVM5")
+                end
+                installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service stop HostVM5")
+            else
+                installx.ProcessExecute("net.exe stop HostVM5", true, 60)
+            end
+            StopProcessAtPath(hostvm5Exe)
+        end
+    end
     for _, item in ipairs(_order) do
         local service = SERVICES[item.key]
         if service then
@@ -1215,12 +1288,11 @@ function SecureHostProjects()
     return true
 end
 
--- Secures the directories of every component that is selected or already installed (an installed
--- component left as it is still runs from its directory), before anything is stopped or extracted:
--- a refused path stops the installation with nothing stopped or extracted (directories secured
--- before it stay, empty when this run created them). KeelHost's projects directories follow when
--- keelhost.xml (or legacy hostvm.xml) already exists, else PostSetup secures them once it has
--- created keelhost.xml.
+-- Secures only the directories of components selected for this run (unselected installed
+-- components are left untouched so upgrading one component never scans tens of thousands of
+-- unrelated files). When KeelHost is selected on a legacy HostVM site, also audits/locks HostVM\
+-- before migration and secures KeelHost's projects directories when config already exists; else
+-- PostSetup secures projects once it has created keelhost.xml.
 -- Returns true, or false, the path FilePathSecure refused and the Win32 error.
 function SecureInstallDirectories()
     _projectsSecured = false
@@ -1245,11 +1317,9 @@ function SecureInstallDirectories()
         end
     end
     for _, item in ipairs(_order) do
-        if ComponentPresent(item.key) then
+        if ComponentSelected(item.key) then
             if item.key == "TaijiMPC.KeelHost" then
-                if ComponentSelected("TaijiMPC.KeelHost") or installx.FilePathExists(_dirCompany .. "\\KeelHost") then
-                    addDir("KeelHost", {"keelhost.d"}, true)
-                end
+                addDir("KeelHost", {"keelhost.d"}, true)
                 -- Always audit and lock down legacy HostVM\ (and its hostvm.d / keelhost.d) before
                 -- stopping services or copying any config/fragments/scripts into SYSTEM's KeelHost\.
                 -- Never create missing subdirs inside the legacy directory.
@@ -1285,9 +1355,56 @@ function SecureInstallDirectories()
             end
         end
     end
-    if ComponentPresent("TaijiMPC.KeelHost") and ResolveHostConfigPath() ~= nil then
+    if ComponentSelected("TaijiMPC.KeelHost") and ResolveHostConfigPath() ~= nil then
         return SecureHostProjects()
     end
+    return true
+end
+
+local function FailSetup(message)
+    installx.DuiTextColor("errortiplab", 0xFFFF0000)
+    ErrorHint(message)
+    SetAttribute("errortiplab", "tooltip", tostring(message))
+    -- The installation starts from the component page: say it there too, in red, where the
+    -- user can correct the selection. The next change on the page puts the hint back.
+    if installx.DuiTabSelect("installlayout") == 2 then
+        installx.DuiText("comphintlab", tostring(message))
+        SetAttribute("comphintlab", "tooltip", tostring(message))
+        installx.DuiTextColor("comphintlab", 0xFFFF0000)
+    end
+    -- A silent install has nobody to correct the selection and would wait forever.
+    if installx.SysGetArg("s") then installx.SetupFailed(message) end
+end
+
+-- Heavy pre-extraction steps (directory ACL check/hardening, service/process stop, and queuing the
+-- unzip jobs). Runs on the background prepare worker thread when installx.RunAsyncPrepare is
+-- available, so the UI thread switches to the progress page and repaints immediately.
+function PrepareInstall()
+    local plan = _pendingPlan or ComponentPlan()
+    _pendingPlan = nil
+
+    local secured, problem, code = SecureInstallDirectories()
+    if not secured then
+        FailSetup(string.format(_strResource.UNSAFE_PATH, tostring(problem), tostring(code)))
+        return false
+    end
+
+    installx.DuiProgress("installprogress", 4, _strResource.STOPPING_SERVICES)
+    StopSelectedComponents()
+
+    local resourceIDs = {}
+    _unzipTotal, _unzipDone, _lastPercent = 0, 0, 0
+    for _, item in ipairs(plan) do
+        installx.LogPrint("Install component " .. item.key .. " (resource " .. item.res .. ", " .. FormatSize(item.info.size) .. ")")
+        table.insert(resourceIDs, item.res)
+        _unzipTotal = _unzipTotal + item.info.size
+    end
+    for _, item in ipairs(_order) do
+        if item.info and not _selected[item.key] then
+            installx.LogPrint("Skip component " .. item.key .. (_installed[item.key] and " (installed, kept as is)" or ""))
+        end
+    end
+    installx.FilePathUnzip(resourceIDs, _dirCompany)
     return true
 end
 
@@ -1296,19 +1413,8 @@ function StartSetup()
 	installx.LogPrint("Require Admin Promote ...")
     isAdmin = installx.RunAsAdmin()
 
-    local function fail(message)
-        ErrorHint(message)
-        -- The installation starts from the component page: say it there too, in red, where the
-        -- user can correct the selection. The next change on the page puts the hint back.
-        if installx.DuiTabSelect("installlayout") == 2 then
-            installx.DuiText("comphintlab", tostring(message))
-            installx.DuiTextColor("comphintlab", 0xFFFF0000)
-        end
-        -- A silent install has nobody to correct the selection and would wait forever.
-        if installx.SysGetArg("s") then installx.SetupFailed(message) end
-    end
     if _argError then
-        return fail(_argError)
+        return FailSetup(_argError)
     end
     -- The page keeps the selection consistent; this also covers any path the page did not see.
     ReconcileComponentDependencies()
@@ -1317,32 +1423,27 @@ function StartSetup()
         if not item.required then optional = optional + 1 end
     end
     if optional == 0 then
-        return fail(_strResource.NOTHING_SELECTED)
+        return FailSetup(_strResource.NOTHING_SELECTED)
     end
 
     if ComponentSelected("TaijiMPC.KeelHost") and not ComponentSelected("Common.WinPy313")
         and not WinPyHasPyKeelHost() then
-        return fail(_strResource.WINPY_NEEDS_PYKEELHOST)
+        return FailSetup(_strResource.WINPY_NEEDS_PYKEELHOST)
     end
 
     local ownerOk, ownerError = CheckHostServiceOwner()
     if not ownerOk then
-        return fail(ownerError)
+        return FailSetup(ownerError)
     end
 
 	installx.LogPrint("CheckDiskSpace ...")
     local spaceOk, spaceError = CheckDiskSpace()
     if not spaceOk then
-        return fail(spaceError)
+        return FailSetup(spaceError)
     end
 
-    local secured, problem, code = SecureInstallDirectories()
-    if not secured then
-        return fail(string.format(_strResource.UNSAFE_PATH, tostring(problem), tostring(code)))
-    end
-
-    StopSelectedComponents()
-
+    -- Switch to the progress page immediately before running directory security checks and service
+    -- stops so the UI repaints right away and never hangs/blacks out on click.
     if installx.DuiTabSelect("installlayout") > 0 then
         ShowMainPage()
     end
@@ -1355,20 +1456,16 @@ function StartSetup()
     installx.DuiVisible("starinstallbtn", false)
     installx.DuiVisible("sureportlayout", false)
     installx.DuiVisible("installprogress", true)
+    installx.DuiProgress("installprogress", 2, _strResource.PREPARING)
 
-	local resourceIDs = {}
-	_unzipTotal, _unzipDone, _lastPercent = 0, 0, 0
-	for _, item in ipairs(plan) do
-		installx.LogPrint("Install component " .. item.key .. " (resource " .. item.res .. ", " .. FormatSize(item.info.size) .. ")")
-		table.insert(resourceIDs, item.res)
-		_unzipTotal = _unzipTotal + item.info.size
-	end
-	for _, item in ipairs(_order) do
-		if item.info and not _selected[item.key] then
-			installx.LogPrint("Skip component " .. item.key .. (_installed[item.key] and " (installed, kept as is)" or ""))
-		end
-	end
-	installx.FilePathUnzip(resourceIDs, _dirCompany)
+    _pendingPlan = plan
+    if installx.RunAsyncPrepare then
+        if not installx.RunAsyncPrepare("PrepareInstall") then
+            PrepareInstall()
+        end
+    else
+        PrepareInstall()
+    end
 end
 
 -- Moves a legacy file or directory inside `parentDir` to a non-conflicting backup name
@@ -1668,7 +1765,19 @@ local function RecordPyHostVMReferenceIfAny(dst)
         end
         installx.LogPrint("WARNING: migrated script " .. dst
                           .. " still imports 'pyhostvm'; update it to 'pykeelhost' (see UPGRADING.md)")
-        AddMigrationNotice(string.format(_strResource.MIGRATION_NOTICE_PYHOSTVM, table.concat(_pyhostvmMigratedScripts, ", ")))
+        local notice = string.format(_strResource.MIGRATION_NOTICE_PYHOSTVM, table.concat(_pyhostvmMigratedScripts, ", "))
+        local prefix = _strResource.MIGRATION_NOTICE_PYHOSTVM:match("^(.-)%%s") or ""
+        local replaced = false
+        for idx, existing in ipairs(_migrationNotices) do
+            if prefix ~= "" and existing:sub(1, #prefix) == prefix then
+                _migrationNotices[idx] = notice
+                replaced = true
+                break
+            end
+        end
+        if not replaced then
+            AddMigrationNotice(notice)
+        end
     end
 end
 
@@ -2196,19 +2305,20 @@ local LEGACY_HOSTVM_BINARIES = {
     "HostVM\\HostVM.exe",
     "HostVM\\hostctrl.exe",
 }
--- Returns true (and reason) when another un-upgraded product or Python script under _dirCompany
--- still requires the legacy `pyhostvm` package in shared WinPy313 (R2-02 coexistence contract).
+-- Returns (true, logReason, shortKind, shortDetail) when another un-upgraded product or Python
+-- script under _dirCompany still requires the legacy `pyhostvm` package in shared WinPy313.
 local function HasLegacyPyHostVMConsumer()
     local legacyMpc5Exe = _dirCompany .. "\\HostVM5\\HostVM.exe"
     if installx.FilePathExists(legacyMpc5Exe) then
-        return true, "un-upgraded HostVM5 binary " .. legacyMpc5Exe
+        return true, "un-upgraded HostVM5 binary " .. legacyMpc5Exe, "hostvm5", nil
     end
     local hostvm5SvcExe = ServiceExecutable("HostVM5")
     if hostvm5SvcExe ~= nil and SamePath(hostvm5SvcExe, legacyMpc5Exe) then
-        return true, "un-upgraded HostVM5 service -> " .. hostvm5SvcExe
+        return true, "un-upgraded HostVM5 service -> " .. hostvm5SvcExe, "hostvm5", nil
     end
     if #_pyhostvmMigratedScripts > 0 then
-        return true, "migrated scripts still import pyhostvm (" .. table.concat(_pyhostvmMigratedScripts, ", ") .. ")"
+        local list = table.concat(_pyhostvmMigratedScripts, ", ")
+        return true, "migrated scripts still import pyhostvm (" .. list .. ")", "migrated_scripts", list
     end
     if installx.FileReadText and installx.FilePathListFiles then
         for _, dir in ipairs({_dirCompany .. "\\KeelHost", _dirCompany .. "\\HostVM5"}) do
@@ -2221,7 +2331,7 @@ local function HasLegacyPyHostVMConsumer()
                             local p = dir .. "\\" .. name
                             local body = installx.FileReadText(p)
                             if ScriptImportsPyHostVM(body) then
-                                return true, "script " .. p .. " still imports pyhostvm"
+                                return true, "script " .. p .. " still imports pyhostvm", "script", name
                             end
                         end
                     end
@@ -2229,7 +2339,7 @@ local function HasLegacyPyHostVMConsumer()
             end
         end
     end
-    return false, nil
+    return false, nil, nil, nil
 end
 
 -- Removes legacy pyhostvm package and metadata (pyhostvm/, pyhostvm*.dist-info, pyhostvm*.egg-info,
@@ -2278,10 +2388,10 @@ local function CleanupLegacyPyHostVMInSitePackages()
     if #targets == 0 then
         return true
     end
-    local keep, reason = HasLegacyPyHostVMConsumer()
+    local keep, logReason, shortKind, shortDetail = HasLegacyPyHostVMConsumer()
     if keep then
-        installx.LogPrint("Keep legacy pyhostvm in shared WinPy313 (coexistence): " .. tostring(reason))
-        AddMigrationNotice(string.format(_strResource.MIGRATION_NOTICE_KEPT_PYHOSTVM, tostring(reason)))
+        installx.LogPrint("Keep legacy pyhostvm in shared WinPy313 (coexistence): " .. tostring(logReason))
+        _keptPyHostVMInfo = {kind = shortKind, detail = shortDetail, logReason = logReason}
         return true
     end
     for _, path in ipairs(targets) do
@@ -2543,6 +2653,7 @@ function PostSetup()
 
     _migrationNotices = {}
     _pyhostvmMigratedScripts = {}
+    _keptPyHostVMInfo = nil
 
     local keelhost = ComponentSelected("TaijiMPC.KeelHost")
     local client = ComponentSelected("TaijiMPC.TaijiMPC6")
@@ -2658,6 +2769,14 @@ function PostSetup()
             installx.ProcessExecute("net.exe start " .. _hostServiceName, true, 60)
         end
     end
+    if _restartCoexistingHostVM5 then
+        installx.LogPrint("Restart coexisting HostVM5 service after WinPy313 upgrade ...")
+        if _restartCoexistingHostVM5Exe and installx.FilePathExists(_restartCoexistingHostVM5Exe) then
+            installx.ProcessExecute("\"" .. _restartCoexistingHostVM5Exe .. "\" service start HostVM5")
+        else
+            installx.ProcessExecute("net.exe start HostVM5", true, 60)
+        end
+    end
 
 	Progress(99)
 
@@ -2689,14 +2808,59 @@ function PostSetup()
         installx.DuiVisible("pyenvbtn", false)
     end
 
-    -- Surface any non-fatal migration warnings (e.g. migrated scripts still importing pyhostvm or
-    -- retained pyhostvm for coexistence) prominently on the completion screen.
+    -- Build concise, fully-localized non-fatal migration warnings for the completion screen while
+    -- recording complete technical detail in the install log and control tooltip.
+    local tooltipDetails = {}
+    if #_pyhostvmMigratedScripts > 0 and _keptPyHostVMInfo ~= nil then
+        local scriptsList = table.concat(_pyhostvmMigratedScripts, ", ")
+        local merged = string.format(_strResource.MIGRATION_NOTICE_PYHOSTVM_AND_KEPT, scriptsList)
+        local prefix = _strResource.MIGRATION_NOTICE_PYHOSTVM:match("^(.-)%%s") or ""
+        local replaced = false
+        for idx, existing in ipairs(_migrationNotices) do
+            if prefix ~= "" and existing:sub(1, #prefix) == prefix then
+                _migrationNotices[idx] = merged
+                replaced = true
+                break
+            end
+        end
+        if not replaced then
+            AddMigrationNotice(merged)
+        end
+        for _, existing in ipairs(_migrationNotices) do
+            if existing == merged then
+                table.insert(tooltipDetails, merged .. " [" .. tostring(_keptPyHostVMInfo.logReason) .. "]")
+            else
+                table.insert(tooltipDetails, existing)
+            end
+        end
+    elseif #_pyhostvmMigratedScripts == 0 and _keptPyHostVMInfo ~= nil then
+        for _, existing in ipairs(_migrationNotices) do
+            table.insert(tooltipDetails, existing)
+        end
+        local localizedReason
+        if _keptPyHostVMInfo.kind == "hostvm5" then
+            localizedReason = _strResource.MIGRATION_NOTICE_KEPT_HOSTVM5
+        elseif _keptPyHostVMInfo.detail then
+            localizedReason = string.format(_strResource.MIGRATION_NOTICE_KEPT_SCRIPT, tostring(_keptPyHostVMInfo.detail))
+        else
+            localizedReason = _strResource.MIGRATION_NOTICE_KEPT_HOSTVM5
+        end
+        local msg = string.format(_strResource.MIGRATION_NOTICE_KEPT_PYHOSTVM, localizedReason)
+        AddMigrationNotice(msg)
+        table.insert(tooltipDetails, msg .. " [" .. tostring(_keptPyHostVMInfo.logReason) .. "]")
+    else
+        for _, existing in ipairs(_migrationNotices) do
+            table.insert(tooltipDetails, existing)
+        end
+    end
+
     if #_migrationNotices > 0 then
         local banner = table.concat(_migrationNotices, _strResource.HINT_SEP)
-        installx.LogPrint("MIGRATION NOTICE: " .. banner)
+        local fullTooltip = #tooltipDetails > 0 and table.concat(tooltipDetails, "\n") or banner
+        installx.LogPrint("MIGRATION NOTICE: " .. banner .. (fullTooltip ~= banner and (" | " .. fullTooltip) or ""))
         installx.DuiTextColor("errortiplab", 0xFFD97706)
         installx.DuiText("errortiplab", banner)
-        installx.DuiAttribute("errortiplab", "tooltip", banner)
+        SetAttribute("errortiplab", "tooltip", fullTooltip)
         installx.DuiVisible("errortiplab", true)
     end
 

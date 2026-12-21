@@ -20,6 +20,9 @@
 #define IDR_LUA_SCRIPT                  135
 #define IDR_MANIFEST1                   137
 #define IDB_RES_BACKGROUND              138
+#define IDR_MAIN_XML_EN                 141
+#define IDB_RES_PNG_EN                  142
+#define IDR_REGCONTENT_EN               143
 // Component archives (INSTALLSOFT), ten IDs per top-level group of the component page.
 #define IDR_PKG_COMMON_RUNTIME          150
 #define IDR_PKG_COMMON_IDENT            151

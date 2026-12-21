@@ -28,6 +28,9 @@
 #define  MOVESIZE 20
 #define  WM_INSTALLPROGRES_MSG WM_USER+2000
 #define  WM_INSTALLSITEPROGRES_MSG WM_USER+2001
+#define  WM_UI_INVOKE_MSG WM_USER+2002
+#define  WM_PREPARE_DONE_MSG WM_USER+2003
+#define  WM_POSTSETUP_DONE_MSG WM_USER+2004
 
 static CMainFrame* _sglMainFrame = 0;
 
@@ -36,8 +39,12 @@ CMainFrame::CMainFrame(InstallXpress_Init_t* init_t)
     , m_bcloseInstall(false)
     , m_bWindowInitialized(false)
     , m_pCloseBtn(NULL)
-    , m_hThread(NULL)
+    , m_pTipLabel(NULL)
     , m_pProgress(NULL)
+    , m_uiThreadId(::GetCurrentThreadId())
+    , m_bLuaBusyOnWorker(false)
+    , m_hasPendingUnzip(false)
+    , m_hThread(NULL)
     , m_dirUtility()
     , m_luaPtr(0)
 {
@@ -178,13 +185,162 @@ void CMainFrame::OnInstallFailed(const char* stage)
 {
     APPLOG(Log::LOG_ERROR)("Installation failed %s\n", stage);
     m_pInit->bInstallFailed = true;
-    if (m_pProgress) m_pProgress->SetText(_T("安装失败"));
-    if (m_pCloseBtn) m_pCloseBtn->SetEnabled(true);
-    if (m_pInit->bSilentInstall) PostMessage(WM_CLOSE, 0, 0);
+    InvokeOnUiThread([this]() {
+        if (m_pProgress) m_pProgress->SetText(_T("安装失败"));
+        if (m_pCloseBtn) m_pCloseBtn->SetEnabled(true);
+        if (m_pInit->bSilentInstall) PostMessage(WM_CLOSE, 0, 0);
+    });
+}
+
+bool CMainFrame::IsOnUiThread() const
+{
+    return ::GetCurrentThreadId() == m_uiThreadId;
+}
+
+void CMainFrame::InvokeOnUiThread(const std::function<void()>& fn)
+{
+    if (!fn) return;
+    if (IsOnUiThread() || !::IsWindow(this->GetHWND())) {
+        fn();
+        return;
+    }
+    ::SendMessage(this->GetHWND(), WM_UI_INVOKE_MSG, 0, reinterpret_cast<LPARAM>(&fn));
+}
+
+void CMainFrame::SetWorkerThread(HANDLE hThread)
+{
+    if (m_hThread != NULL) {
+        CloseHandle(m_hThread);
+    }
+    m_hThread = hThread;
+}
+
+bool CMainFrame::RunAsyncPrepare(const std::string& luaFuncName)
+{
+    if (m_luaPtr == nullptr) {
+        return false;
+    }
+    if (m_bLuaBusyOnWorker.exchange(true)) {
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_pendingUnzipMutex);
+        m_pendingUnzipJobs.clear();
+        m_hasPendingUnzip = false;
+    }
+    struct PrepareCtx {
+        CMainFrame* frame;
+        std::string funcName;
+        HWND hWnd;
+    };
+    auto* ctx = new PrepareCtx{ this, luaFuncName, this->GetHWND() };
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
+        auto* c = static_cast<PrepareCtx*>(p);
+        HRESULT hr = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        bool ok = c->frame->m_luaPtr->CallStatusFunction(c->funcName);
+        if (SUCCEEDED(hr)) {
+            ::CoUninitialize();
+        }
+        ::PostMessage(c->hWnd, WM_PREPARE_DONE_MSG, ok ? 1 : 0, 0);
+        delete c;
+        return 0u;
+    }, ctx, 0, NULL);
+    if (h == NULL) {
+        delete ctx;
+        m_bLuaBusyOnWorker.store(false);
+        return false;
+    }
+    SetWorkerThread(h);
+    return true;
+}
+
+void CMainFrame::StartAsyncPostSetup()
+{
+    if (m_luaPtr == nullptr) {
+        ::PostMessage(this->GetHWND(), WM_POSTSETUP_DONE_MSG, 0, 0);
+        return;
+    }
+    m_bLuaBusyOnWorker.store(true);
+    struct PostCtx {
+        CMainFrame* frame;
+        HWND hWnd;
+    };
+    auto* ctx = new PostCtx{ this, this->GetHWND() };
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
+        auto* c = static_cast<PostCtx*>(p);
+        HRESULT hr = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        bool ok = c->frame->m_luaPtr->PostSetup();
+        if (SUCCEEDED(hr)) {
+            ::CoUninitialize();
+        }
+        ::PostMessage(c->hWnd, WM_POSTSETUP_DONE_MSG, ok ? 1 : 0, 0);
+        delete c;
+        return 0u;
+    }, ctx, 0, NULL);
+    if (h == NULL) {
+        delete ctx;
+        m_bLuaBusyOnWorker.store(false);
+        // Fallback synchronously if thread creation fails
+        bool ok = m_luaPtr->PostSetup();
+        ::PostMessage(this->GetHWND(), WM_POSTSETUP_DONE_MSG, ok ? 1 : 0, 0);
+        return;
+    }
+    SetWorkerThread(h);
 }
 
 LRESULT CMainFrame::HandleCustomMessage(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
 {
+	if (WM_UI_INVOKE_MSG == uMsg) {
+        auto* fn = reinterpret_cast<const std::function<void()>*>(lParam);
+        if (fn && *fn) {
+            (*fn)();
+        }
+        bHandled = TRUE;
+        return 0L;
+    }
+    if (WM_PREPARE_DONE_MSG == uMsg) {
+        m_bLuaBusyOnWorker.store(false);
+        bool ok = (wParam != 0);
+        std::vector<InstallXpress_UnzipJob> pendingJobs;
+        bool hasPending = false;
+        {
+            std::lock_guard<std::mutex> lock(m_pendingUnzipMutex);
+            hasPending = m_hasPendingUnzip;
+            if (hasPending) {
+                pendingJobs.swap(m_pendingUnzipJobs);
+                m_hasPendingUnzip = false;
+            }
+        }
+        if (!ok) {
+            if (!m_pInit->bInstallFailed) {
+                OnInstallFailed("in PrepareInstall");
+            }
+        }
+        else if (hasPending) {
+            if (UnzipFileAsync(pendingJobs) < 0) {
+                OnInstallFailed("starting extraction");
+            }
+        }
+        bHandled = TRUE;
+        return 0L;
+    }
+    if (WM_POSTSETUP_DONE_MSG == uMsg) {
+        m_bLuaBusyOnWorker.store(false);
+        bool ok = (wParam != 0);
+        if (!ok) {
+            OnInstallFailed("in PostSetup");
+        }
+        else if (m_pInit->bSilentInstall) {
+            APPLOG(Log::LOG_TRACE)("Silent install completed; closing installer\n");
+            PostMessage(WM_CLOSE, 0, 0);
+        }
+        else {
+            // Start finish animation regardless of whether extraction was sequential or parallel
+            SetTimer(this->GetHWND(), WMPROGRESSFINISH_TIMER, PORGRESSHIDESEPLEN, 0);
+        }
+        bHandled = TRUE;
+        return 0L;
+    }
 	if (WM_INSTALLPROGRES_MSG == uMsg) {
         int nNotifyID = (int)wParam;
         if (lParam == (LPARAM)-2) {
@@ -200,19 +356,8 @@ LRESULT CMainFrame::HandleCustomMessage(UINT uMsg, WPARAM wParam, LPARAM lParam,
         }
         else {
             m_luaPtr->OnUnzipProgress(nNotifyID, -1, -1, -1, -1);
-            if (!m_luaPtr->PostSetup()) {
-                // The script reported that setup cannot complete: no finish animation, so the
-                // installer does not claim success.
-                OnInstallFailed("in PostSetup");
-            }
-            else if (m_pInit->bSilentInstall) {
-                APPLOG(Log::LOG_TRACE)("Silent install completed; closing installer\n");
-                PostMessage(WM_CLOSE, 0, 0);
-            }
-            else {
-                // Start finish animation regardless of whether extraction was sequential or parallel
-                SetTimer(this->GetHWND(), WMPROGRESSFINISH_TIMER, PORGRESSHIDESEPLEN, 0);
-            }
+            StartAsyncPostSetup();
+            bHandled = TRUE;
         }
 		return 0L;
 	}
@@ -233,6 +378,7 @@ void CMainFrame::WindowInitialized()
     if (m_bWindowInitialized)
         return;
     m_bWindowInitialized = true;
+    m_uiThreadId = ::GetCurrentThreadId();
 
 	SetIcon(m_pInit->nResourceIDIcon);
 
@@ -261,6 +407,8 @@ void CMainFrame::WindowInitialized()
 
 void CMainFrame::_OnClickBtn(TNotifyUI &msg)
 {
+    if (m_bLuaBusyOnWorker.load())
+        return;
     m_luaPtr->OnButtonClick(UnicodeToUtf8((LPCTSTR)msg.pSender->GetName()));
 
 	if (_tcsicmp(msg.pSender->GetName(), _T("starinstallbtn")) == 0) {
@@ -273,6 +421,8 @@ void CMainFrame::_OnClickBtn(TNotifyUI &msg)
 
 void CMainFrame::_OnSelChanged(TNotifyUI &msg)
 {
+    if (m_bLuaBusyOnWorker.load())
+        return;
     COptionUI* pCheck = static_cast<COptionUI*>(msg.pSender);
     if (pCheck) {
         m_luaPtr->OnSelChanged(UnicodeToUtf8((LPCTSTR)msg.pSender->GetName()),
@@ -359,6 +509,16 @@ int CMainFrame::UnzipFileAsync(const std::vector<InstallXpress_UnzipJob>& jobs)
         return -1;
     }
 
+    // When invoked from the async prepare worker thread, queue the unzip jobs so extraction starts
+    // on the UI thread immediately after the prepare Lua function exits (preventing concurrent
+    // access to lua_State between PrepareInstall and OnUnzipProgress).
+    if (!IsOnUiThread()) {
+        std::lock_guard<std::mutex> lock(m_pendingUnzipMutex);
+        m_pendingUnzipJobs = jobs;
+        m_hasPendingUnzip = true;
+        return 0;
+    }
+
     // Pre-load all resources on the main thread (thread-safe access to m_resHandlerMap)
     std::vector<ResourceHandler*> resources;
     resources.reserve(jobs.size());
@@ -379,12 +539,17 @@ int CMainFrame::UnzipFileAsync(const std::vector<InstallXpress_UnzipJob>& jobs)
     };
     auto* coord = new CoordCtx{ this, resources, jobs };
 
-    m_hThread = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
         auto* c = static_cast<CoordCtx*>(p);
         c->frame->InstallZipParallel(c->resources, c->jobs);
         delete c;
         return 0;
     }, coord, 0, NULL);
+    if (h == NULL) {
+        delete coord;
+        return -1;
+    }
+    SetWorkerThread(h);
     return 0;
 }
 
@@ -454,6 +619,7 @@ void CMainFrame::InstallSetup()
 
 ResourceHandler* CMainFrame::LoadResourceFile(UINT uId, LPCTSTR lpType)
 {
+	std::lock_guard<std::mutex> lock(m_resMutex);
 	auto iter = m_resHandlerMap.find(uId);
 	if (iter != m_resHandlerMap.end())
 		return iter->second;

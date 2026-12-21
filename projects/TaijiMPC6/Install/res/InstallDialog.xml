@@ -8,7 +8,7 @@
 <Font name="微软雅黑" size="40" bold="true"/>
 <Font name="微软雅黑" size="16"/>
 	<VerticalLayout name="mainlayout" bkimage="res='138' restype='png' source='0,0,600,220' corner='300,208,5,5'" >
-		<HorizontalLayout height="40" inset="400,8,10,0">
+		<HorizontalLayout height="40" inset="360,8,10,0">
 			<Label name="logo" bkimage="res='132' restype='png'" width="24" height="24"/>
 			<Label name="titletext" text="泰极MPC安装程序" textcolor="#FFFFFFFF" font="1" height="20" textpadding="10,0,0,0"/>
 			<Button name="closebtn" width="22" height="22" normalimage="res='130' restype='png' source='600,18,622,40'" hotimage="res='130' restype='png' source='622,18,644,40'" pushedimage="res='130' restype='png' source='644,18,666,40'"/>
@@ -17,19 +17,19 @@
 			<VerticalLayout name="initlayout">				
 				<VerticalLayout>
 					<!-- 第一步：进组件选择页；真正开始安装的 starinstallbtn 在组件页上 -->
-					<Button name="nextbtn" width="200" height="50" font="2" textcolor="#FFFFFFFF" normalimage="res='130' restype='png' source='0,220,200,270' corner='5,5,5,5'" hotimage="res='130' restype='png' source='200,220,400,270' corner='5,5,5,5'" pushedimage="res='130' restype='png' source='400,220,600,270' corner='5,5,5,5'" disabledimage="res='130' restype='png' source='600,220,800,270' corner='5,5,5,5'" float="true" pos="200,200,0,0"/>
-					<Progress name="installprogress" width="200" height="50" text="正在载入" align="center" textpadding="0,10,0,0" font="2" textcolor="#FFFF00FF" float="true" pos="200,200,0,0" bkimage="res='130' restype='png' source='100,370,200,420' corner='25,25,25,25'" foreimage="res='130' restype='png' source='0,370,100,420' corner='25,25,25,25'" visible="false"/>
-					<Button name="starusebtn" width="200" height="50" font="2" textcolor="#FFFFFFFF" normalimage="res='130' restype='png' source='0,270,200,320' corner='5,5,5,5'" hotimage="res='130' restype='png' source='200,270,400,320' corner='5,5,5,5'" pushedimage="res='130' restype='png' source='400,270,600,320' corner='5,5,5,5'" disabledimage="res='130' restype='png' source='600,270,800,320' corner='5,5,5,5'" float="true" pos="200,200,0,0" visible="false"/>
-					<Label name="errortiplab" align="center" text="" textcolor="#FFFF0000" height="24" width="540" float="true" pos="20,260,0,0"/>				
+					<Button name="nextbtn" width="200" height="50" font="2" textcolor="#FFFFFFFF" normalimage="res='130' restype='png' source='0,220,200,270' corner='5,5,5,5'" hotimage="res='130' restype='png' source='200,220,400,270' corner='5,5,5,5'" pushedimage="res='130' restype='png' source='400,220,600,270' corner='5,5,5,5'" disabledimage="res='130' restype='png' source='600,220,800,270' corner='5,5,5,5'" float="true" pos="200,182,0,0"/>
+					<Progress name="installprogress" width="200" height="50" text="正在载入" align="center" textpadding="0,10,0,0" font="2" textcolor="#FFFF00FF" float="true" pos="200,182,0,0" bkimage="res='130' restype='png' source='100,370,200,420' corner='25,25,25,25'" foreimage="res='130' restype='png' source='0,370,100,420' corner='25,25,25,25'" visible="false"/>
+					<Button name="starusebtn" width="200" height="50" font="2" textcolor="#FFFFFFFF" normalimage="res='130' restype='png' source='0,270,200,320' corner='5,5,5,5'" hotimage="res='130' restype='png' source='200,270,400,320' corner='5,5,5,5'" pushedimage="res='130' restype='png' source='400,270,600,320' corner='5,5,5,5'" disabledimage="res='130' restype='png' source='600,270,800,320' corner='5,5,5,5'" float="true" pos="200,182,0,0" visible="false"/>
+					<Text name="errortiplab" align="center" text="" textcolor="#FFFF0000" height="46" width="540" float="true" pos="30,236,0,0" visible="false"/>				
 				</VerticalLayout>
-				<HorizontalLayout height="70" name="finishlayout" inset="60,1,0,0" visible="false">
-					<Option name="bootstartbtn" width="86" text="开机启动" selected="false"/>
-					<Control name="opsep1" width="24"/>
-					<Option name="runbtn" width="86" text="立即启动" selected="true"/>
-					<Control name="opsep2" width="24"/>
-					<Option name="pyenvbtn" width="136" text="设置Python环境变量" selected="false"/>
-					<Control name="opsep3" width="24"/>
-					<Option name="showtxbtn" width="86" text="显示新特性" selected="false"/>					
+				<HorizontalLayout height="38" name="finishlayout" inset="56,4,0,0" visible="false">
+					<Option name="bootstartbtn" width="92" text="开机启动" selected="false"/>
+					<Control name="opsep1" width="20"/>
+					<Option name="runbtn" width="92" text="立即启动" selected="true"/>
+					<Control name="opsep2" width="20"/>
+					<Option name="pyenvbtn" width="150" text="设置Python环境变量" selected="false"/>
+					<Control name="opsep3" width="20"/>
+					<Option name="showtxbtn" width="98" text="显示新特性" selected="false"/>					
 				</HorizontalLayout>
 			</VerticalLayout>
 			<VerticalLayout name="installprotlayout" inset="24,6,24,6">
@@ -63,7 +63,7 @@
 						<Option name="item_Tool_RUS" text="RUS" padding="22,0,0,0" disabledtextcolor="#FFAAAAAA"/>
 					</VerticalLayout>
 				</HorizontalLayout>
-				<Label name="comphintlab" text="" height="22" textcolor="#FF5DA5FF"/>
+				<Label name="comphintlab" text="" height="22" textcolor="#FF5DA5FF" endellipsis="true"/>
 				<Control/>
 				<HorizontalLayout height="50">
 					<Label name="compspacelab" text="" textcolor="#FF7F7F7F"/>
@@ -74,10 +74,10 @@
 			</VerticalLayout>
 		</TabLayout>
 		<HorizontalLayout height="56" inset="21,14,20,0" name="sureportlayout">
-			<Option name="protcheckbtn" width="110" text="我已阅读并同意" selected="true"/>
-			<Button name="lookprotbtn" text="安装许可协议" font="0" align="center" textcolor="#FF5DA5FF" width="74" height="18" hottextcolor="#FF5DB5FF"/>
+			<Option name="protcheckbtn" width="124" text="我已阅读并同意" selected="true"/>
+			<Button name="lookprotbtn" text="安装许可协议" font="0" align="center" textcolor="#FF5DA5FF" width="90" height="18" hottextcolor="#FF5DB5FF"/>
 			<Control name="spacecontrol"/>
-			<Button name="custombtn" text="自定义安装" font="0" align="right" width="72" height="18" textcolor="#FF7F7F7F" hottextcolor="#FF999999"/>
+			<Button name="custombtn" text="自定义安装" font="0" align="right" width="84" height="18" textcolor="#FF7F7F7F" hottextcolor="#FF999999"/>
 		</HorizontalLayout>
 		<HorizontalLayout height="48" name="customlayout" inset="38,10,21,0" bkcolor="#FFF8F8F8" visible="false">
 			<Text name="pahttext" text="选择安装位置" textcolor="#FF7F7F7F" textpadding="10,5,0,0" font="0" height="38" width="116" align="center"/>		

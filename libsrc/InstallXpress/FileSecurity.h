@@ -99,6 +99,110 @@ inline DWORD ownerIsTrusted(const std::wstring& path, bool& trusted)
     return ERROR_SUCCESS;
 }
 
+// True when `dacl` grants ONLY SYSTEM (full), Administrators (full), and when `usersCanRead` is
+// true, BUILTIN\Users (read & execute only, with no write/delete/ACL rights), all as non-inherited
+// propagating (OI|CI) ACEs. Any deny ACE, unexpected SID, or Users write right returns false.
+inline bool isAclStrictlySecured(PACL dacl, bool usersCanRead)
+{
+    if (dacl == nullptr)
+        return false;
+    constexpr ACCESS_MASK kWriteRights = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA
+        | FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER
+        | GENERIC_WRITE | GENERIC_ALL;
+    constexpr ACCESS_MASK kReadExec = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    constexpr BYTE kInheritFlags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+
+    bool hasSystem = false;
+    bool hasAdmins = false;
+    bool hasUsers = false;
+
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+        ACE_HEADER* header = nullptr;
+        if (!GetAce(dacl, i, reinterpret_cast<void**>(&header)) || header == nullptr)
+            return false;
+        if (header->AceType != ACCESS_ALLOWED_ACE_TYPE)
+            return false;
+        if ((header->AceFlags & INHERITED_ACE) != 0)
+            return false;
+        if ((header->AceFlags & INHERIT_ONLY_ACE) != 0)
+            return false;
+        if ((header->AceFlags & kInheritFlags) != kInheritFlags)
+            return false;
+
+        auto* ace = reinterpret_cast<ACCESS_ALLOWED_ACE*>(header);
+        PSID sid = &ace->SidStart;
+        if (IsWellKnownSid(sid, WinLocalSystemSid)) {
+            if ((ace->Mask & FILE_ALL_ACCESS) != FILE_ALL_ACCESS)
+                return false;
+            hasSystem = true;
+        } else if (IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) {
+            if ((ace->Mask & FILE_ALL_ACCESS) != FILE_ALL_ACCESS)
+                return false;
+            hasAdmins = true;
+        } else if (IsWellKnownSid(sid, WinBuiltinUsersSid)) {
+            if (!usersCanRead)
+                return false;
+            if ((ace->Mask & kWriteRights) != 0)
+                return false;
+            if ((ace->Mask & kReadExec) != kReadExec)
+                return false;
+            hasUsers = true;
+        } else {
+            return false;
+        }
+    }
+    return hasSystem && hasAdmins && (!usersCanRead || hasUsers);
+}
+
+// O(1) check that a single existing directory (not a reparse point) is already owned by
+// Administrators with a protected DACL matching securityDescriptorSddl(usersCanRead).
+inline bool isPathAlreadySecured(const std::wstring& path, bool usersCanRead)
+{
+    DWORD flags = GetFileAttributesW(path.c_str());
+    if (flags == INVALID_FILE_ATTRIBUTES || !(flags & FILE_ATTRIBUTE_DIRECTORY) || (flags & FILE_ATTRIBUTE_REPARSE_POINT))
+        return false;
+    PSID owner = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+                                         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                         &owner, nullptr, &dacl, nullptr, &descriptor);
+    if (status != ERROR_SUCCESS || descriptor == nullptr)
+        return false;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    bool ok = GetSecurityDescriptorControl(descriptor, &control, &revision) != FALSE
+        && (control & SE_DACL_PROTECTED) != 0
+        && owner != nullptr
+        && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != FALSE
+        && isAclStrictlySecured(dacl, usersCanRead);
+    LocalFree(descriptor);
+    return ok;
+}
+
+// O(1) check for an existing component directory and any existing private subdirectories.
+// When true, no standard user can have written files or junctions under `target` since it was
+// protected, so re-scanning tens of thousands of files and re-propagating ACLs is unnecessary.
+inline bool isDirectoryAlreadySecured(const std::wstring& target, bool usersCanRead,
+                                      const std::vector<std::wstring>& privateSubdirs)
+{
+    if (!isPathAlreadySecured(target, usersCanRead))
+        return false;
+    for (const auto& name : privateSubdirs) {
+        std::wstring sub = target + L"\\" + name;
+        DWORD flags = GetFileAttributesW(sub.c_str());
+        if (flags == INVALID_FILE_ATTRIBUTES) {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+                continue;
+            return false;
+        }
+        if (!isPathAlreadySecured(sub, false))
+            return false;
+    }
+    return true;
+}
+
 // The first entry inside dir that this installer must not take over: a reparse point (junction,
 // symbolic link, mount point; ERROR_REPARSE_POINT_ENCOUNTERED), or a file or directory another
 // user owns (ERROR_INVALID_OWNER). Under the inherited DACL of C:\ any user may create files in an
@@ -265,12 +369,18 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
             existed = !created;
     }
 
+    if (existed && isDirectoryAlreadySecured(target, usersCanRead, privateSubdirs)) {
+        SecureDirectoryResult result;
+        result.ok = true;
+        return result;
+    }
+
     PSID owner = nullptr;
     PACL dacl = nullptr;
     BOOL present = FALSE, defaulted = FALSE;
     GetSecurityDescriptorOwner(descriptor, &owner, &defaulted);
     GetSecurityDescriptorDacl(descriptor, &present, &dacl, &defaulted);
-    // The DACL without Users, for the steps below and the private subdirectories.
+    // The DACL without Users, for locking trees that hold private subdirectories.
     PSECURITY_DESCRIPTOR closedDescriptor = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(securityDescriptorSddl(false).c_str(),
                                                              SDDL_REVISION_1, &closedDescriptor, nullptr))
@@ -285,12 +395,19 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
                                      nullptr, nullptr, acl, nullptr);
     };
 
+    // When there are no private subdirectories, `dacl` itself already denies all write rights to
+    // Users, so we can lock and reset directly with `dacl` and skip a redundant final full-tree
+    // propagation pass. With private subdirectories, lock with `closedDacl` first so Users can
+    // never read them at any point during the call.
+    const bool hasPrivate = !privateSubdirs.empty();
+    PACL treeAcl = (usersCanRead && !hasPrivate) ? dacl : closedDacl;
+
     if (existed) {
         std::wstring problem;
         DWORD error = ERROR_SUCCESS;
         if (!findUntrustedEntry(target, problem, error))
             return fail(problem, error);
-        DWORD status = protect(target, closedDacl);
+        DWORD status = protect(target, treeAcl);
         if (status != ERROR_SUCCESS)
             return fail(target, status);
         if (!findUntrustedEntry(target, problem, error))
@@ -300,13 +417,12 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
     // (SYSTEM) wrote need the restore privilege, which an elevated token holds.
     enablePrivilege(L"SeRestorePrivilege");        // SE_RESTORE_NAME, whatever UNICODE is
     enablePrivilege(L"SeTakeOwnershipPrivilege");  // SE_TAKE_OWNERSHIP_NAME
-    // The whole tree goes to Administrators with the DACL without Users first, the private
-    // subdirectories keep it, protected, and only then does the rest get Users read & execute: at
-    // no point can Users read a private subdirectory.
+    // Reset ownership and strip explicit ACEs across the tree. When private subdirectories exist,
+    // keep them protected with `closedDacl` before opening `target` to Users read & execute.
     DWORD status = TreeResetNamedSecurityInfoW(const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
                                                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
                                                    | PROTECTED_DACL_SECURITY_INFORMATION,
-                                               owner, nullptr, closedDacl, nullptr, FALSE, nullptr,
+                                               owner, nullptr, treeAcl, nullptr, FALSE, nullptr,
                                                ProgressInvokeNever, nullptr);
     if (status != ERROR_SUCCESS)
         return fail(target, status);
@@ -321,7 +437,7 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
         if (status != ERROR_SUCCESS)
             return fail(sub, status);
     }
-    if (usersCanRead) {
+    if (usersCanRead && hasPrivate) {
         status = protect(target, dacl);
         if (status != ERROR_SUCCESS)
             return fail(target, status);

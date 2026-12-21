@@ -365,6 +365,10 @@ public:
     // Lua error both count as success, which is how scripts written before this contract behave.
     bool PostSetup();
 
+    // Calls a zero-arg Lua status function (e.g. PrepareInstall). Returns false only when it
+    // explicitly returns false.
+    bool CallStatusFunction(const std::string& funcName);
+
     std::string QueryByKey_String(const std::string& keyName);
 
     bool QueryByKey_Bool(const std::string& keyName);

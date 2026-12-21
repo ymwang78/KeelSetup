@@ -248,6 +248,46 @@ TEST_F(SecureDirectoryFixture, DeleteRemovesJunctionsWithoutFollowingThem) {
     EXPECT_TRUE(std::filesystem::exists(base + L"\\real\\precious.txt"));
 }
 
+// An already-secured directory (Administrators owner, protected strict DACL, and protected private
+// subdirs) hits the O(1) fast path without scanning or rewriting thousands of files inside.
+TEST_F(SecureDirectoryFixture, AlreadySecuredDirectoryHitsO1FastPath) {
+    writeFile(base + L"\\tree\\Data\\secret.json");
+    writeFile(base + L"\\tree\\bin\\app.exe");
+    ASSERT_TRUE(secureDirectory(base + L"\\tree", true, {L"Data"}).ok);
+    EXPECT_TRUE(file_security::isDirectoryAlreadySecured(base + L"\\tree", true, {L"Data"}));
+    EXPECT_FALSE(file_security::isDirectoryAlreadySecured(base + L"\\tree", false, {L"Data"}));
+
+    // Second call succeeds via fast path and keeps all ACLs intact.
+    SecureDirectoryResult second = secureDirectory(base + L"\\tree", true, {L"Data"});
+    EXPECT_TRUE(second.ok) << second.error;
+    EXPECT_EQ(summarize(base + L"\\tree\\Data").users, 0u);
+    EXPECT_EQ(summarize(base + L"\\tree").users, (ACCESS_MASK)(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE));
+}
+
+// If either the root DACL or a private subdir DACL is weakened (extra SID, Users write, or
+// missing protection), the O(1) fast path declines and full hardening runs.
+TEST_F(SecureDirectoryFixture, WeakenedRootOrPrivateSubdirBypassesFastPathAndRehardens) {
+    writeFile(base + L"\\tree\\Data\\secret.json");
+    ASSERT_TRUE(secureDirectory(base + L"\\tree", true, {L"Data"}).ok);
+    ASSERT_TRUE(file_security::isDirectoryAlreadySecured(base + L"\\tree", true, {L"Data"}));
+
+    // Weaken private subdir by granting Users read access.
+    setSecurity(base + L"\\tree\\Data", L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    EXPECT_FALSE(file_security::isDirectoryAlreadySecured(base + L"\\tree", true, {L"Data"}));
+    ASSERT_TRUE(secureDirectory(base + L"\\tree", true, {L"Data"}).ok);
+    EXPECT_EQ(summarize(base + L"\\tree\\Data").users, 0u);
+    EXPECT_TRUE(file_security::isDirectoryAlreadySecured(base + L"\\tree", true, {L"Data"}));
+
+    // Weaken root by granting Everyone read access.
+    setSecurity(base + L"\\tree", L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;WD)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    EXPECT_FALSE(file_security::isDirectoryAlreadySecured(base + L"\\tree", true, {L"Data"}));
+    ASSERT_TRUE(secureDirectory(base + L"\\tree", true, {L"Data"}).ok);
+    EXPECT_EQ(summarize(base + L"\\tree").others, 0u);
+    EXPECT_TRUE(file_security::isDirectoryAlreadySecured(base + L"\\tree", true, {L"Data"}));
+}
+
 #ifndef USE_GTEST_MAIN
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

@@ -287,37 +287,36 @@ StartSetup()
 check(secured() == "Common,Uninstall,Tools", "drive root: " .. secured())
 check(unzipDir == "E:", "drive root extracts into E: " .. tostring(unzipDir))
 
--- An upgrade secures what is installed too, selected or not: an installed component runs from its
--- directory as it is. Nothing of a component that is neither is created. keelhost.xml exists, so
--- KeelHost's projects directory (where the site keeps it) is secured right away.
+-- An upgrade secures ONLY selected components: unselected installed components (such as a kept
+-- TaiJiDataSvc with tens of thousands of PostgreSQL files, or unselected KeelHost/PYSim) are
+-- skipped completely and never scanned or rewritten.
 scenario({installed = {"Common.Runtime", "TaijiMPC.KeelHost", "DataService.Svr"}, args = {components = "Tool.RUS"},
           info = {projects_dir = "../MyProjects", metadb_path = "../MyProjects/subvm.db"}})
 StartSetup()
--- The existing keelhost.d\ and data\ need no call of their own.
-check(secured() == "Common,Uninstall,KeelHost{keelhost.d},TaiJiDataSvc{data},Tools,MyProjects", "upgrade: " .. secured())
+check(secured() == "Common,Uninstall,Tools", "upgrade secures selected only: " .. secured())
 check(securedFirst(), "upgrade secured first")
 commands = {}
 check(PostSetup() == true and secured() == "", "PostSetup secures nothing more: " .. secured())
--- An installed component this installer has no archive for is secured as well.
+-- An unselected installed component this installer has no archive for is also skipped.
 scenario({installed = {"Common.Runtime", "TaijiSim.PYSim"}, missing = {181}, args = {components = "Tool.RUS"}})
 StartSetup()
-check(secured() == "Common,Uninstall,TaiJiPYSim,Tools", "installed without archive: " .. secured())
+check(secured() == "Common,Uninstall,Tools", "unselected installed component skipped: " .. secured())
 
--- Legacy site upgrading only Tool.RUS (not KeelHost): secures existing HostVM{hostvm.d;keelhost.d}
--- without creating an empty KeelHost\, and secures projects directory from HostVM\hostvm.xml.
+-- Legacy site upgrading only Tool.RUS (not KeelHost): does not touch HostVM\ or create KeelHost\.
 scenario({installed = {"Common.Runtime"}, legacyHostVM = true, args = {components = "Tool.RUS"},
           info = {projects_dir = "../LegacyProjects", metadb_path = "../LegacyProjects/subvm.db"}})
 StartSetup()
-check(secured() == "Common,Uninstall,HostVM{hostvm.d;keelhost.d},Tools,LegacyProjects", "legacy site non-host upgrade: " .. secured())
+check(secured() == "Common,Uninstall,Tools", "legacy site non-host upgrade skips HostVM: " .. secured())
 check(securedFirst(), "legacy site non-host upgrade secured first")
 
 -- Legacy site upgrading HostVM -> KeelHost (R1-01): secures KeelHost{keelhost.d}, private keelhost.d\,
 -- AND the legacy migration source HostVM{hostvm.d;keelhost.d} (without creating missing subdirs under
 -- HostVM\) plus projects directory BEFORE stopping HostVM or copying anything, and not again in PostSetup.
+-- Unselected installed WinPy313 (already has pykeelhost) is skipped.
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident"}, legacyHostVM = true,
           args = {components = "TaijiMPC.KeelHost"}})
 StartSetup()
-check(secured() == "Common,Uninstall,WinPy313,KeelHost{keelhost.d},KeelHost\\keelhost.d private,HostVM{hostvm.d;keelhost.d},TaiJiMPC_Projects",
+check(secured() == "Common,Uninstall,KeelHost{keelhost.d},KeelHost\\keelhost.d private,HostVM{hostvm.d;keelhost.d},TaiJiMPC_Projects",
       "legacy HostVM->KeelHost upgrade secured: " .. secured())
 check(indexOf("secure " .. ROOT .. "\\HostVM{hostvm.d;keelhost.d}") < indexOf("service stop HostVM"), "HostVM secured before stop")
 check(indexOf("secure " .. ROOT .. "\\TaiJiMPC_Projects") < indexOf("service stop HostVM"), "projects before the stop")
@@ -353,12 +352,13 @@ check(PostSetup() == true and count_of("secure " .. ROOT .. "\\TaiJiMPC_Projects
 -- would undo keelhost.d\'s or data\'s DACL; Codex and Cursor on #20); and one that overlaps
 -- KeelBase's recorded install path, where Users read would undo the DACL of its Data\.
 local function projectsFor(info, keelbase)
-    scenario({installed = {"Common.Runtime", "TaijiMPC.KeelHost"}, args = {components = "Tool.RUS"}, info = info})
+    scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost"},
+              args = {components = "TaijiMPC.KeelHost"}, info = info})
     if keelbase then registry["software\\taijicontrol\\keelbase"] = {installpath = keelbase} end
     StartSetup()
     local list = {}
     for path in secured():gmatch("[^,]+") do
-        if not ({Common = true, Uninstall = true, ["KeelHost{keelhost.d}"] = true, Tools = true})[path] then
+        if not ({Common = true, Uninstall = true, ["KeelHost{keelhost.d}"] = true})[path] then
             table.insert(list, path)
         end
     end
@@ -399,7 +399,8 @@ check(projectsFor({projects_dir = "..\\..\\Up"}) == "" and logged("is outside"),
 check(projectsFor({projects_dir = "\\\\server\\share\\p"}) == "", "UNC")
 check(projectsFor({projects_dir = "D:relative"}) == "", "drive-relative")
 check(projectsFor({}) == "", "no attributes")
-scenario({installed = {"Common.Runtime", "TaijiMPC.KeelHost"}, args = {components = "Tool.RUS"}, unreadable = true})
+scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost"},
+          args = {components = "TaijiMPC.KeelHost"}, unreadable = true})
 StartSetup()
 check(unzipped ~= nil and logged("Cannot read projects_dir"), "unreadable keelhost.xml does not stop the install")
 
@@ -473,5 +474,48 @@ root, rootExists = "D:\\Chosen", false
 StartSetup()
 check(unzipped == nil and errors[#errors]:find("Nonsense", 1, true) ~= nil
       and errors[#errors]:find("relative", 1, true) == nil, "bad /components still refused: " .. tostring(errors[#errors]))
+
+-- Async preparation flow: when installx.RunAsyncPrepare is present, StartSetup switches to the
+-- progress page IMMEDIATELY before SecureInstallDirectories/StopSelectedComponents run; running
+-- PrepareInstall afterwards executes security checks, stops services, and queues extraction.
+do
+    local events = {}
+    local queuedFunc = nil
+    local origDuiVisible = installx.DuiVisible
+    local origDuiProgress = installx.DuiProgress
+    installx.DuiVisible = function(name, v)
+        if name == "installprogress" and v == true then table.insert(events, "show_progress") end
+        return origDuiVisible(name, v)
+    end
+    installx.DuiProgress = function(name, val, text)
+        table.insert(events, "progress:" .. tostring(val))
+        return origDuiProgress(name, val, text)
+    end
+    installx.RunAsyncPrepare = function(fnName)
+        queuedFunc = fnName
+        table.insert(events, "queue:" .. fnName)
+        return true
+    end
+    scenario({args = {components = "Tool.RUS"}})
+    StartSetup()
+    check(queuedFunc == "PrepareInstall", "StartSetup schedules PrepareInstall asynchronously")
+    check(secured() == "" and unzipped == nil, "StartSetup does not block UI thread with secure or unzip")
+    check(events[1] == "show_progress" and events[2] == "progress:2" and events[3] == "queue:PrepareInstall",
+          "progress page shown before queuing async prepare: " .. table.concat(events, ","))
+    check(_G[queuedFunc]() == true, "PrepareInstall succeeds")
+    check(secured() == "Common,Uninstall,Tools" and unzipped ~= nil, "PrepareInstall secured selected dirs and queued unzip")
+
+    -- Refusal inside async PrepareInstall returns false and aborts before extraction.
+    queuedFunc = nil
+    scenario({args = {s = true, components = "Tool.RUS"}, unsafe = {ROOT .. "\\Tools"}})
+    StartSetup()
+    check(queuedFunc == "PrepareInstall", "async prepare queued for unsafe path test")
+    check(_G[queuedFunc]() == false and failed ~= nil and unzipped == nil,
+          "unsafe path in async PrepareInstall returns false and aborts before extraction")
+
+    installx.RunAsyncPrepare = nil
+    installx.DuiVisible = origDuiVisible
+    installx.DuiProgress = origDuiProgress
+end
 
 print("TaijiMPC6 directory security: " .. count .. " cases passed")

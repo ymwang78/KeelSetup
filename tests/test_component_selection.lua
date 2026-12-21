@@ -1314,4 +1314,142 @@ check(fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")] == validLegacyXml,
 check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\.keelhost-migration.pending")],
       "R3-02: pending marker cleared after successful recovery")
 
+----------------------------------------------------------------------------------------------------
+-- UX / Async / Language unification / Coexisting HostVM5 WinPy313 pause-resume regression tests
+----------------------------------------------------------------------------------------------------
+
+-- Upgrading an ALREADY-INSTALLED shared WinPy313 pauses a running coexisting HostVM5 service under
+-- the same install root and restarts it in PostSetup (without reconfiguring/removing/installing it).
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(hasCommand("HostVM5\\KeelHost.exe\" service stop HostVM5"),
+      "upgrading existing WinPy313 pauses running coexisting HostVM5")
+check(not hasCommand("service remove HostVM5") and not hasCommand("sc.exe config HostVM5"),
+      "coexisting HostVM5 is never removed or reconfigured")
+commands = {}
+check(PostSetup() == true, "PostSetup succeeds after pausing HostVM5")
+check(hasCommand("HostVM5\\KeelHost.exe\" service start HostVM5"),
+      "PostSetup restarts paused coexisting HostVM5")
+
+-- If coexisting HostVM5 was stopped before upgrading WinPy313, it stays stopped afterwards.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        HostVM5 = {"stopped", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(not hasCommand("stop HostVM5"), "stopped coexisting HostVM5 is not stopped")
+commands = {}
+check(PostSetup() == true and not hasCommand("start HostVM5"), "stopped coexisting HostVM5 stays stopped")
+
+-- Language unification (matching projects/Rto): English skin on ACP=936 machine selects English
+-- strings, English license resource (143), and English PNG partial-check resource (142) with zero
+-- Chinese text mixed in.
+do
+    local origDuiText = installx.DuiText
+    local skinTexts = {
+        installprogress = "Loading",
+        titletext = "Taiji MPC Installation Program",
+        lookprotbtn = "License Agreement",
+    }
+    installx.DuiText = function(name, val)
+        if val == nil then return skinTexts[name] or "" end
+        ui.text[name] = val
+        return true
+    end
+    scenario({args = {components = "Tool.RUS"}})
+    check(ui.text["compbackbtn"] == "Back", "EN skin on ACP=936 selects English strings: " .. tostring(ui.text["compbackbtn"]))
+    OnButtonClick("lookprotbtn")
+    check(ui.text["titletext"] == "License Agreement" and ui.text["portcontent"] == 143,
+          "EN skin opens English license resource 143: " .. tostring(ui.text["portcontent"]))
+    -- Partial selection uses setupEn.png (res='142'), not setup.png (res='130').
+    check(ui.attributes["grp_Common.foreimage"]
+          and ui.attributes["grp_Common.foreimage"]:find("res='142'", 1, true) ~= nil,
+          "EN skin partial checkbox uses res='142': " .. tostring(ui.attributes["grp_Common.foreimage"]))
+    installx.DuiText = origDuiText
+end
+
+-- Merged concise localized migration notice: when migrated script imports pyhostvm AND shared
+-- pyhostvm is kept, completion banner emits ONE concise Chinese sentence with no leaked English
+-- reason, while tooltip preserves the full technical reason.
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    files = {
+        ROOT .. "\\HostVM",
+        ROOT .. "\\HostVM\\HostVM.exe",
+        ROOT .. "\\HostVM\\hostvm.xml",
+        ROOT .. "\\HostVM\\start_tjmpc5.py",
+        sitePkgs .. "\\pyhostvm",
+    },
+    fileText = {
+        [ROOT .. "\\HostVM\\start_tjmpc5.py"] = "from pyhostvm import tj010_start\n",
+    },
+    dirFiles = {
+        [ROOT .. "\\HostVM"] = {"start_tjmpc5.py"},
+    },
+    dirSubdirs = {
+        [sitePkgs] = {"pyhostvm", "pykeelhost"},
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "merged migration notice PostSetup succeeds")
+local noticeText = tostring(ui.text["errortiplab"] or "")
+local noticeTip = tostring(ui.attributes["errortiplab.tooltip"] or "")
+check(noticeText:find("start_tjmpc5.py", 1, true) ~= nil and noticeText:find("pyhostvm", 1, true) ~= nil,
+      "merged notice names script and pyhostvm: " .. noticeText)
+check(noticeText:find("migrated scripts still import", 1, true) == nil,
+      "Chinese merged notice leaks no raw English reason: " .. noticeText)
+check(noticeText:find("；", 1, true) == nil,
+      "merged notice combines into one concise message without semicolon duplication: " .. noticeText)
+check(noticeTip:find("migrated scripts still import", 1, true) ~= nil,
+      "tooltip preserves full technical detail: " .. noticeTip)
+
+-- Layout XML invariants: errortiplab is multi-line <Text> that fits completely above finishlayout,
+-- English XML uses res='142' (zero res='130') and widened checkboxes so Startup on Boot / Show New
+-- Features never truncate.
+do
+    local function readAll(path)
+        local f = assert(io.open(path, "rb"))
+        local s = f:read("*a")
+        f:close()
+        return s
+    end
+    local xmlCn = readAll("projects/TaijiMPC6/Install/res/InstallDialog.xml")
+    local xmlEn = readAll("projects/TaijiMPC6/Install/res/InstallDialog_en.xml")
+    for label, xml in pairs({CN = xmlCn, EN = xmlEn}) do
+        local errTag = xml:match("<Text%s+name=\"errortiplab\"[^>]+>")
+        check(errTag ~= nil, label .. " XML uses multi-line <Text name='errortiplab'>")
+        local errH = tonumber(errTag:match('height="(%d+)"'))
+        local errY = tonumber(errTag:match('pos="%d+,(%d+),'))
+        local finH = tonumber(xml:match('<HorizontalLayout[^>]+height="(%d+)"[^>]+name="finishlayout"'))
+        check(errH ~= nil and errH >= 44, label .. " errortiplab height >= 44: " .. tostring(errH))
+        check(finH ~= nil and finH <= 40, label .. " finishlayout height <= 40: " .. tostring(finH))
+        check(errY ~= nil and (errY + errH) <= (380 - 40 - finH),
+              label .. " errortiplab does not clip against finishlayout (" .. tostring(errY) .. "+" .. tostring(errH) .. ")")
+        check(xml:match('<Label%s+name="comphintlab"[^>]*endellipsis="true"') ~= nil,
+              label .. " comphintlab enables endellipsis")
+    end
+    check(xmlEn:find("res='130'", 1, true) == nil, "EN XML has zero res='130' (Chinese setup.png) references")
+    check(xmlEn:find("res='142'", 1, true) ~= nil, "EN XML references res='142' (setupEn.png)")
+    local bootW = tonumber(xmlEn:match('<Option%s+name="bootstartbtn"%s+width="(%d+)"'))
+    local showW = tonumber(xmlEn:match('<Option%s+name="showtxbtn"%s+width="(%d+)"'))
+    check(bootW ~= nil and bootW >= 115, "EN bootstartbtn width >= 115: " .. tostring(bootW))
+    check(showW ~= nil and showW >= 135, "EN showtxbtn width >= 135: " .. tostring(showW))
+end
+
 print("Component selection: " .. count .. " cases passed")
