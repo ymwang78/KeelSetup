@@ -64,7 +64,7 @@
 					</VerticalLayout>
 				</HorizontalLayout>
 				<Label name="comphintlab" text="" height="22" textcolor="#FF5DA5FF" endellipsis="true"/>
-				<Control/>
+				<Control />
 				<HorizontalLayout height="50">
 					<Label name="compspacelab" text="" textcolor="#FF7F7F7F"/>
 					<Button name="compbackbtn" text="返回" font="0" align="center" width="64" height="50" textcolor="#FF7F7F7F" hottextcolor="#FF999999"/>
