@@ -49,7 +49,7 @@ CMainFrame::CMainFrame(InstallXpress_Init_t* init_t)
     , m_bWindowDestroyed(false)
     , m_bClosePending(false)
     , m_bWorkerPollTimerActive(false)
-    , m_hasPendingUnzip(false)
+    , m_prepareThreadId(0)
     , m_hPrepareThread(NULL)
     , m_hUnzipThread(NULL)
     , m_hPostSetupThread(NULL)
@@ -371,11 +371,7 @@ void CMainFrame::StartAsyncPrepareThread(const std::string& luaFuncName)
         return;
     }
     m_asyncState.Reset();
-    {
-        std::lock_guard<std::mutex> lock(m_pendingUnzipMutex);
-        m_pendingUnzipJobs.clear();
-        m_hasPendingUnzip = false;
-    }
+    m_pendingUnzip.Clear();
     struct PrepareCtx {
         CMainFrame* frame;
         std::string funcName;
@@ -385,7 +381,11 @@ void CMainFrame::StartAsyncPrepareThread(const std::string& luaFuncName)
     HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
         auto* c = static_cast<PrepareCtx*>(p);
         HRESULT hr = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        // Set before the Lua function runs and cleared before completion is published, so every
+        // FilePathUnzip it makes is queued for the UI thread (SubmitUnzipRequest).
+        c->frame->m_prepareThreadId.store(::GetCurrentThreadId());
         bool ok = c->frame->m_luaPtr->CallStrictStatusFunction(c->funcName);
+        c->frame->m_prepareThreadId.store(0);
         if (SUCCEEDED(hr)) {
             ::CoUninitialize();
         }
@@ -499,24 +499,19 @@ void CMainFrame::DrainCompletedWorkers()
             progress = true;
             JoinAndCloseThread(m_hPrepareThread);
             m_bLuaBusyOnWorker.store(false);
-            std::vector<InstallXpress_UnzipJob> pendingJobs;
-            bool hasPending = false;
-            {
-                std::lock_guard<std::mutex> lock(m_pendingUnzipMutex);
-                hasPending = m_hasPendingUnzip;
-                if (hasPending) {
-                    pendingJobs.swap(m_pendingUnzipJobs);
-                    m_hasPendingUnzip = false;
-                }
-            }
-            auto decision = installxpress::DecideAfterPrepare(
-                prepOk, hasPending && !pendingJobs.empty(), m_bClosePending);
+            // Whatever FilePathUnzip form PrepareInstall used, its request waited here and starts
+            // now, on the UI thread, with the Lua state free again.
+            installxpress::UnzipRequest pending;
+            bool hasPending = m_pendingUnzip.Take(pending);
+            auto decision = installxpress::DecideAfterPrepare(prepOk, hasPending, m_bClosePending);
             if (decision.action == installxpress::PrepareNextAction::StartUnzip) {
-                if (UnzipFileAsync(pendingJobs) < 0) {
+                bool started = installxpress::StartUnzipRequest(pending, m_bUnzipRunning,
+                    [this](const installxpress::UnzipRequest& request) { return LaunchUnzipThread(request); });
+                if (!started) {
                     StartAsyncAbortCleanup("starting extraction", true);
                 }
             } else {
-                if (prepOk && !m_bClosePending && (!hasPending || pendingJobs.empty())) {
+                if (prepOk && !m_bClosePending && !hasPending) {
                     APPLOG(Log::LOG_ERROR)("PrepareInstall returned true without queuing unzip jobs\n");
                 }
                 StartAsyncAbortCleanup(decision.abortStage.c_str(), decision.markFailed);
@@ -683,80 +678,147 @@ void CMainFrame::_OnSelChanged(TNotifyUI &msg)
     }
 }
 
+// A FilePathUnzip(resourceID, dir[, notifyID]) extraction, run by InstallThread.
 struct InstallXpress_Unzip_Context_t
 {
-    std::vector<UINT> nResourceIDs;
-    std::vector<std::wstring> skipPrefixes;
-	int nResourceID;
-    std::wstring strZipFile;
+    UINT nResourceID = 0;
     std::wstring strUnzipDir;
-    int nNotifyID;
-	HWND GetHWND() { return _sglMainFrame->GetHWND(); }
-	void InstallZip() {
-        if (!nResourceIDs.empty())
-            _sglMainFrame->InstallZip(nResourceIDs, strUnzipDir, skipPrefixes);
-        else if (nResourceID)
-            _sglMainFrame->InstallZip(nResourceID, strUnzipDir, nNotifyID);
-        else {
-            //@todo
-            //_sglMainFrame->InstallZip(strZipFile, strUnzipDir, nNotifyID);
-        }
-    }
+    int nNotifyID = 0;
 };
 
 unsigned int _stdcall CMainFrame::InstallThread(void* param)
 {
-    InstallXpress_Unzip_Context_t* pThis = (InstallXpress_Unzip_Context_t*)param;
-	if (NULL != pThis) {
-		SetTimer(pThis->GetHWND(), WMEXPROCESS_TIMER, 1600, NULL);
-		pThis->InstallZip();
-		::KillTimer(pThis->GetHWND(), WMEXPROCESS_TIMER);
-	}
-	return 0;
+    std::unique_ptr<InstallXpress_Unzip_Context_t> ctx(static_cast<InstallXpress_Unzip_Context_t*>(param));
+    CMainFrame* frame = _sglMainFrame;
+    if (ctx && frame) {
+        // InstallZip reports completion on every path, so the UI thread joins this thread.
+        frame->InstallZip(ctx->nResourceID, ctx->strUnzipDir, ctx->nNotifyID);
+    }
+    return 0;
+}
+
+void CMainFrame::PublishUnzipDone(bool ok, int notifyId)
+{
+    HWND hWnd = this->GetHWND();
+    m_asyncState.PublishUnzipDone(ok, notifyId, [hWnd, ok, notifyId]() {
+        return ::PostMessage(hWnd, WM_INSTALLPROGRES_MSG, ok ? (WPARAM)notifyId : 0, ok ? (LPARAM)-1 : (LPARAM)-2) != FALSE;
+    });
+}
+
+// Every FilePathUnzip form ends here. On the UI thread the extraction starts now; on the
+// PrepareInstall worker it waits in m_pendingUnzip until the worker returns (DrainCompletedWorkers);
+// from any other thread, while another extraction is queued or running, or for an archive file
+// (not implemented), it is refused and nothing is started or recorded.
+int CMainFrame::SubmitUnzipRequest(const installxpress::UnzipRequest& request)
+{
+    installxpress::UnzipCaller caller;
+    caller.onUiThread = IsOnUiThread();
+    caller.onPrepareWorker = !caller.onUiThread && m_prepareThreadId.load() == ::GetCurrentThreadId();
+    caller.extractionThreadOpen = caller.onUiThread && m_hUnzipThread != NULL;
+    installxpress::UnzipSubmitResult result = installxpress::SubmitUnzipRequest(
+        request, caller, m_pendingUnzip, m_bUnzipRunning,
+        [this](const installxpress::UnzipRequest& r) { return LaunchUnzipThread(r); });
+    switch (result) {
+    case installxpress::UnzipSubmitResult::Started:
+        return 0;
+    case installxpress::UnzipSubmitResult::Queued:
+        APPLOG(Log::LOG_TRACE)("UnzipFileAsync: queued until PrepareInstall returns\n");
+        return 0;
+    default:
+        if (!request.archiveFile) {
+            APPLOG(Log::LOG_ERROR)("UnzipFileAsync: request refused (%s thread, extraction %s)\n",
+                caller.onUiThread ? "UI" : (caller.onPrepareWorker ? "PrepareInstall" : "other"),
+                (m_bUnzipRunning.load() || m_pendingUnzip.HasPending()) ? "busy" : "idle");
+        }
+        return -1;
+    }
+}
+
+// UI thread, with m_bUnzipRunning already set (StartUnzipRequest): creates the extraction thread
+// for a supported request. False, with nothing started, when a resource is missing or the thread
+// cannot be created.
+bool CMainFrame::LaunchUnzipThread(const installxpress::UnzipRequest& request)
+{
+    if (request.singleResource) {
+        const InstallXpress_UnzipJob& job = request.jobs.front();
+        if (0 == FindResource(m_PaintManager.GetResourceDll(), MAKEINTRESOURCE(job.resourceID), _T("INSTALLSOFT")))
+            return false;
+        InstallXpress_Unzip_Context_t* ctx(new InstallXpress_Unzip_Context_t{});
+        ctx->nResourceID = job.resourceID;
+        ctx->strUnzipDir = job.unzipDir;
+        ctx->nNotifyID = request.notifyId;
+
+        m_progressQueue.Reset();
+        HANDLE h = (HANDLE)_beginthreadex(NULL, 0, &CMainFrame::InstallThread, ctx, 0, NULL);
+        if (h == NULL) {
+            delete ctx;
+            return false;
+        }
+        m_hUnzipThread = h;
+        UpdateWorkerPollTimer();
+        return true;
+    }
+
+    // Pre-load all resources on the main thread (thread-safe access to m_resHandlerMap)
+    std::vector<ResourceHandler*> resources;
+    resources.reserve(request.jobs.size());
+    for (const InstallXpress_UnzipJob& job : request.jobs) {
+        ResourceHandler* r = LoadResourceFile(job.resourceID, _T("INSTALLSOFT"));
+        if (r == nullptr) {
+            APPLOG(Log::LOG_ERROR)("UnzipFileAsync: resource %u not found\n", job.resourceID);
+            return false;
+        }
+        resources.push_back(r);
+    }
+
+    // Dispatch to parallel extractor via a single coordinating thread
+    struct CoordCtx {
+        CMainFrame* frame;
+        std::vector<ResourceHandler*> resources;
+        std::vector<InstallXpress_UnzipJob> jobs;
+    };
+    auto* coord = new CoordCtx{ this, resources, request.jobs };
+
+    m_progressQueue.Reset();
+    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
+        auto* c = static_cast<CoordCtx*>(p);
+        c->frame->InstallZipParallel(c->resources, c->jobs);
+        delete c;
+        return 0;
+    }, coord, 0, NULL);
+    if (h == NULL) {
+        delete coord;
+        return false;
+    }
+    m_hUnzipThread = h;
+    UpdateWorkerPollTimer();
+    return true;
 }
 
 int  CMainFrame::UnzipFileAsync(unsigned resourceId, const std::wstring& strUnzipDir, int nNotifyID)
 {
 	if (0 == FindResource(m_PaintManager.GetResourceDll(), MAKEINTRESOURCE(resourceId), _T("INSTALLSOFT")))
 		return -1;
-	InstallXpress_Unzip_Context_t* ctx(new InstallXpress_Unzip_Context_t{});
-	ctx->nResourceID = resourceId;
-	ctx->strUnzipDir = strUnzipDir;
-	ctx->nNotifyID = nNotifyID;
-
-	m_progressQueue.Reset();
-	m_bUnzipRunning.store(true);
-	HANDLE h = (HANDLE)_beginthreadex(NULL, 0, &CMainFrame::InstallThread, ctx, 0, NULL);
-	if (h == NULL) {
-		delete ctx;
-		m_bUnzipRunning.store(false);
-		return -1;
-	}
-	m_hUnzipThread = h;
-	UpdateWorkerPollTimer();
-	return 0;
+    installxpress::UnzipRequest request;
+    InstallXpress_UnzipJob job;
+    job.resourceID = resourceId;
+    job.unzipDir = strUnzipDir;
+    request.jobs.push_back(job);
+    request.singleResource = true;
+    request.notifyId = nNotifyID;
+    return SubmitUnzipRequest(request);
 }
 
+// Extracting an archive file has no implementation: refused before any flag is set or thread
+// started, so the window can still close.
 int CMainFrame::UnzipFileAsync(const std::wstring& strZipFile, const std::wstring& strUnzipDir, int nNotifyID)
 {
-    if (!PathFileExists(strZipFile.c_str()))
-        return -1;
-	InstallXpress_Unzip_Context_t* ctx(new InstallXpress_Unzip_Context_t{});
-    ctx->strZipFile = strZipFile;
-    ctx->strUnzipDir = strUnzipDir;
-    ctx->nNotifyID = nNotifyID;
-
-    m_progressQueue.Reset();
-    m_bUnzipRunning.store(true);
-    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, &CMainFrame::InstallThread, ctx, 0, NULL);
-    if (h == NULL) {
-        delete ctx;
-        m_bUnzipRunning.store(false);
-        return -1;
-    }
-    m_hUnzipThread = h;
-    UpdateWorkerPollTimer();
-	return 0;
+    installxpress::UnzipRequest request;
+    request.archiveFile = true;
+    request.notifyId = nNotifyID;
+    APPLOG(Log::LOG_ERROR)("UnzipFileAsync: extracting archive file %s to %s is not supported\n",
+        UnicodeToUtf8(strZipFile).c_str(), UnicodeToUtf8(strUnzipDir).c_str());
+    return SubmitUnzipRequest(request);
 }
 
 int CMainFrame::UnzipFileAsync(const std::vector<UINT>& resourceIDs, const std::wstring& strUnzipDir, const std::vector<std::wstring>& skipPrefixes)
@@ -779,53 +841,9 @@ int CMainFrame::UnzipFileAsync(const std::vector<InstallXpress_UnzipJob>& jobs)
         APPLOG(Log::LOG_ERROR)("UnzipFileAsync: empty unzip job list\n");
         return -1;
     }
-
-    // When invoked from the async prepare worker thread, queue the unzip jobs so extraction starts
-    // on the UI thread immediately after the prepare Lua function exits (preventing concurrent
-    // access to lua_State between PrepareInstall and OnUnzipProgress).
-    if (!IsOnUiThread()) {
-        std::lock_guard<std::mutex> lock(m_pendingUnzipMutex);
-        m_pendingUnzipJobs = jobs;
-        m_hasPendingUnzip = true;
-        return 0;
-    }
-
-    // Pre-load all resources on the main thread (thread-safe access to m_resHandlerMap)
-    std::vector<ResourceHandler*> resources;
-    resources.reserve(jobs.size());
-    for (const InstallXpress_UnzipJob& job : jobs) {
-        ResourceHandler* r = LoadResourceFile(job.resourceID, _T("INSTALLSOFT"));
-        if (r == nullptr) {
-            APPLOG(Log::LOG_ERROR)("UnzipFileAsync: resource %u not found\n", job.resourceID);
-            return -1;
-        }
-        resources.push_back(r);
-    }
-
-    // Dispatch to parallel extractor via a single coordinating thread
-    struct CoordCtx {
-        CMainFrame* frame;
-        std::vector<ResourceHandler*> resources;
-        std::vector<InstallXpress_UnzipJob> jobs;
-    };
-    auto* coord = new CoordCtx{ this, resources, jobs };
-
-    m_progressQueue.Reset();
-    m_bUnzipRunning.store(true);
-    HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
-        auto* c = static_cast<CoordCtx*>(p);
-        c->frame->InstallZipParallel(c->resources, c->jobs);
-        delete c;
-        return 0;
-    }, coord, 0, NULL);
-    if (h == NULL) {
-        delete coord;
-        m_bUnzipRunning.store(false);
-        return -1;
-    }
-    m_hUnzipThread = h;
-    UpdateWorkerPollTimer();
-    return 0;
+    installxpress::UnzipRequest request;
+    request.jobs = jobs;
+    return SubmitUnzipRequest(request);
 }
 
 void CMainFrame::InstallZip(const std::vector<UINT>& resourceIDs, const std::wstring& strUnzipDir, const std::vector<std::wstring>& skipPrefixes)
@@ -925,22 +943,15 @@ void CMainFrame::InstallZipParallel(
     const std::vector<ResourceHandler*>& resources,
     const std::vector<InstallXpress_UnzipJob>& jobs)
 {
-    if (resources.empty()) return;
-    if (resources.size() != jobs.size()) return;
+    if (resources.empty() || resources.size() != jobs.size()) {
+        APPLOG(Log::LOG_ERROR)("InstallZipParallel: %u resources for %u jobs\n", (unsigned)resources.size(), (unsigned)jobs.size());
+        PublishUnzipDone(false, 0);
+        return;
+    }
 
     // Always use the last resource ID from the original list as the completion notifyID
     // so Lua's OnUnzipProgress receives a deterministic value regardless of thread ordering.
     const UINT completionNotifyID = jobs.back().resourceID;
-
-    struct WorkerCtx {
-        ResourceHandler* resource;
-        UINT resourceID;
-        std::wstring unzipDir;
-        std::vector<std::wstring> skipPrefixes;
-        HWND hWnd;
-        std::atomic<bool>* anyFailed;
-        HANDLE slots;
-    };
 
     // At most kMaxParallelUnzip archives extract at once. SzArEx_Extract keeps a whole solid
     // block of its archive in memory (up to the packer's -ms=64m) besides the LZMA2 dictionary,
@@ -949,66 +960,39 @@ void CMainFrame::InstallZipParallel(
     // a script that lists the biggest archive first keeps it from being the last to finish.
     // Without a semaphore (CreateSemaphore failed) all archives extract at once, as before.
     const LONG kMaxParallelUnzip = 3;
-    HANDLE slots = CreateSemaphoreW(NULL, kMaxParallelUnzip, kMaxParallelUnzip, NULL);
 
-    std::atomic<bool> anyFailed(false);
-    std::vector<HANDLE> threads;
-    threads.reserve(resources.size());
-
-    for (int i = 0; i < (int)resources.size(); ++i) {
-        auto* ctx = new WorkerCtx{
-            resources[i],
-            jobs[i].resourceID,
-            jobs[i].unzipDir,
-            jobs[i].skipPrefixes,
-            this->GetHWND(),
-            &anyFailed,
-            slots
-        };
-
-        HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
-            auto* c = static_cast<WorkerCtx*>(p);
-            if (c->slots) WaitForSingleObject(c->slots, INFINITE);
+    // What the workers read lives on the heap, shared with each of them, and RunParallelWorkers
+    // returns only once every worker has finished, even when waiting on a thread handle fails.
+    struct ParallelUnzipInput {
+        std::vector<ResourceHandler*> resources;
+        std::vector<InstallXpress_UnzipJob> jobs;
+        HWND hWnd;
+    };
+    auto input = std::make_shared<const ParallelUnzipInput>(ParallelUnzipInput{ resources, jobs, this->GetHWND() });
+    installxpress::ParallelRunResult run = installxpress::RunParallelWorkers(jobs.size(), kMaxParallelUnzip,
+        [input](size_t index) -> bool {
+            const InstallXpress_UnzipJob& job = input->jobs[index];
             CUnZip7z unzip;
             int ret = unzip.unzip_7z_file(
-                c->resource, c->unzipDir,
-                c->hWnd, WM_INSTALLPROGRES_MSG,
-                (int)c->resourceID, c->skipPrefixes);
-            if (c->slots) ReleaseSemaphore(c->slots, 1, NULL);
-
+                input->resources[index], job.unzipDir,
+                input->hWnd, WM_INSTALLPROGRES_MSG,
+                job.resourceID, job.skipPrefixes);
             if (ret != 0) {
-                APPLOG(Log::LOG_ERROR)("InstallZipParallel: extraction failed for resource %u (ret=%d)\n", c->resourceID, ret);
-                c->anyFailed->store(true);
+                APPLOG(Log::LOG_ERROR)("InstallZipParallel: extraction failed for resource %u (ret=%d)\n", job.resourceID, ret);
+                return false;
             }
-            delete c;
-            return 0u;
-        }, ctx, 0, NULL);
-
-        if (h == NULL) {
-            APPLOG(Log::LOG_ERROR)("InstallZipParallel: _beginthreadex failed for resource %u\n", jobs[i].resourceID);
-            anyFailed.store(true);
-            delete ctx;
-        } else {
-            threads.push_back(h);
-        }
+            return true;
+        });
+    if (run.startFailures > 0) {
+        APPLOG(Log::LOG_ERROR)("InstallZipParallel: %u extraction threads could not be created\n", (unsigned)run.startFailures);
+    }
+    if (run.threadWaitFailed) {
+        APPLOG(Log::LOG_ERROR)("InstallZipParallel: waiting on an extraction thread failed; waited for every worker to finish\n");
     }
 
-    if (!threads.empty()) {
-        if (!installxpress::WaitAllHandles(threads)) {
-            APPLOG(Log::LOG_ERROR)("InstallZipParallel: WaitAllHandles failed\n");
-            anyFailed.store(true);
-        }
-        for (HANDLE h : threads) CloseHandle(h);
-    }
-    if (slots) CloseHandle(slots);
-
-    // Publish completion ONLY after every worker thread has exited and been closed, so the UI
-    // thread joining m_hUnzipThread guarantees zero lingering extraction threads.
-    bool ok = !anyFailed.load();
-    HWND hWnd = this->GetHWND();
-    m_asyncState.PublishUnzipDone(ok, (int)completionNotifyID, [hWnd, ok, completionNotifyID]() {
-        return ::PostMessage(hWnd, WM_INSTALLPROGRES_MSG, ok ? (WPARAM)completionNotifyID : 0, ok ? (LPARAM)-1 : (LPARAM)-2) != FALSE;
-    });
+    // Publish completion ONLY after every worker has finished, so the UI thread joining
+    // m_hUnzipThread guarantees zero lingering extraction work.
+    PublishUnzipDone(run.ok, (int)completionNotifyID);
 }
 
 void CMainFrame::SplitStringW(const WCHAR *pSrc, WCHAR chMark, std::vector<std::wstring> &vecStrings, BOOL bOnce)

@@ -44,6 +44,8 @@ local _strResourceCN = {
 	SERVICE_STOP_FAILED = "无法停止需要暂停的服务 %s，请先手动停止该服务后重试",
 	SERVICE_RESTART_FAILED = "已暂停的服务 %s 未能恢复运行，请手动启动该服务",
 	SERVICE_IDENTITY_CHANGED = "服务 %s 的可执行路径已变更（%s），出于安全原因未自动重启，请人工核查",
+	SERVICE_QUERY_FAILED = "无法查询服务 %s 的状态（错误 %s），不能确认它已停止或已恢复运行，请检查该服务",
+	SERVICE_STOP_UNCONFIRMED = "已请求停止的服务 %s 仍未停止，暂无法恢复运行，请待其停止后手动启动该服务",
 	LICENSE_RES = RES.LICENSE,
 	KEELHOST_CONFIG_FAILED = "无法生成 KeelHost 配置文件: ",
 	KEELHOST_STALE_FAILED = "无法删除旧版本留下的宿主文件: ",
@@ -94,6 +96,8 @@ local _strResourceEN = {
 	SERVICE_STOP_FAILED = "Failed to stop service %s before upgrading shared files; please stop it manually and retry",
 	SERVICE_RESTART_FAILED = "Paused service %s failed to restart; please start it manually",
 	SERVICE_IDENTITY_CHANGED = "Service %s executable path changed (%s); skipped automatic restart for safety, please verify manually",
+	SERVICE_QUERY_FAILED = "Cannot query the state of service %s (error %s), so it cannot be confirmed stopped or restarted; please check the service",
+	SERVICE_STOP_UNCONFIRMED = "Service %s was asked to stop but has not stopped yet, so it cannot be restarted now; start it manually once it has stopped",
 	LICENSE_RES = RES.LICENSE_EN,
 	KEELHOST_CONFIG_FAILED = "Failed to create the KeelHost config: ",
 	KEELHOST_STALE_FAILED = "Failed to delete a host file left by an earlier version: ",
@@ -988,24 +992,36 @@ end
 ----------------------------------------------------------------------------------------------------
 -- Services and processes of the components
 
--- Windows services the install_*.bat of a component registers, and the process to make sure of.
--- python: the component's launchers that load python3.dll from the shared WinPy313 and so hold its
--- files open; servicePython: the service process is one of them.
+-- Windows services the install_*.bat of a component registers, and the processes to make sure of.
+-- exe: the service's own process; python: the component's launchers that load python3.dll from the
+-- shared WinPy313 and so hold its files open; servicePython: the service process is one of them.
+-- Both are paths under the install root: a process is only ever stopped by its full path, never by
+-- its bare image name, which would also stop another installation's copy of it.
 local SERVICES = {
     ["DataService.Svr"] = {name = "TaiJiDataSvc", dir = "TaiJiDataSvc",
                            install = "TaiJiDataSvc\\install_TaiJiDataSvc.bat"},
-    ["DataService.Client"] = {name = "TaiJiDataCollector", exe = "DataCollector.exe",
+    ["DataService.Client"] = {name = "TaiJiDataCollector", exe = "TaiJiDataClient\\DataCollector.exe",
                               dir = "TaiJiDataClient",
                               install = "TaiJiDataClient\\install_TaijiDataCollector.bat",
-                              python = {"DataCollector.exe", "DataViewer.exe", "tsdbAdmin.exe"}, servicePython = true},
-    ["TaijiSim.PYSim"] = {name = "TaiJiOPCSim", exe = "taiji-opcsim-server.exe",
+                              python = {"TaiJiDataClient\\DataCollector.exe", "TaiJiDataClient\\DataViewer.exe",
+                                        "TaiJiDataClient\\tsdbAdmin.exe"},
+                              servicePython = true},
+    ["TaijiSim.PYSim"] = {name = "TaiJiOPCSim", exe = "TaiJiPYSim\\opcserver_win_i386\\taiji-opcsim-server.exe",
                           dir = "TaiJiPYSim",
-                          install = "TaiJiPYSim\\install_taijiopcsim.bat", python = {"pySim.exe"}},
+                          install = "TaiJiPYSim\\install_taijiopcsim.bat", python = {"TaiJiPYSim\\pySim.exe"}},
 }
 
 local _hostServiceName = nil     -- "KeelHost" on fresh installs, "HostVM" on legacy sites
-local _pausedServices = {}       -- ordered list of {name, exe, expectedDirs, useHostExe, prevState}
+-- The services this setup paused, in that order: {name, exe, expectedDirs, useHostExe, prevState,
+-- stopConfirmed}. An entry is recorded BEFORE its stop is requested, so a service whose stop only
+-- completes after StopSelectedComponents gave up waiting is still checked, and started again, by
+-- RestorePausedServices on every exit path.
+local _pausedServices = {}
 local _postSetupRestoreDone = false
+
+local SERVICE_POLLS, SERVICE_POLL_MS = 20, 500
+local STOPPING = {stop_pending = true}
+local STARTING = {start_pending = true, continue_pending = true}
 
 local function IsUnderAnyDir(path, dirs)
     if path == nil or dirs == nil then return false end
@@ -1017,25 +1033,75 @@ local function IsUnderAnyDir(path, dirs)
     return false
 end
 
--- Whether a service is running (or on its way there). A pause for an upgrade of files it loads
--- restores exactly this: a service an administrator stopped stays stopped.
-local function ServiceRunning(name)
-    local state = installx.ServiceState(name)
-    return state == "running" or state == "start_pending" or state == "continue_pending"
+-- installx.ServiceState: the state's name; nil when there is no such service; "unknown" and a
+-- Win32 error when the service control manager cannot tell, which is neither stopped nor absent.
+local function QueryServiceState(name)
+    local state, err = installx.ServiceState(name)
+    return state, err
 end
 
--- Waits for a stopped service to reach the terminal "stopped" (or absent) state.
-local function WaitServiceStopped(name)
-    local state = installx.ServiceState(name)
+local function DescribeServiceState(state, err)
+    if state == "unknown" then
+        return "unknown, error " .. tostring(err)
+    end
+    return tostring(state)
+end
+
+-- Running, or on its way there. A pause for an upgrade of files a service loads restores exactly
+-- this: a service an administrator stopped stays stopped.
+local function IsRunningState(state)
+    return state == "running" or STARTING[state] == true
+end
+
+-- Reads the state again while it is one of `pending`, at most SERVICE_POLLS more times.
+local function PollServiceState(name, pending)
+    local state, err = QueryServiceState(name)
     local polls = 0
-    while state == "stop_pending" and polls < 20 do
+    while pending[state] and polls < SERVICE_POLLS do
         polls = polls + 1
         if installx.Sleep then
-            installx.Sleep(500)
+            installx.Sleep(SERVICE_POLL_MS)
         end
-        state = installx.ServiceState(name)
+        state, err = QueryServiceState(name)
     end
-    return state == nil or state == "stopped"
+    return state, err
+end
+
+-- Waits for a service asked to stop to reach "stopped"; one that no longer exists holds no file
+-- either. A state that cannot be read never counts as stopped. Returns stopped, state, err.
+local function WaitServiceStopped(name)
+    local state, err = PollServiceState(name, STOPPING)
+    return state == nil or state == "stopped", state, err
+end
+
+-- The state of a service StopSelectedComponents may pause: true and the state, or false and the
+-- message when the service control manager cannot tell (setup stops rather than guess).
+local function ReadPausableServiceState(name)
+    local state, err = QueryServiceState(name)
+    if state == "unknown" then
+        local msg = string.format(_strResource.SERVICE_QUERY_FAILED, name, tostring(err))
+        installx.LogPrint("ERROR: " .. msg)
+        return false, msg
+    end
+    return true, state
+end
+
+-- Pauses the running service of `entry`: records it, has `stop` request the stop (and end the
+-- service's own process at its path), then waits for "stopped". Returns true once confirmed;
+-- otherwise false and the message, the entry staying recorded, unconfirmed, for
+-- RestorePausedServices to read again and start once the stop has completed.
+local function PauseService(entry, stop)
+    entry.stopConfirmed = false
+    table.insert(_pausedServices, entry)
+    stop()
+    local stopped, state, err = WaitServiceStopped(entry.name)
+    if not stopped then
+        local msg = string.format(_strResource.SERVICE_STOP_FAILED, entry.name)
+        installx.LogPrint("ERROR: " .. msg .. " (state=" .. DescribeServiceState(state, err) .. ")")
+        return false, msg
+    end
+    entry.stopConfirmed = true
+    return true
 end
 
 local function VerifyPausedServiceIdentity(entry)
@@ -1058,13 +1124,18 @@ local function KeelHost(args)
     installx.ProcessExecute("\"" .. _dirCompany .. "\\KeelHost\\KeelHost.exe\" " .. args)
 end
 
+-- Stops the processes running the executable at `path`, and only those: never one of the same
+-- name started from another directory.
 local function StopProcessAtPath(path)
-    if installx.ProcessStopAtPath then
-        installx.ProcessStopAtPath(path)
-    else
-        local exe = tostring(path):match("([^\\]+)$")
-        if exe then installx.ProcessKill(exe) end
+    if not installx.ProcessStopAtPath then
+        installx.LogPrint("WARNING: ProcessStopAtPath unavailable, not stopping " .. tostring(path))
+        return false
     end
+    local stopped, err = installx.ProcessStopAtPath(path)
+    if not stopped then
+        installx.LogPrint("WARNING: cannot stop " .. tostring(path) .. " (error " .. tostring(err) .. ")")
+    end
+    return stopped, err
 end
 
 -- Stops the owned host service (either "KeelHost" or legacy "HostVM") using its registered
@@ -1079,8 +1150,12 @@ local function StopOwnedHostService(svcName)
             installx.ProcessExecute("\"" .. regExe .. "\" --stop " .. svcName)
         end
         installx.ProcessExecute("\"" .. regExe .. "\" service stop " .. svcName)
-    elseif ServiceRunning(svcName) then
-        installx.ProcessExecute("net.exe stop " .. svcName, true, 60)
+    else
+        -- A state that cannot be read may be running: asking a stopped service to stop is harmless.
+        local state = QueryServiceState(svcName)
+        if state ~= nil and state ~= "stopped" then
+            installx.ProcessExecute("net.exe stop " .. svcName, true, 60)
+        end
     end
     return regExe
 end
@@ -1088,10 +1163,19 @@ end
 -- Stops what holds files of the selected components open. Nothing of a component that is not
 -- selected is stopped, except what loads the WinPy313 or identification files being replaced:
 -- KeelHost (or legacy HostVM), coexisting HostVM5, and the data collector's / pySim's Python
--- launchers. Every paused service is verified stopped BEFORE being added to _pausedServices, and
--- RestorePausedServices() restores them on every exit path. Returns (true) or (false, errMsg).
+-- launchers. A service registered to another directory is left alone, and so are its processes.
+-- Every running service paused here is recorded BEFORE its stop is requested, and
+-- RestorePausedServices() restores it on every exit path, including one whose stop completes
+-- late. A service whose state cannot be read stops the setup. Returns true or false, errMsg.
 function StopSelectedComponents()
     _hostServiceName = ActiveHostServiceName()
+    if #_pausedServices > 0 then
+        -- Left by an earlier attempt: never start over services still waiting to be restored.
+        local restored, restoreErr = RestorePausedServices()
+        if not restored then
+            return false, restoreErr
+        end
+    end
     _pausedServices = {}
     if ComponentSelected("TaijiMPC.TaijiMPC6") then
         installx.LogPrint("Stop TaiJiMPC6 client: " .. _dirExeFullPath)
@@ -1110,34 +1194,36 @@ function StopSelectedComponents()
         -- Read before stopping: only a host service that was running is stopped and restored.
         if ServiceBelongsToInstallRoot(_hostServiceName) then
             local hostExe = ServiceExecutable(_hostServiceName)
-            if ServiceRunning(_hostServiceName) then
-                local prevState = installx.ServiceState(_hostServiceName)
+            local readable, prevState = ReadPausableServiceState(_hostServiceName)
+            if not readable then
+                return false, prevState
+            end
+            if IsRunningState(prevState) then
                 local expectedDirs = (_hostServiceName:lower() == LEGACY_HOSTVM_SERVICE:lower())
                     and {_dirCompany .. "\\HostVM", _dirCompany .. "\\KeelHost"}
                     or {_dirCompany .. "\\KeelHost"}
-                local stoppedExe = StopOwnedHostService(_hostServiceName) or hostExe
-                if stoppedExe then
-                    StopProcessAtPath(stoppedExe)
-                end
-                if not WaitServiceStopped(_hostServiceName) then
-                    local msg = string.format(_strResource.SERVICE_STOP_FAILED, _hostServiceName)
-                    installx.LogPrint("ERROR: " .. msg .. " (state=" .. tostring(installx.ServiceState(_hostServiceName)) .. ")")
-                    return false, msg
-                end
-                table.insert(_pausedServices, {
+                local paused, pauseErr = PauseService({
                     name = _hostServiceName,
-                    exe = stoppedExe,
+                    exe = hostExe,
                     expectedDirs = expectedDirs,
                     useHostExe = true,
                     prevState = prevState,
-                })
+                }, function()
+                    local stoppedExe = StopOwnedHostService(_hostServiceName) or hostExe
+                    if stoppedExe then
+                        StopProcessAtPath(stoppedExe)
+                    end
+                end)
+                if not paused then
+                    return false, pauseErr
+                end
             elseif hostExe then
                 StopProcessAtPath(hostExe)
             end
         end
     end
     if ComponentSelected("Common.Ident") then
-        installx.ProcessKill("TaijiIdent32.exe")
+        StopProcessAtPath(_dirCompany .. "\\Common\\Ident32\\TaijiIdent32.exe")
     end
 
     local pythonChanges = ComponentSelected("Common.WinPy313")
@@ -1147,23 +1233,27 @@ function StopSelectedComponents()
     -- path (success, prepare/unzip/postsetup failure, or cancel) without modifying its config.
     if pythonChanges and _installed["Common.WinPy313"] then
         local hostvm5Exe = ServiceExecutable("HostVM5")
-        if hostvm5Exe ~= nil and IsUnderDir(hostvm5Exe, _dirCompany .. "\\HostVM5") and ServiceRunning("HostVM5") then
-            local prevState = installx.ServiceState("HostVM5")
-            installx.LogPrint("Pause coexisting HostVM5 service (state=" .. tostring(prevState) .. ") during WinPy313 upgrade ...")
-            installx.ProcessExecute("net.exe stop HostVM5", true, 60)
-            StopProcessAtPath(hostvm5Exe)
-            if not WaitServiceStopped("HostVM5") then
-                local msg = string.format(_strResource.SERVICE_STOP_FAILED, "HostVM5")
-                installx.LogPrint("ERROR: " .. msg .. " (state=" .. tostring(installx.ServiceState("HostVM5")) .. ")")
-                return false, msg
+        if hostvm5Exe ~= nil and IsUnderDir(hostvm5Exe, _dirCompany .. "\\HostVM5") then
+            local readable, prevState = ReadPausableServiceState("HostVM5")
+            if not readable then
+                return false, prevState
             end
-            table.insert(_pausedServices, {
-                name = "HostVM5",
-                exe = hostvm5Exe,
-                expectedDirs = {_dirCompany .. "\\HostVM5"},
-                useHostExe = false,
-                prevState = prevState,
-            })
+            if IsRunningState(prevState) then
+                installx.LogPrint("Pause coexisting HostVM5 service (state=" .. tostring(prevState) .. ") during WinPy313 upgrade ...")
+                local paused, pauseErr = PauseService({
+                    name = "HostVM5",
+                    exe = hostvm5Exe,
+                    expectedDirs = {_dirCompany .. "\\HostVM5"},
+                    useHostExe = false,
+                    prevState = prevState,
+                }, function()
+                    installx.ProcessExecute("net.exe stop HostVM5", true, 60)
+                    StopProcessAtPath(hostvm5Exe)
+                end)
+                if not paused then
+                    return false, pauseErr
+                end
+            end
         end
     end
     for _, item in ipairs(_order) do
@@ -1172,37 +1262,43 @@ function StopSelectedComponents()
             local selected = ComponentSelected(item.key)
             -- Installed and not upgraded, but its Python launchers hold the WinPy313 being replaced.
             local paused = not selected and pythonChanges and _installed[item.key] and service.python ~= nil
-            if selected and ServiceExists(service.name) then
+            -- The service is this installation's when it runs from the component's directory here.
+            local serviceDir = _dirCompany .. "\\" .. service.dir
+            local svcExe = ServiceExecutable(service.name)
+            local owned = svcExe ~= nil and IsUnderDir(svcExe, serviceDir)
+            local exists = ServiceExists(service.name)
+            if (selected or (paused and service.servicePython)) and exists and not owned then
+                installx.LogPrint("Skip service " .. service.name .. " of another installation (" .. tostring(svcExe) .. ")")
+            elseif selected and exists then
                 installx.LogPrint("Stop service " .. service.name .. " ...")
                 installx.ProcessExecute("net.exe stop " .. service.name, true, 60)
-                if service.exe then installx.ProcessKill(service.exe) end
-            elseif paused and service.servicePython and ServiceRunning(service.name) then
-                local svcExe = ServiceExecutable(service.name)
-                local expectedDirs = {_dirCompany .. "\\" .. service.dir}
-                if svcExe == nil or not IsUnderAnyDir(svcExe, expectedDirs) then
-                    installx.LogPrint("Skip pausing unowned service " .. service.name .. " (" .. tostring(svcExe) .. ")")
-                else
-                    local prevState = installx.ServiceState(service.name)
+                if service.exe then StopProcessAtPath(_dirCompany .. "\\" .. service.exe) end
+            elseif paused and service.servicePython and exists then
+                local readable, prevState = ReadPausableServiceState(service.name)
+                if not readable then
+                    return false, prevState
+                end
+                if IsRunningState(prevState) then
                     installx.LogPrint("Pause service " .. service.name .. " (state=" .. tostring(prevState) .. ") ...")
-                    installx.ProcessExecute("net.exe stop " .. service.name, true, 60)
-                    if service.exe then installx.ProcessKill(service.exe) end
-                    if not WaitServiceStopped(service.name) then
-                        local msg = string.format(_strResource.SERVICE_STOP_FAILED, service.name)
-                        installx.LogPrint("ERROR: " .. msg .. " (state=" .. tostring(installx.ServiceState(service.name)) .. ")")
-                        return false, msg
-                    end
-                    table.insert(_pausedServices, {
+                    local stopped, pauseErr = PauseService({
                         name = service.name,
                         exe = svcExe,
-                        expectedDirs = expectedDirs,
+                        expectedDirs = {serviceDir},
                         useHostExe = false,
                         prevState = prevState,
-                    })
+                    }, function()
+                        installx.ProcessExecute("net.exe stop " .. service.name, true, 60)
+                        if service.exe then StopProcessAtPath(_dirCompany .. "\\" .. service.exe) end
+                    end)
+                    if not stopped then
+                        return false, pauseErr
+                    end
                 end
             end
+            -- Only this installation's launchers, by their full paths.
             if selected or paused then
                 for _, exe in ipairs(service.python or {}) do
-                    installx.ProcessKill(exe)
+                    StopProcessAtPath(_dirCompany .. "\\" .. exe)
                 end
             end
         end
@@ -1210,12 +1306,16 @@ function StopSelectedComponents()
     return true
 end
 
--- Restores all services paused by StopSelectedComponents() (idempotent).
--- For every pending entry:
+-- Restores all services paused by StopSelectedComponents() (idempotent), whether or not their stop
+-- was confirmed. For every pending entry:
 --   1. Re-verifies executable path & install-root identity (refuses to start if tampered);
---   2. Starts via SCM (or owned host executable) and polls ServiceState until terminal state;
---   3. Removes the entry from _pausedServices ONLY when confirmed in "running" state (never
---      accepts "start_pending" or "continue_pending" as restored).
+--   2. Reads the state again, waiting while it is "stop_pending": a stop that completed late is
+--      restored like any other, and a service running again needs nothing;
+--   3. Starts a stopped one via SCM (or owned host executable) and polls ServiceState until a
+--      terminal state;
+--   4. Removes the entry from _pausedServices ONLY when confirmed in "running" state (never
+--      accepts "start_pending" or "continue_pending" as restored). One still stopping, one whose
+--      state cannot be read and one that does not start stay recorded, each with its error.
 -- Returns (true) when all paused services are confirmed running, or (false, errMsg) while
 -- keeping any failed entries in _pausedServices.
 function RestorePausedServices()
@@ -1225,39 +1325,42 @@ function RestorePausedServices()
     local remaining = {}
     local errs = {}
     for _, entry in ipairs(_pausedServices) do
+        local msg
         local idOk, curExe = VerifyPausedServiceIdentity(entry)
         if not idOk then
-            local msg = string.format(_strResource.SERVICE_IDENTITY_CHANGED, entry.name, tostring(curExe))
+            msg = string.format(_strResource.SERVICE_IDENTITY_CHANGED, entry.name, tostring(curExe))
             installx.LogPrint("ERROR: " .. msg)
+        else
+            local state, err = PollServiceState(entry.name, STOPPING)
+            if state == "stopped" then
+                if not entry.stopConfirmed then
+                    installx.LogPrint("Paused service " .. entry.name .. " stopped late")
+                    entry.stopConfirmed = true
+                end
+                installx.LogPrint("Restart paused service " .. entry.name .. " ...")
+                if entry.useHostExe and entry.exe and installx.FilePathExists(entry.exe) then
+                    installx.ProcessExecute("\"" .. entry.exe .. "\" service start " .. entry.name)
+                else
+                    installx.ProcessExecute("net.exe start " .. entry.name, true, 60)
+                end
+                state, err = PollServiceState(entry.name, STARTING)
+            elseif STARTING[state] then
+                state, err = PollServiceState(entry.name, STARTING)
+            end
+            if state == "stop_pending" then
+                msg = string.format(_strResource.SERVICE_STOP_UNCONFIRMED, entry.name)
+            elseif state == "unknown" then
+                msg = string.format(_strResource.SERVICE_QUERY_FAILED, entry.name, tostring(err))
+            elseif state ~= "running" then
+                msg = string.format(_strResource.SERVICE_RESTART_FAILED, entry.name)
+            end
+            if msg then
+                installx.LogPrint("ERROR: " .. msg .. " (state=" .. DescribeServiceState(state, err) .. ")")
+            end
+        end
+        if msg then
             table.insert(remaining, entry)
             table.insert(errs, msg)
-        else
-            local state = installx.ServiceState(entry.name)
-            if state ~= "running" then
-                if state ~= "start_pending" and state ~= "continue_pending" then
-                    installx.LogPrint("Restart paused service " .. entry.name .. " ...")
-                    if entry.useHostExe and entry.exe and installx.FilePathExists(entry.exe) then
-                        installx.ProcessExecute("\"" .. entry.exe .. "\" service start " .. entry.name)
-                    else
-                        installx.ProcessExecute("net.exe start " .. entry.name, true, 60)
-                    end
-                end
-                state = installx.ServiceState(entry.name)
-                local polls = 0
-                while (state == "start_pending" or state == "continue_pending") and polls < 20 do
-                    polls = polls + 1
-                    if installx.Sleep then
-                        installx.Sleep(500)
-                    end
-                    state = installx.ServiceState(entry.name)
-                end
-            end
-            if state ~= "running" then
-                local msg = string.format(_strResource.SERVICE_RESTART_FAILED, entry.name)
-                installx.LogPrint("ERROR: " .. msg .. " (state=" .. tostring(state) .. ")")
-                table.insert(remaining, entry)
-                table.insert(errs, msg)
-            end
         end
     end
     _pausedServices = remaining
@@ -1560,16 +1663,21 @@ function PrepareInstall()
         return false
     end
 
-    installx.DuiProgress("installprogress", 4, _strResource.STOPPING_SERVICES)
-    local stopOk, stopErr = StopSelectedComponents()
-    if not stopOk then
+    -- From here on a failure restores what StopSelectedComponents paused and says when it cannot.
+    local function FailPrepare(message)
         local restoredOk, restoreErr = RestorePausedServices()
-        local msg = tostring(stopErr)
-        if not restoredOk and restoreErr then
+        local msg = tostring(message)
+        if not restoredOk and restoreErr and restoreErr ~= msg then
             msg = msg .. _strResource.HINT_SEP .. restoreErr
         end
         FailSetup(msg)
         return false
+    end
+
+    installx.DuiProgress("installprogress", 4, _strResource.STOPPING_SERVICES)
+    local stopOk, stopErr = StopSelectedComponents()
+    if not stopOk then
+        return FailPrepare(stopErr)
     end
 
     local resourceIDs = {}
@@ -1585,15 +1693,11 @@ function PrepareInstall()
         end
     end
     if #resourceIDs == 0 then
-        RestorePausedServices()
-        FailSetup(_strResource.EXTRACT_START_FAILED)
-        return false
+        return FailPrepare(_strResource.EXTRACT_START_FAILED)
     end
     local unzipOk = installx.FilePathUnzip(resourceIDs, _dirCompany)
     if not unzipOk then
-        RestorePausedServices()
-        FailSetup(_strResource.EXTRACT_START_FAILED)
-        return false
+        return FailPrepare(_strResource.EXTRACT_START_FAILED)
     end
     return true
 end

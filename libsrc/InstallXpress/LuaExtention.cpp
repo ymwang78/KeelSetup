@@ -9,6 +9,7 @@
 #include "RegistryValue.h"
 #include "FileSecurity.h"
 #include "ProcessPath.h"
+#include "ServiceState.h"
 #include <ShlObj_core.h>
 #include <sstream>
 #include <iostream>
@@ -1028,9 +1029,16 @@ static int l_FilePathMakeDir(lua_State * L)
 
 }
 
+// FilePathUnzip(resourceIDs | jobs, dir[, skipPrefixes]) or FilePathUnzip(resourceID, dir[, notifyID]):
+// true when extraction started, or (called from the PrepareInstall worker) was queued to start
+// once that function returns. FilePathUnzip(path, dir) is not implemented and returns false.
 extern "C"
 static int l_FilePathUnzipAsync(lua_State * L)
 {
+    if (CMainFrame::GetInstance() == nullptr) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
     if (lua_istable(L, 1)) {
         std::vector<UINT> resourceIDs;
         std::vector<InstallXpress_UnzipJob> jobs;
@@ -1509,36 +1517,27 @@ static int l_Sleep(lua_State* L)
 
 // ServiceState(name): the current state of a Windows service, as "running", "stopped",
 // "start_pending", "stop_pending", "continue_pending", "pause_pending" or "paused"; nil when no
-// service has that name or it cannot be queried.
+// service has that name (ERROR_SERVICE_DOES_NOT_EXIST); "unknown" and the Win32 error when the
+// service control manager cannot tell (not reachable, access denied, a failed query), which a
+// caller must take neither for stopped nor for absent.
 extern "C"
 static int l_ServiceState(lua_State* L)
 {
     std::wstring name = Utf82Unicode(luaL_checkstring(L, 1));
-    const char* state = nullptr;
-    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (manager != NULL) {
-        SC_HANDLE service = OpenServiceW(manager, name.c_str(), SERVICE_QUERY_STATUS);
-        if (service != NULL) {
-            SERVICE_STATUS_PROCESS status{};
-            DWORD needed = 0;
-            if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (LPBYTE)&status, sizeof(status), &needed)) {
-                switch (status.dwCurrentState) {
-                case SERVICE_RUNNING: state = "running"; break;
-                case SERVICE_STOPPED: state = "stopped"; break;
-                case SERVICE_START_PENDING: state = "start_pending"; break;
-                case SERVICE_STOP_PENDING: state = "stop_pending"; break;
-                case SERVICE_CONTINUE_PENDING: state = "continue_pending"; break;
-                case SERVICE_PAUSE_PENDING: state = "pause_pending"; break;
-                case SERVICE_PAUSED: state = "paused"; break;
-                }
-            }
-            CloseServiceHandle(service);
-        }
-        CloseServiceHandle(manager);
+    ServiceStateResult result = queryServiceState(name);
+    switch (result.kind) {
+    case ServiceStateResult::Known:
+        lua_pushstring(L, result.state);
+        return 1;
+    case ServiceStateResult::Absent:
+        lua_pushnil(L);
+        return 1;
+    default:
+        APPLOG(LOG_ERROR)("ServiceState: %s cannot be queried (error %lu)\n", UnicodeToUtf8(name).c_str(), result.error);
+        lua_pushstring(L, "unknown");
+        lua_pushinteger(L, (lua_Integer)result.error);
+        return 2;
     }
-    if (state != nullptr) lua_pushstring(L, state);
-    else lua_pushnil(L);
-    return 1;
 }
 
 // SetupFailed(reason): setup cannot start or go on. Records the failure for the exit code,

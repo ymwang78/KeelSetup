@@ -1,12 +1,23 @@
 #pragma once
 
 #include <windows.h>
+#include <process.h>
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
+
+// One archive of a FilePathUnzip call: an INSTALLSOFT resource and the directory it extracts to.
+struct InstallXpress_UnzipJob
+{
+    UINT resourceID = 0;
+    std::wstring unzipDir;
+    std::vector<std::wstring> skipPrefixes;
+};
 
 namespace installxpress {
 
@@ -16,20 +27,298 @@ struct AbortResult {
     bool markFailed = false;
 };
 
+// Waits on one handle; tests substitute a function that fails.
+using HandleWaitFn = std::function<DWORD(HANDLE)>;
+
+inline DWORD WaitHandleInfinite(HANDLE handle) {
+    return ::WaitForSingleObject(handle, INFINITE);
+}
+
 // Waits for every handle in `handles` regardless of count (Windows WaitForMultipleObjects
-// silently fails when count > MAXIMUM_WAIT_OBJECTS == 64).
-inline bool WaitAllHandles(const std::vector<HANDLE>& handles) {
+// silently fails when count > MAXIMUM_WAIT_OBJECTS == 64). Returns false when any wait did not
+// end with the handle signaled; it still waits on all the others.
+inline bool WaitAllHandles(const std::vector<HANDLE>& handles, const HandleWaitFn& wait = WaitHandleInfinite) {
     bool allOk = true;
     for (HANDLE h : handles) {
         if (h == NULL || h == INVALID_HANDLE_VALUE) {
             continue;
         }
-        DWORD waitRes = ::WaitForSingleObject(h, INFINITE);
+        DWORD waitRes = wait ? wait(h) : WaitHandleInfinite(h);
         if (waitRes != WAIT_OBJECT_0) {
             allOk = false;
         }
     }
     return allOk;
+}
+
+// The state one RunParallelWorkers call shares with its worker threads: the failure flag, the
+// count of workers that have not finished yet, the event set when that count reaches zero and the
+// semaphore that limits how many run at once. The coordinator and every worker each hold it
+// through std::shared_ptr, so it and its handles live until the last of them lets go, however the
+// coordinator's waits turn out.
+class ParallelWorkerGroup {
+public:
+    explicit ParallelWorkerGroup(LONG maxParallel)
+        : m_slots(maxParallel > 0 ? ::CreateSemaphoreW(NULL, maxParallel, maxParallel, NULL) : NULL)
+        , m_allDone(::CreateEventW(NULL, TRUE, FALSE, NULL)) {}
+
+    ~ParallelWorkerGroup() {
+        if (m_slots != NULL) ::CloseHandle(m_slots);
+        if (m_allDone != NULL) ::CloseHandle(m_allDone);
+    }
+
+    ParallelWorkerGroup(const ParallelWorkerGroup&) = delete;
+    ParallelWorkerGroup& operator=(const ParallelWorkerGroup&) = delete;
+
+    // Counts a worker before its thread is created; WorkerExited() takes it off again, also when
+    // the thread cannot be created.
+    void AddWorker() { m_remaining.fetch_add(1); }
+
+    // The last thing a worker does with the group.
+    void WorkerExited() { Release(); }
+
+    // Called once every worker has been counted. The count starts at one for the coordinator, so
+    // it cannot reach zero, and the event cannot be set, while workers are still being added.
+    void Seal() { Release(); }
+
+    // Waits for a slot. Without a semaphore (CreateSemaphore failed) all workers run at once; a
+    // slot that could not be taken (false) is not given back.
+    bool AcquireSlot() { return m_slots != NULL && ::WaitForSingleObject(m_slots, INFINITE) == WAIT_OBJECT_0; }
+    void ReleaseSlot() { ::ReleaseSemaphore(m_slots, 1, NULL); }
+
+    void MarkFailed() { m_anyFailed.store(true); }
+    bool AnyFailed() const { return m_anyFailed.load(); }
+    LONG Remaining() const { return m_remaining.load(); }
+
+    // Returns once every counted worker has called WorkerExited() (call after Seal()). It waits on
+    // the event and then confirms the count is zero, polling while it is not, so a failed wait (or
+    // no event) can delay it but never make it return while a worker still runs.
+    void WaitAllExited(const HandleWaitFn& wait) {
+        if (m_allDone != NULL) {
+            if (wait) wait(m_allDone);
+            else WaitHandleInfinite(m_allDone);
+        }
+        while (m_remaining.load() > 0) {
+            ::Sleep(10);
+        }
+    }
+
+private:
+    void Release() {
+        if (m_remaining.fetch_sub(1) == 1 && m_allDone != NULL) {
+            ::SetEvent(m_allDone);
+        }
+    }
+
+    std::atomic<LONG> m_remaining{1};
+    std::atomic<bool> m_anyFailed{false};
+    HANDLE m_slots;
+    HANDLE m_allDone;
+};
+
+using ParallelWorkFn = std::function<bool(size_t index)>;
+
+struct ParallelWorkerStart {
+    std::shared_ptr<ParallelWorkerGroup> group;
+    std::shared_ptr<const ParallelWorkFn> work;
+    size_t index = 0;
+};
+
+inline unsigned __stdcall ParallelWorkerThread(void* param) {
+    std::unique_ptr<ParallelWorkerStart> start(static_cast<ParallelWorkerStart*>(param));
+    std::shared_ptr<ParallelWorkerGroup> group = start->group;
+    const bool slot = group->AcquireSlot();
+    bool ok = false;
+    try {
+        ok = (*start->work)(start->index);
+    } catch (...) {
+        ok = false;
+    }
+    if (slot) group->ReleaseSlot();
+    if (!ok) group->MarkFailed();
+    // Drop the work function, and whatever it captured, before the coordinator may return.
+    start.reset();
+    group->WorkerExited();
+    return 0u;
+}
+
+struct ParallelRunResult {
+    bool ok = true;              // every worker started and returned true, and every wait succeeded
+    size_t startFailures = 0;    // threads that could not be created
+    bool threadWaitFailed = false;
+};
+
+// Runs work(0) .. work(count - 1), each on its own thread and at most `maxParallel` at once (all at
+// once when the semaphore cannot be created). Returns only after every worker that started has
+// finished its work and let go of the shared state: a wait on a thread handle that fails
+// (WAIT_FAILED) makes the run fail but does not make it return early, since the coordinator then
+// relies on the workers' own count. `wait` waits on a handle; tests pass one that fails.
+inline ParallelRunResult RunParallelWorkers(size_t count, LONG maxParallel, ParallelWorkFn work,
+                                            const HandleWaitFn& wait = WaitHandleInfinite) {
+    ParallelRunResult result;
+    auto group = std::make_shared<ParallelWorkerGroup>(maxParallel);
+    auto sharedWork = std::make_shared<const ParallelWorkFn>(std::move(work));
+    std::vector<HANDLE> threads;
+    threads.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        auto* start = new ParallelWorkerStart{ group, sharedWork, i };
+        group->AddWorker();
+        HANDLE h = (HANDLE)_beginthreadex(NULL, 0, &ParallelWorkerThread, start, 0, NULL);
+        if (h == NULL) {
+            delete start;
+            ++result.startFailures;
+            group->MarkFailed();
+            group->WorkerExited();
+            continue;
+        }
+        threads.push_back(h);
+    }
+    sharedWork.reset();
+    group->Seal();
+    if (!WaitAllHandles(threads, wait)) {
+        result.threadWaitFailed = true;
+        group->MarkFailed();
+    }
+    group->WaitAllExited(wait);
+    for (HANDLE h : threads) {
+        ::CloseHandle(h);
+    }
+    result.ok = !group->AnyFailed();
+    return result;
+}
+
+// An extraction a script asked for with FilePathUnzip, in any of its forms.
+struct UnzipRequest {
+    std::vector<InstallXpress_UnzipJob> jobs;
+    bool singleResource = false;   // FilePathUnzip(resourceID, dir[, notifyID])
+    int notifyId = 0;              // its notifyID, reported with progress and completion
+    bool archiveFile = false;      // FilePathUnzip(path, dir): extracting a file is not implemented
+};
+
+// Whether the framework can carry out `request`. Extracting an archive file has no implementation
+// (its thread would end without reporting completion and hold up closing the window for good), so
+// it is refused before anything starts.
+inline bool UnzipRequestSupported(const UnzipRequest& request) {
+    if (request.archiveFile || request.jobs.empty()) {
+        return false;
+    }
+    return !request.singleResource || request.jobs.size() == 1;
+}
+
+enum class UnzipRequestRoute {
+    StartNow,   // on the UI thread: start the extraction thread now
+    Queue,      // on the PrepareInstall worker: start it on the UI thread once the worker returns
+    Reject,
+};
+
+// Where a FilePathUnzip request goes. Every form made while PrepareInstall runs on its worker
+// waits in the same queue: starting extraction from there would let OnUnzipProgress (and
+// PostSetup) run in the Lua state the worker is still using. A request from any other worker
+// thread, one while an extraction is queued or running, and an unsupported one are refused.
+inline UnzipRequestRoute RouteUnzipRequest(const UnzipRequest& request, bool onUiThread,
+                                           bool onPrepareWorker, bool extractionBusy) {
+    if (!UnzipRequestSupported(request) || extractionBusy) {
+        return UnzipRequestRoute::Reject;
+    }
+    if (onUiThread) {
+        return UnzipRequestRoute::StartNow;
+    }
+    return onPrepareWorker ? UnzipRequestRoute::Queue : UnzipRequestRoute::Reject;
+}
+
+// The request PrepareInstall made on its worker, held for the UI thread.
+class UnzipRequestQueue {
+public:
+    // False when a request is already queued: an install extracts once.
+    bool Enqueue(const UnzipRequest& request) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_hasRequest) {
+            return false;
+        }
+        m_request = request;
+        m_hasRequest = true;
+        return true;
+    }
+
+    bool Take(UnzipRequest& out) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_hasRequest) {
+            return false;
+        }
+        out = std::move(m_request);
+        m_request = UnzipRequest{};
+        m_hasRequest = false;
+        return true;
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_request = UnzipRequest{};
+        m_hasRequest = false;
+    }
+
+    bool HasPending() const {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_hasRequest;
+    }
+
+private:
+    mutable std::mutex m_mutex;
+    UnzipRequest m_request;
+    bool m_hasRequest = false;
+};
+
+// Starts the extraction thread for `request` (UI thread only). `running` is set before `start`
+// creates the thread and cleared again when it cannot; an unsupported request, or one while
+// `running` is already set, changes nothing.
+using UnzipStartFn = std::function<bool(const UnzipRequest&)>;
+
+inline bool StartUnzipRequest(const UnzipRequest& request, std::atomic<bool>& running,
+                              const UnzipStartFn& start) {
+    if (!UnzipRequestSupported(request) || !start) {
+        return false;
+    }
+    bool expected = false;
+    if (!running.compare_exchange_strong(expected, true)) {
+        return false;
+    }
+    if (!start(request)) {
+        running.store(false);
+        return false;
+    }
+    return true;
+}
+
+enum class UnzipSubmitResult {
+    Started,
+    Queued,
+    Rejected,
+};
+
+// Where the caller of FilePathUnzip runs. `extractionThreadOpen`: the UI thread still holds the
+// handle of an earlier extraction thread (only the UI thread reads it).
+struct UnzipCaller {
+    bool onUiThread = false;
+    bool onPrepareWorker = false;
+    bool extractionThreadOpen = false;
+};
+
+// FilePathUnzip in every form: routes `request` and queues or starts it. A refused request leaves
+// `running`, the queue and the threads as they were.
+inline UnzipSubmitResult SubmitUnzipRequest(const UnzipRequest& request, const UnzipCaller& caller,
+                                            UnzipRequestQueue& queue, std::atomic<bool>& running,
+                                            const UnzipStartFn& start) {
+    const bool busy = running.load() || queue.HasPending() || caller.extractionThreadOpen;
+    switch (RouteUnzipRequest(request, caller.onUiThread, caller.onPrepareWorker, busy)) {
+    case UnzipRequestRoute::Queue:
+        return queue.Enqueue(request) ? UnzipSubmitResult::Queued : UnzipSubmitResult::Rejected;
+    case UnzipRequestRoute::StartNow:
+        return StartUnzipRequest(request, running, start) ? UnzipSubmitResult::Started
+                                                          : UnzipSubmitResult::Rejected;
+    case UnzipRequestRoute::Reject:
+    default:
+        return UnzipSubmitResult::Rejected;
+    }
 }
 
 // Coalesces high-frequency extraction progress updates into a single pending UI notification so

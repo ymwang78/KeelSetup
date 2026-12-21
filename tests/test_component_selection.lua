@@ -23,6 +23,9 @@ local failServiceConfig, failWritePath, pyVmPaths
 local freeBytes = 100 * 1024 * MB
 
 local failStartService, failStopService, failUnzip, serviceStateSeq
+-- stopPendingService: its stop is accepted but stays "stop_pending"; queryErrors: the Win32 error
+-- installx.ServiceState reports with "unknown".
+local stopPendingService, queryErrors
 local function lower(path) return tostring(path or ""):lower() end
 local function startsWith(text, prefix)
     return text:sub(1, #prefix):lower() == prefix:lower()
@@ -81,12 +84,16 @@ installx = {
     SetupFailed = function(reason) failed = reason return true end,
     ServiceState = function(name)
         local seq = serviceStateSeq and serviceStateSeq[name]
+        local state = serviceStates[name]
         if seq and #seq > 0 then
-            local nextState = table.remove(seq, 1)
-            serviceStates[name] = nextState
-            return nextState
+            state = table.remove(seq, 1)
+            serviceStates[name] = state
         end
-        return serviceStates[name]
+        -- As installx.ServiceState: "unknown" comes with the Win32 error of the failed query.
+        if state == "unknown" then
+            return "unknown", (queryErrors and queryErrors[name]) or 5
+        end
+        return state
     end,
     RunAsAdmin = function() return true end,
     DiskFreeSpace = function() return freeBytes end,
@@ -120,6 +127,10 @@ installx = {
             or command:match('^"[^"]+"%s+service%s+stop%s+(%S+)')
         if stopSvc then
             if failStopService and lower(failStopService) == lower(stopSvc) then
+                return false
+            end
+            if stopPendingService and lower(stopPendingService) == lower(stopSvc) then
+                serviceStates[stopSvc] = "stop_pending"
                 return false
             end
             serviceStates[stopSvc] = "stopped"
@@ -258,6 +269,10 @@ local function registerService(name, state, imagePath)
         registry[key].imagepath = "\"" .. ROOT .. "\\HostVM\\HostVM.exe\" daemon HostVM"
     elseif name == "TaiJiDataCollector" then
         registry[key].imagepath = "\"" .. ROOT .. "\\TaiJiDataClient\\bin\\nssm.exe\""
+    elseif name == "TaiJiOPCSim" then
+        registry[key].imagepath = ROOT .. "\\TaiJiPYSim\\opcserver_win_i386\\taiji-opcsim-server.exe -s"
+    elseif name == "TaiJiDataSvc" then
+        registry[key].imagepath = "\"" .. ROOT .. "\\TaiJiDataSvc\\bin\\pg_ctl.exe\" runservice -N \"TaiJiDataSvc\""
     end
     serviceStates[name] = state
 end
@@ -269,6 +284,7 @@ local function scenario(options)
     registry, commands, unzipped, failed, errors = {}, {}, nil, nil, {}
     failServiceConfig, failWritePath, pyVmPaths = options.failServiceConfig == true, options.failWritePath, {}
     failStartService, failStopService, failUnzip = options.failStartService, options.failStopService, options.failUnzip == true
+    stopPendingService, queryErrors = options.stopPendingService, options.queryErrors or {}
     serviceStateSeq = {}
     for name, seq in pairs(options.serviceStateSeq or {}) do
         local copy = {}
@@ -446,7 +462,8 @@ scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "Tai
 StartSetup()
 check(table.concat(unzipped, ",") == "152,181,150", "archives: " .. table.concat(unzipped, ","))
 check(hasCommand("service stop KeelHost") and not hasCommand("service remove KeelHost"), "KeelHost only stopped")
-check(hasCommand("kill pySim.exe") and not hasCommand("TaiJiMPC.exe"), "client left running")
+check(hasCommand("stoppath " .. ROOT .. "\\TaiJiPYSim\\pySim.exe") and not hasCommand("kill ")
+      and not hasCommand("TaiJiMPC.exe"), "client left running")
 -- Progress runs by unpacked bytes over the three archives.
 OnUnzipProgress(152, 10, 0, 925 * MB, 491 * MB)
 check(ui.percent == 5 + math.floor(87 * 491 / 983), "progress " .. tostring(ui.percent))
@@ -473,7 +490,9 @@ files[lower(ROOT .. "\\Uninstall\\UnInstall.exe")] = true
 files[lower(ROOT .. "\\TaiJiMPC6\\UnInstall.exe")] = true
 files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
 StartSetup()
-check(hasCommand("net.exe stop TaiJiOPCSim") and hasCommand("kill taiji-opcsim-server.exe"), "stopped for upgrade")
+check(hasCommand("net.exe stop TaiJiOPCSim")
+      and hasCommand("stoppath " .. ROOT .. "\\TaiJiPYSim\\opcserver_win_i386\\taiji-opcsim-server.exe")
+      and not hasCommand("kill "), "stopped for upgrade")
 check(not hasCommand("HostVM"), "fresh install never references HostVM service")
 commands = {}
 check(PostSetup() == true, "fresh KeelHost post setup")
@@ -660,10 +679,12 @@ scenario({installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"
           services = {"TaiJiDataCollector", "TaiJiOPCSim"}, args = {components = "Common.WinPy313"}})
 StartSetup()
 check(table.concat(unzipped, ",") == "152,150", "python only: " .. table.concat(unzipped, ","))
-check(hasCommand("net.exe stop TaiJiDataCollector") and hasCommand("kill DataCollector.exe")
-      and hasCommand("kill DataViewer.exe") and hasCommand("kill tsdbAdmin.exe"), "collector paused")
-check(hasCommand("kill pySim.exe") and not hasCommand("net.exe stop TaiJiOPCSim")
-      and not hasCommand("kill taiji-opcsim-server.exe"), "pySim paused, OPC server left running")
+check(hasCommand("net.exe stop TaiJiDataCollector") and hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\DataCollector.exe")
+      and hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\DataViewer.exe")
+      and hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\tsdbAdmin.exe"), "collector paused")
+check(hasCommand("stoppath " .. ROOT .. "\\TaiJiPYSim\\pySim.exe") and not hasCommand("net.exe stop TaiJiOPCSim")
+      and not hasCommand("taiji-opcsim-server.exe"), "pySim paused, OPC server left running")
+check(not hasCommand("kill "), "no process stopped by its bare image name")
 commands = {}
 check(PostSetup() == true, "post setup python only")
 check(hasCommand("net.exe start TaiJiDataCollector") and not hasCommand("install_TaijiDataCollector.bat"), "collector restarted")
@@ -673,7 +694,8 @@ check(not hasCommand("net.exe start TaiJiOPCSim"), "OPC server not restarted")
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost", "DataService.Client"},
           stoppedServices = {"TaiJiDataCollector", "KeelHost"}, args = {components = "Common.WinPy313"}})
 StartSetup()
-check(not hasCommand("net.exe stop TaiJiDataCollector") and hasCommand("kill DataViewer.exe"), "stopped collector not stopped again")
+check(not hasCommand("net.exe stop TaiJiDataCollector") and hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\DataViewer.exe"),
+      "stopped collector not stopped again")
 commands = {}
 check(PostSetup() == true, "post setup with stopped services")
 check(not hasCommand("net.exe start TaiJiDataCollector") and not hasCommand("service start KeelHost"),
@@ -1727,8 +1749,9 @@ check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "TaiJiData
 check(#errors > 0 and errors[#errors]:find("TaiJiDataCollector", 1, true) ~= nil,
       "P1 #2d: reports identity error for TaiJiDataCollector")
 
--- Round 2 P1 #2e: Failure to stop a paused service reports error, excludes it from pending list,
--- and restores any earlier service that was already paused.
+-- Round 2 P1 #2e: Failure to stop a paused service reports error; the service, recorded before its
+-- stop was requested, is found still running and dropped from the list, and any earlier service
+-- that was already paused is restored.
 scenario({
     installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
     serviceSpecs = {
@@ -1769,5 +1792,223 @@ do
           "P2 #1: sync fallback exception restores paused HostVM5")
     check(ui.enabled["closebtn"] == true, "P2 #1: sync fallback exception re-enables closebtn")
 end
+
+----------------------------------------------------------------------------------------------------
+-- Round 3 review regression tests
+----------------------------------------------------------------------------------------------------
+
+local COLLECTOR_IMAGE = "\"" .. ROOT .. "\\TaiJiDataClient\\bin\\nssm.exe\""
+local FOREIGN_COLLECTOR_IMAGE = "\"D:\\Other\\TaiJiDataClient\\bin\\nssm.exe\""
+
+-- Every process stop is by a full path under this install root; none by a bare image name.
+local function onlyStopsUnderRoot()
+    for _, command in ipairs(commands) do
+        if command:sub(1, 5) == "kill " then return false end
+        local path = command:match("^stoppath (.*)$")
+        if path and not startsWith(path, ROOT .. "\\") then return false end
+    end
+    return true
+end
+
+local function hasError(text)
+    for _, message in ipairs(errors) do
+        if message:find(text, 1, true) then return true end
+    end
+    return false
+end
+
+-- R3 P1 #1a: the stop of a paused service is accepted but still "stop_pending" after 20 polls. The
+-- setup fails, the entry stays recorded (unconfirmed) and the service is not started while it is
+-- still stopping. Once the stop completes late, the abort cleanup verifies and restarts it.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+    stopPendingService = "TaiJiDataCollector",
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(unzipped == nil and hasCommand("net.exe stop TaiJiDataCollector"),
+      "R3 P1 #1a: stop requested, nothing extracted once it timed out")
+check(serviceStates["TaiJiDataCollector"] == "stop_pending" and #PendingPausedServices() == 1
+      and PendingPausedServices()[1] == "TaiJiDataCollector",
+      "R3 P1 #1a: service still stopping stays recorded for cleanup")
+check(not hasCommand("net.exe start TaiJiDataCollector"), "R3 P1 #1a: a service still stopping is not started")
+check(hasError("TaiJiDataCollector") and ui.enabled["closebtn"] == true,
+      "R3 P1 #1a: stop timeout and pending restore reported")
+serviceStates["TaiJiDataCollector"] = "stopped"   -- the stop completes late
+commands = {}
+check(OnInstallAborted() == true, "R3 P1 #1a: abort cleanup restores the late-stopped service")
+check(hasCommand("net.exe start TaiJiDataCollector") and serviceStates["TaiJiDataCollector"] == "running"
+      and #PendingPausedServices() == 0, "R3 P1 #1a: late-stopped service restarted and confirmed running")
+
+-- R3 P1 #1h: a retry while the stop from the first attempt is still pending starts nothing over:
+-- no new stop request, nothing extracted, the entry kept, and the pending restore reported once.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+    stopPendingService = "TaiJiDataCollector",
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+commands, errors = {}, {}
+check(PrepareInstall() == false and unzipped == nil and not hasCommand("net.exe stop")
+      and #PendingPausedServices() == 1, "R3 P1 #1h: retry refused while the earlier stop is pending")
+local _, mentions = string.gsub(errors[#errors] or "", "TaiJiDataCollector", "")
+check(mentions == 1, "R3 P1 #1h: the pending restore reported once, not twice: " .. tostring(errors[#errors]))
+
+-- R3 P1 #1b: the restore itself waits out a stop that completes while it reads the state.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+    stopPendingService = "TaiJiDataCollector",
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+serviceStateSeq["TaiJiDataCollector"] = {"stop_pending", "stop_pending", "stopped"}
+commands = {}
+check(OnInstallAborted() == true and hasCommand("net.exe start TaiJiDataCollector")
+      and serviceStates["TaiJiDataCollector"] == "running" and #PendingPausedServices() == 0,
+      "R3 P1 #1b: restore waits for the late stop, then restarts the service")
+
+-- R3 P1 #1c: a late-stopped service whose ImagePath changed meanwhile is not started.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+    stopPendingService = "TaiJiDataCollector",
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+registry[lower("SYSTEM\\CurrentControlSet\\Services\\TaiJiDataCollector")].imagepath = "\"C:\\Temp\\evil.exe\""
+serviceStates["TaiJiDataCollector"] = "stopped"
+commands = {}
+check(OnInstallAborted() == false and not hasCommand("net.exe start TaiJiDataCollector")
+      and #PendingPausedServices() == 1, "R3 P1 #1c: late-stopped service with a changed ImagePath not started")
+
+-- R3 P1 #1d: the same on the asynchronous path (PrepareInstall on the worker, OnInstallAborted from
+-- the framework's abort cleanup), with a service paused earlier (HostVM5) restored right away.
+do
+    local origRunAsync = installx.RunAsyncPrepare
+    installx.RunAsyncPrepare = function(name) return name == "PrepareInstall" end
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+        serviceSpecs = {
+            HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+            TaiJiDataCollector = {"running", COLLECTOR_IMAGE},
+        },
+        files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+        stopPendingService = "TaiJiDataCollector",
+        args = {components = "Common.WinPy313"},
+    })
+    StartSetup()
+    check(not hasCommand("net.exe stop") and #PendingPausedServices() == 0,
+          "R3 P1 #1d: nothing stopped on the UI thread before the worker runs")
+    check(PrepareInstall() == false and unzipped == nil, "R3 P1 #1d: PrepareInstall fails on the stop timeout")
+    check(serviceStates["HostVM5"] == "running" and #PendingPausedServices() == 1
+          and PendingPausedServices()[1] == "TaiJiDataCollector",
+          "R3 P1 #1d: HostVM5 restored, the collector kept until its stop completes")
+    serviceStates["TaiJiDataCollector"] = "stopped"
+    commands = {}
+    check(OnInstallAborted() == true and serviceStates["TaiJiDataCollector"] == "running"
+          and #PendingPausedServices() == 0, "R3 P1 #1d: abort cleanup restores the late-stopped collector")
+    installx.RunAsyncPrepare = origRunAsync
+end
+
+-- R3 P1 #1e: a service whose state cannot be read (ServiceState "unknown") is neither stopped nor
+-- absent: the setup stops before pausing anything and reports the Win32 error.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"unknown", COLLECTOR_IMAGE}},
+    queryErrors = {TaiJiDataCollector = 1053},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(unzipped == nil and not hasCommand("net.exe stop TaiJiDataCollector") and #PendingPausedServices() == 0,
+      "R3 P1 #1e: unreadable collector state blocks the extraction, nothing paused")
+check(hasError("TaiJiDataCollector") and hasError("1053"), "R3 P1 #1e: query failure reported with its error")
+
+-- R3 P1 #1f: the state cannot be read while waiting for the stop: never taken for stopped. The
+-- entry stays recorded and is restored once the service control manager answers again.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+    serviceStateSeq = {TaiJiDataCollector = {"running", "unknown"}},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(unzipped == nil and hasCommand("net.exe stop TaiJiDataCollector") and #PendingPausedServices() == 1,
+      "R3 P1 #1f: unreadable state after the stop request fails the setup, entry kept")
+check(hasError("TaiJiDataCollector") and not hasCommand("net.exe start TaiJiDataCollector"),
+      "R3 P1 #1f: unreadable state reported, nothing started blindly")
+serviceStates["TaiJiDataCollector"] = "stopped"
+commands = {}
+check(OnInstallAborted() == true and serviceStates["TaiJiDataCollector"] == "running"
+      and #PendingPausedServices() == 0, "R3 P1 #1f: restored once its state can be read")
+
+-- R3 P1 #1g: the same for coexisting HostVM5 and for this root's host service.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {HostVM5 = {"unknown", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"}},
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(unzipped == nil and not hasCommand("net.exe stop HostVM5") and hasError("HostVM5"),
+      "R3 P1 #1g: unreadable HostVM5 state blocks the WinPy313 upgrade")
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost"},
+    serviceSpecs = {KeelHost = {"unknown", "\"" .. ROOT .. "\\KeelHost\\KeelHost.exe\" daemon KeelHost"}},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(unzipped == nil and not hasCommand("service stop KeelHost") and not hasCommand("stoppath " .. ROOT .. "\\KeelHost")
+      and hasError("KeelHost"), "R3 P1 #1g: unreadable KeelHost state blocks the upgrade")
+
+-- R3 P1 #2a: a TaiJiDataCollector registered to another directory is skipped: not stopped, not
+-- recorded as paused, not restarted, and none of its processes stopped; only this root's
+-- launchers go, by their full paths.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", FOREIGN_COLLECTOR_IMAGE}},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(table.concat(unzipped, ",") == "152,150", "R3 P1 #2a: WinPy313 upgrade goes on")
+check(not hasCommand("net.exe stop TaiJiDataCollector") and serviceStates["TaiJiDataCollector"] == "running"
+      and #PendingPausedServices() == 0, "R3 P1 #2a: foreign collector service neither stopped nor recorded")
+check(onlyStopsUnderRoot() and not hasCommand("D:\\Other"), "R3 P1 #2a: no process of the other installation stopped")
+check(hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\DataCollector.exe")
+      and hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\DataViewer.exe")
+      and hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\tsdbAdmin.exe"),
+      "R3 P1 #2a: this root's launchers stopped by full path")
+commands = {}
+check(PostSetup() == true and not hasCommand("net.exe start TaiJiDataCollector"),
+      "R3 P1 #2a: foreign collector not restarted")
+
+-- R3 P1 #2b: upgrading the collector itself while the service of that name belongs to another
+-- directory leaves that service and its processes alone.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {TaiJiDataCollector = {"running", FOREIGN_COLLECTOR_IMAGE}},
+    args = {components = "DataService.Client"},
+})
+StartSetup()
+check(unzipped ~= nil and not hasCommand("net.exe stop TaiJiDataCollector")
+      and serviceStates["TaiJiDataCollector"] == "running", "R3 P1 #2b: foreign service of a selected component not stopped")
+check(onlyStopsUnderRoot() and hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\DataCollector.exe"),
+      "R3 P1 #2b: only this root's collector processes stopped")
+
+-- R3 P1 #2c: this root's own collector (same image name as any other copy) is paused by full path
+-- only, as is everything else this setup stops, including the identification worker.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost", "DataService.Client", "TaijiSim.PYSim"},
+    services = {"KeelHost", "TaiJiOPCSim"},
+    serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
+    args = {components = "Common.WinPy313,Common.Ident"},
+})
+StartSetup()
+check(unzipped ~= nil and hasCommand("net.exe stop TaiJiDataCollector") and #PendingPausedServices() == 2,
+      "R3 P1 #2c: own collector and KeelHost paused")
+check(onlyStopsUnderRoot() and hasCommand("stoppath " .. ROOT .. "\\Common\\Ident32\\TaijiIdent32.exe"),
+      "R3 P1 #2c: every process stopped by its full path under this root")
 
 print("Component selection: " .. count .. " cases passed")

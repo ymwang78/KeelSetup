@@ -14,13 +14,6 @@
 class InstallLua;
 struct InstallXpress_Init_t;
 
-struct InstallXpress_UnzipJob
-{
-	UINT resourceID = 0;
-	std::wstring unzipDir;
-	std::vector<std::wstring> skipPrefixes;
-};
-
 class CMainFrame final : public WindowImplBase
 {
     unsigned _UnzipFileAsyncThread(void* param);
@@ -82,6 +75,9 @@ private:
 	void UpdateWorkerPollTimer();
 	void MaybeCompletePendingClose();
 	void InitLocalizedStrings();
+	int  SubmitUnzipRequest(const installxpress::UnzipRequest& request);
+	bool LaunchUnzipThread(const installxpress::UnzipRequest& request);
+	void PublishUnzipDone(bool ok, int notifyId);
 
     InstallXpress_Init_t* m_pInit;
 	bool m_bcloseInstall;
@@ -105,9 +101,10 @@ private:
 	bool m_bClosePending;
 	bool m_bWorkerPollTimerActive;
 	std::string m_pendingPrepareFunc;
-	std::mutex m_pendingUnzipMutex;
-	std::vector<InstallXpress_UnzipJob> m_pendingUnzipJobs;
-	bool m_hasPendingUnzip;
+	// The thread running the PrepareInstall Lua function (0 when none): FilePathUnzip calls from it
+	// wait in m_pendingUnzip until it returns.
+	std::atomic<DWORD> m_prepareThreadId;
+	installxpress::UnzipRequestQueue m_pendingUnzip;
 
 	installxpress::CoalescedProgressQueue m_progressQueue;
 	installxpress::AsyncStageState m_asyncState;
