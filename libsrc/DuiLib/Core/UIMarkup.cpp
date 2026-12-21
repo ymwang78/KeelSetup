@@ -573,7 +573,9 @@ void CMarkup::_SkipIdentifier(LPTSTR& pstr) const
 
 bool CMarkup::_ParseAttributes(LPTSTR& pstrText)
 {   
-    if( *pstrText == _T('>') ) return true;
+    // Keep '/' intact for attribute-less self-closing tags like <Control/> so
+    // _Parse() still sees "/>" after _ParseAttributes() returns.
+    if( *pstrText == _T('>') || *pstrText == _T('/') ) return true;
     *pstrText++ = _T('\0');
     _SkipWhitespace(pstrText);
     while( *pstrText != _T('\0') && *pstrText != _T('>') && *pstrText != _T('/') ) {
