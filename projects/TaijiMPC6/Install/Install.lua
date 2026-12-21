@@ -52,6 +52,7 @@ local _strResourceCN = {
 	KEELHOST_STALE_FAILED = "无法删除旧版本留下的宿主文件: ",
 	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s），请安装到那个目录或先处理该服务",
 	SERVICE_CONFIG_FAILED = "Windows 服务 %s 配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
+	MODULE_ARGS_UNREADABLE = "无法读取 Windows 服务 %s 的 --module-dir 参数（%s），为免丢失站点模块目录未修改该服务，请检查其 ImagePath 后重试",
 	WINPY_NEEDS_PYKEELHOST = "当前 WinPy313 缺少 pykeelhost，安装/升级 KeelHost 必须同时升级 WinPy313",
 	MIGRATION_NOTICE_PYHOSTVM = "已迁移脚本仍导入旧版 pyhostvm，请尽快改为 pykeelhost：%s",
 	MIGRATION_NOTICE_PYHOSTVM_SHORT = "%d 个迁移脚本仍导入 pyhostvm(请改为 pykeelhost)",
@@ -113,6 +114,7 @@ local _strResourceEN = {
 	KEELHOST_STALE_FAILED = "Failed to delete a host file left by an earlier version: ",
 	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). Install into that directory or remove the conflicting service first",
 	SERVICE_CONFIG_FAILED = "Windows service %s configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
+	MODULE_ARGS_UNREADABLE = "Cannot read the --module-dir arguments of Windows service %s (%s). The service was left unchanged so that no site module directory is lost; check its ImagePath and retry",
 	WINPY_NEEDS_PYKEELHOST = "The installed WinPy313 lacks pykeelhost; upgrading KeelHost requires upgrading WinPy313 together",
 	MIGRATION_NOTICE_PYHOSTVM = "Migrated scripts still import legacy pyhostvm (update to pykeelhost): %s",
 	MIGRATION_NOTICE_PYHOSTVM_SHORT = "%d script(s) import pyhostvm (update to pykeelhost)",
@@ -2594,8 +2596,55 @@ local function EncodeUtf8Codepoint(cp)
     end
 end
 
--- Decodes XML predefined entities and numeric character references in a single pass so
--- double-encoded sequences such as "&amp;gt;" decode to "&gt;" rather than ">".
+-- The XML 1.0 Char production: what may appear in a document, literally or as &#...;.
+local function IsXmlChar(cp)
+    return cp == 0x9 or cp == 0xA or cp == 0xD or (cp >= 0x20 and cp <= 0xD7FF)
+        or (cp >= 0xE000 and cp <= 0xFFFD) or (cp >= 0x10000 and cp <= 0x10FFFF)
+end
+
+-- KeelHost reads module.xml with Expat and fragments with zxml (also Expat), both as UTF-8: a byte
+-- sequence that is not UTF-8, or a character XML does not allow, makes the document unreadable.
+local function ValidateXmlCharacters(text)
+    if not text:find("[\0-\8\11\12\14-\31\128-\255]") then
+        return true
+    end
+    local i, n = 1, #text
+    while i <= n do
+        local b = text:byte(i)
+        local cp, len
+        if b < 0x80 then
+            cp, len = b, 1
+        elseif b >= 0xC2 and b <= 0xDF then
+            cp, len = b - 0xC0, 2
+        elseif b >= 0xE0 and b <= 0xEF then
+            cp, len = b - 0xE0, 3
+        elseif b >= 0xF0 and b <= 0xF4 then
+            cp, len = b - 0xF0, 4
+        else
+            return false, "invalid UTF-8 at byte " .. i
+        end
+        if i + len - 1 > n then
+            return false, "truncated UTF-8 at byte " .. i
+        end
+        for k = 1, len - 1 do
+            local c = text:byte(i + k)
+            if c < 0x80 or c > 0xBF then
+                return false, "invalid UTF-8 at byte " .. i
+            end
+            cp = cp * 0x40 + (c - 0x80)
+        end
+        if (len == 3 and cp < 0x800) or (len == 4 and (cp < 0x10000 or cp > 0x10FFFF))
+           or (cp >= 0xD800 and cp <= 0xDFFF) then
+            return false, "invalid UTF-8 at byte " .. i
+        end
+        if not IsXmlChar(cp) then
+            return false, string.format("character U+%04X at byte %d is not allowed in XML", cp, i)
+        end
+        i = i + len
+    end
+    return true
+end
+
 local XML_NAMED_ENTITIES = {
     amp = "&",
     lt = "<",
@@ -2604,51 +2653,96 @@ local XML_NAMED_ENTITIES = {
     apos = "'",
 }
 
-local function DecodeXmlEntities(raw)
-    if type(raw) ~= "string" or not raw:find("&", 1, true) then
+-- Marks a parse result the installer cannot settle while KeelHost (Expat) could: a DTD, or an
+-- entity only a DTD could declare. Callers treat it as any parse failure: the scan is incomplete,
+-- the fragment is left as it is.
+local XML_INDETERMINATE = "indeterminate: "
+
+-- Decodes the references in `raw`, an attribute value (`isAttribute`) or character data, in one pass
+-- (so "&amp;gt;" gives "&gt;"), as Expat does: the five predefined entities, &#N; and &#xH; for an
+-- XML character. In an attribute value a literal tab, CR, LF or CR LF first becomes one space
+-- (attribute-value normalization, XML 1.0 3.3.3). Returns the text, or nil and why: a reference to
+-- any other entity (one a DTD would have to declare) is indeterminate, anything else malformed.
+local function DecodeXmlReferences(raw, isAttribute)
+    if isAttribute and raw:find("[\t\r\n]") then
+        raw = raw:gsub("\r\n", " "):gsub("[\t\r\n]", " ")
+    end
+    if not raw:find("&", 1, true) then
         return raw
     end
-    return (raw:gsub("&([^;&%s]+);", function(entity)
-        local named = XML_NAMED_ENTITIES[entity]
-        if named ~= nil then
-            return named
+    local out, pos = {}, 1
+    while true do
+        local amp = raw:find("&", pos, true)
+        if not amp then
+            table.insert(out, raw:sub(pos))
+            break
         end
-        local hex = entity:match("^#[xX](%x+)$")
-        if hex then
-            return EncodeUtf8Codepoint(tonumber(hex, 16)) or ("&" .. entity .. ";")
+        table.insert(out, raw:sub(pos, amp - 1))
+        local semi = raw:find(";", amp + 1, true)
+        if not semi then
+            return nil, "'&' without a reference"
         end
-        local dec = entity:match("^#(%d+)$")
-        if dec then
-            return EncodeUtf8Codepoint(tonumber(dec, 10)) or ("&" .. entity .. ";")
+        local ref = raw:sub(amp + 1, semi - 1)
+        local named = XML_NAMED_ENTITIES[ref]
+        if named then
+            table.insert(out, named)
+        else
+            local hex = ref:match("^#x(%x+)$")
+            local dec = ref:match("^#(%d+)$")
+            local digits = hex or dec
+            if digits then
+                digits = digits:gsub("^0+", "")
+                local cp = (#digits <= 7) and tonumber(digits ~= "" and digits or "0", hex and 16 or 10) or nil
+                if cp == nil or not IsXmlChar(cp) then
+                    return nil, "character reference &" .. ref .. "; is not an XML character"
+                end
+                table.insert(out, EncodeUtf8Codepoint(cp))
+            elseif ref:match("^[A-Za-z_:][A-Za-z0-9_:%.%-]*$") then
+                return nil, XML_INDETERMINATE .. "reference to entity &" .. ref
+                            .. "; that only a DTD could declare"
+            else
+                return nil, "malformed reference &" .. ref .. ";"
+            end
         end
-        return "&" .. entity .. ";"
-    end))
+        pos = semi + 1
+    end
+    return table.concat(out)
 end
 
-local function IsXmlSpaceByte(b)
-    return b == 32 or b == 9 or b == 10 or b == 13
-end
-
+-- Names are read as ASCII XML names: a non-ASCII element or attribute name makes the document
+-- unreadable here (indeterminate) rather than risk accepting one Expat refuses.
 local function IsXmlNameStartByte(b)
-    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 58 or b >= 128
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 58
 end
 
 local function IsXmlNameCharByte(b)
     return IsXmlNameStartByte(b) or (b >= 48 and b <= 57) or b == 45 or b == 46
 end
 
--- Character-by-character lexical XML element scanner. Strips an optional leading UTF-8 BOM, skips
--- comments (<!-- ... -->), CDATA (<![CDATA[ ... ]]>), processing instructions (<? ... ?>), and
--- declarations (<!DOCTYPE ...>), tracks element nesting depth and matching close tags, and parses
--- single- and double-quoted attribute values without truncating at '>' inside quotes or matching
--- substrings inside another attribute's value.
+local function IsXmlSpaceByte(b)
+    return b == 32 or b == 9 or b == 10 or b == 13
+end
+
+-- Character-by-character XML element scanner, as strict as the Expat KeelHost reads these files
+-- with wherever that changes what an element says: UTF-8 and XML characters only, an optional
+-- leading UTF-8 BOM and XML declaration, comments (no "--" inside), processing instructions, CDATA
+-- and character data only inside the root element, references checked as Expat checks them,
+-- single- and double-quoted attribute values (a '>' in one does not end the tag) with entities
+-- decoded and whitespace normalized, matching close tags, one root element. A <!DOCTYPE> is not
+-- evaluated: its internal subset may declare entities (&kind;) that Expat expands, so the result is
+-- indeterminate.
 -- Returns (elements, nil) where each entry is {tag = name, depth = 0-based, attrs = {k = v}},
--- or (nil, errorReason) on malformed XML.
+-- or (nil, errorReason) on malformed XML, errorReason starting with "indeterminate: " for what
+-- this parser does not evaluate.
 function ParseXmlElements(xml)
     if type(xml) ~= "string" then
         return nil, "xml input is not a string"
     end
     local text = xml:gsub("^\239\187\191", "")
+    local charsOk, charsErr = ValidateXmlCharacters(text)
+    if not charsOk then
+        return nil, charsErr
+    end
     local n = #text
     local i = 1
     local stack = {}
@@ -2676,19 +2770,49 @@ function ParseXmlElements(xml)
         return text:sub(startPos, i - 1)
     end
 
+    local function checkCharacterData(segment)
+        if segment == "" then
+            return true
+        end
+        if #stack == 0 then
+            if segment:find("[^ \t\r\n]") then
+                return false, "text outside the root element"
+            end
+            return true
+        end
+        if segment:find("]]>", 1, true) then
+            return false, "']]>' in character data"
+        end
+        local decoded, refErr = DecodeXmlReferences(segment, false)
+        if decoded == nil then
+            return false, refErr
+        end
+        return true
+    end
+
     while i <= n do
         local lt = text:find("<", i, true)
+        local dataOk, dataErr = checkCharacterData(text:sub(i, (lt or (n + 1)) - 1))
+        if not dataOk then
+            return nil, dataErr
+        end
         if not lt then
             break
         end
         i = lt
         if text:sub(i, i + 3) == "<!--" then
-            local closePos = text:find("-->", i + 4, true)
-            if not closePos then
+            local dashes = text:find("--", i + 4, true)
+            if not dashes then
                 return nil, "unterminated XML comment"
             end
-            i = closePos + 3
+            if text:sub(dashes + 2, dashes + 2) ~= ">" then
+                return nil, "'--' inside an XML comment"
+            end
+            i = dashes + 3
         elseif text:sub(i, i + 8) == "<![CDATA[" then
+            if #stack == 0 then
+                return nil, "CDATA section outside the root element"
+            end
             local closePos = text:find("]]>", i + 9, true)
             if not closePos then
                 return nil, "unterminated CDATA section"
@@ -2699,33 +2823,25 @@ function ParseXmlElements(xml)
             if not closePos then
                 return nil, "unterminated processing instruction"
             end
-            i = closePos + 2
-        elseif text:sub(i, i + 1) == "<!" then
-            -- Skip declaration such as <!DOCTYPE ... [ ... ]> respecting quotes and brackets.
-            i = i + 2
-            local bracketDepth = 0
-            local quote = nil
-            local closed = false
-            while i <= n do
-                local ch = text:sub(i, i)
-                if quote then
-                    if ch == quote then quote = nil end
-                elseif ch == '"' or ch == "'" then
-                    quote = ch
-                elseif ch == "[" then
-                    bracketDepth = bracketDepth + 1
-                elseif ch == "]" and bracketDepth > 0 then
-                    bracketDepth = bracketDepth - 1
-                elseif ch == ">" and bracketDepth == 0 then
-                    i = i + 1
-                    closed = true
-                    break
+            local target = text:sub(i + 2, closePos - 1):match("^([A-Za-z_:][A-Za-z0-9_:%.%-]*)")
+            if not target then
+                return nil, "invalid processing instruction target"
+            end
+            if target:lower() == "xml" and (target ~= "xml" or i ~= 1) then
+                return nil, "XML declaration not at the start of the document"
+            end
+            if target == "xml" then
+                local encoding = text:sub(i + 5, closePos - 1):match("encoding%s*=%s*[\"']([^\"']*)[\"']")
+                if encoding and encoding:lower() ~= "utf-8" then
+                    return nil, XML_INDETERMINATE .. "encoding \"" .. encoding .. "\" is not evaluated (only UTF-8 is)"
                 end
-                i = i + 1
             end
-            if not closed then
-                return nil, "unterminated XML declaration"
-            end
+            i = closePos + 2
+        elseif text:sub(i, i + 8) == "<!DOCTYPE" then
+            return nil, XML_INDETERMINATE .. "<!DOCTYPE> is not evaluated (its internal subset may declare"
+                        .. " entities that KeelHost's Expat expands)"
+        elseif text:sub(i, i + 1) == "<!" then
+            return nil, "unexpected markup declaration " .. text:sub(i, i + 9)
         elseif text:sub(i, i + 1) == "</" then
             i = i + 2
             local closeTag = readName()
@@ -2805,7 +2921,11 @@ function ParseXmlElements(xml)
                 if attrs[attrName] ~= nil then
                     return nil, "duplicate attribute " .. attrName .. " in <" .. tagName .. ">"
                 end
-                attrs[attrName] = DecodeXmlEntities(text:sub(valStart, i - 1))
+                local value, refErr = DecodeXmlReferences(text:sub(valStart, i - 1), true)
+                if value == nil then
+                    return nil, tostring(refErr) .. " in attribute " .. attrName .. " of <" .. tagName .. ">"
+                end
+                attrs[attrName] = value
                 i = i + 1
             end
             if not closed then
@@ -2834,9 +2954,89 @@ function ParseXmlElements(xml)
     return elements, nil
 end
 
--- Parses a KeelHost module.xml manifest: root <module name="..."> with direct child
--- <vmtype name="..."/> declarations (matching hostvm/module_registry.cpp).
--- Returns ({name = string, vmtypes = {string, ...}}, nil) or (nil, errorReason).
+-- "2.26.45.0" as hostvm/module_registry.cpp parseHostVersion() reads it (the form HOSTVM_VERSION and
+-- `KeelHost.exe version` use): exactly four '.'-separated fields of one to three digits, each at
+-- most 255, packed a byte each (3.26.12.2 is 0x031A0C02). As std::getline splits, a single trailing
+-- '.' ends the last field instead of starting an empty one. Returns the packed number, or nil.
+function ParseHostVersion(text)
+    if type(text) ~= "string" or text == "" then
+        return nil
+    end
+    local fields = {}
+    local pos, n = 1, #text
+    while pos <= n do
+        local dot = text:find(".", pos, true)
+        table.insert(fields, text:sub(pos, (dot or (n + 1)) - 1))
+        if not dot then break end
+        pos = dot + 1
+    end
+    if #fields ~= 4 then
+        return nil
+    end
+    local value = 0
+    for _, field in ipairs(fields) do
+        if field == "" or #field > 3 or field:find("[^0-9]") then
+            return nil
+        end
+        local number = tonumber(field)
+        if number > 255 then
+            return nil
+        end
+        value = value * 256 + number
+    end
+    return value
+end
+
+local function FormatHostVersion(value)
+    return string.format("%d.%d.%d.%d", (value >> 24) & 0xFF, (value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
+end
+
+-- isReservedWindowsDeviceName() of hostvm/worker_launcher.cpp.
+local function IsReservedWindowsDeviceName(name)
+    local base = name:match("^([^%.]*)") or name
+    base = base:gsub(" +$", "")
+    local lower = base:lower()
+    if #base == 3 and (lower == "con" or lower == "prn" or lower == "aux" or lower == "nul") then
+        return true
+    end
+    if #base >= 4 then
+        local prefix = lower:sub(1, 3)
+        if prefix == "com" or prefix == "lpt" then
+            local suffix = base:sub(4)
+            if suffix:match("^[1-9]$") or suffix == "\194\185" or suffix == "\194\178" or suffix == "\194\179" then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- validateWorkerLauncherRelativePath() of hostvm/worker_launcher.cpp: a relative .exe path within
+-- the module, every component a valid Windows file name. (The document is UTF-8 without NUL
+-- already: ParseXmlElements checked it.)
+local function IsValidWorkerLauncherPath(relPath)
+    if relPath == "" or relPath:find("^[/\\]") or relPath:find("[/\\]$") or relPath:find(":", 1, true) then
+        return false
+    end
+    local segments = {}
+    for segment in (relPath .. "/"):gmatch("([^/\\]*)[/\\]") do
+        if segment == "" or segment == "." or segment == ".." or segment:find("[ %.]$")
+           or segment:find("[\0-\31<>:\"|%?%*]") or IsReservedWindowsDeviceName(segment) then
+            return false
+        end
+        table.insert(segments, segment)
+    end
+    local file = segments[#segments]
+    local dot = file and file:match("^.*()%.")
+    return dot ~= nil and dot > 1 and file:sub(dot):lower() == ".exe"
+end
+
+-- Parses a KeelHost module.xml as hostvm/module_registry.cpp parseModuleManifestDetailed() does,
+-- with every check that makes KeelHost leave a module out: root <module> with a name, a min_host
+-- that is a version (packed; 0 when absent or empty), a <library windows="..."> that is a plain
+-- file name (the last one wins), at most one <worker_launcher windows="..."> naming a relative .exe
+-- path, and the direct-child <vmtype name="..."/> declarations.
+-- Returns ({name, version, minHost, vmtypes = {...}, library, workerLauncher}, nil) or (nil, reason).
 function ParseModuleManifest(xml)
     local elements, err = ParseXmlElements(xml)
     if not elements then
@@ -2844,24 +3044,58 @@ function ParseModuleManifest(xml)
     end
     local root = elements[1]
     if not root or root.tag ~= "module" then
-        return nil, "root element is <" .. tostring(root and root.tag) .. ">, not <module>"
+        return nil, "the root element is <" .. tostring(root and root.tag) .. ">, not <module>"
     end
     local modName = root.attrs.name
     if type(modName) ~= "string" or modName == "" then
         return nil, "<module> has no name"
     end
+    local minHost = 0
+    local minHostText = root.attrs.min_host
+    if minHostText ~= nil and minHostText ~= "" then
+        minHost = ParseHostVersion(minHostText)
+        if minHost == nil then
+            return nil, "min_host \"" .. minHostText .. "\" is not a version like 2.26.45.0"
+        end
+    end
+    local library, launcher, launcherSeen = nil, nil, false
     local vmtypes, seen = {}, {}
     for idx = 2, #elements do
         local el = elements[idx]
-        if el.depth == 1 and el.tag == "vmtype" then
-            local vt = el.attrs.name
-            if type(vt) == "string" and vt ~= "" and not seen[vt] then
-                seen[vt] = true
-                table.insert(vmtypes, vt)
+        if el.depth == 1 then
+            if el.tag == "library" then
+                if el.attrs.windows ~= nil then
+                    library = el.attrs.windows
+                end
+            elseif el.tag == "worker_launcher" then
+                if launcherSeen then
+                    return nil, "duplicate <worker_launcher> element"
+                end
+                launcherSeen = true
+                if el.attrs.windows == nil or el.attrs.windows == "" then
+                    return nil, "<worker_launcher> requires a non-empty windows attribute"
+                end
+                launcher = el.attrs.windows
+            elseif el.tag == "vmtype" then
+                local vt = el.attrs.name
+                if type(vt) == "string" and vt ~= "" and not seen[vt] then
+                    seen[vt] = true
+                    table.insert(vmtypes, vt)
+                end
             end
         end
     end
-    return {name = modName, vmtypes = vmtypes}, nil
+    if library == nil or library == "" then
+        return nil, "no <library windows=...> for this platform"
+    end
+    if library == "." or library == ".." or library:find("[/\\]") then
+        return nil, "the library \"" .. library .. "\" is not a plain file name"
+    end
+    if launcher ~= nil and not IsValidWorkerLauncherPath(launcher) then
+        return nil, "the worker launcher must be a relative .exe path within the module"
+    end
+    return {name = modName, version = root.attrs.version, minHost = minHost, vmtypes = vmtypes,
+            library = library, workerLauncher = launcher}, nil
 end
 
 -- Extracts all active <vmtype name="..." /> names from a KeelHost module.xml manifest.
@@ -2885,7 +3119,8 @@ function ExtractModuleManifestVmTypes(xml)
 end
 
 -- Extracts all active direct-child <subvm_info ... vmtype="..." ...> values from a fragment XML
--- (or main config XML). Returns (vmtypesList, nil) on valid XML, or (nil, errorReason) on malformed XML.
+-- (or main config XML). Returns (vmtypesList, nil) on valid XML, or (nil, errorReason) on malformed
+-- or indeterminate XML (see ParseXmlElements).
 function ExtractFragmentVmTypes(xml)
     local elements, err = ParseXmlElements(xml)
     if not elements then
@@ -2909,6 +3144,9 @@ function ExtractFragmentVmTypes(xml)
     return out, nil
 end
 
+-- A module path as KeelHost resolves it: absolute, or relative to KeelHost.exe's directory (the
+-- daemon's working directory). nil for what this installer cannot resolve the same way (a path
+-- relative to a drive's current directory or to the root of the current drive, a share).
 local function ResolveUnderHostDir(hostDir, rawPath)
     if type(rawPath) ~= "string" or rawPath == "" then return nil end
     local p = rawPath:gsub("/", "\\")
@@ -2918,27 +3156,6 @@ local function ResolveUnderHostDir(hostDir, rawPath)
         p = hostDir .. "\\" .. p
     end
     return CollapsePath(p)
-end
-
--- Expands Windows %VAR% references via os.getenv. Returns (expanded, true) when every %VAR%
--- expanded cleanly, or (raw, false, unexpandedVarName) when any placeholder cannot be resolved.
-local function ExpandWindowsEnvVars(raw)
-    if type(raw) ~= "string" or not raw:find("%", 1, true) then
-        return raw, true
-    end
-    local missingVar = nil
-    local expanded = raw:gsub("%%([^%%]+)%%", function(varName)
-        local val = os and os.getenv and os.getenv(varName) or nil
-        if val == nil then
-            if not missingVar then missingVar = varName end
-            return "%" .. varName .. "%"
-        end
-        return val
-    end)
-    if missingVar then
-        return expanded, false, missingVar
-    end
-    return expanded, true
 end
 
 -- Tokenizes a Windows command line (following CommandLineToArgvW quote and backslash rules).
@@ -3000,11 +3217,37 @@ local function SplitWindowsCommandLine(cmdLine)
     return args, nil
 end
 
--- Extracts --module-dir arguments from a Windows service ImagePath in the exact prepend order
--- used by KeelHost hostvm/hostvm_service.cpp (takeModuleDirArguments): each subsequent
--- `--module-dir <dir>` or `--module-dir=<dir>` is placed in front of earlier ones.
--- Returns (dirsList, nil) or (nil, errorReason).
-local function ExtractServiceModuleDirs(imagePath)
+-- Quotes one argument so that SplitWindowsCommandLine (CommandLineToArgvW, the CRT) gives it back
+-- unchanged: a path with blanks, a trailing backslash ("D:\Mods\" becomes "D:\Mods\\") or a quote.
+function QuoteWindowsArgument(arg)
+    arg = tostring(arg)
+    if arg ~= "" and not arg:find('[ \t"]') then
+        return arg
+    end
+    local out, backslashes = {'"'}, 0
+    for ch in arg:gmatch(".") do
+        if ch == "\\" then
+            backslashes = backslashes + 1
+        elseif ch == '"' then
+            table.insert(out, string.rep("\\", backslashes * 2 + 1) .. '"')
+            backslashes = 0
+        else
+            if backslashes > 0 then
+                table.insert(out, string.rep("\\", backslashes))
+                backslashes = 0
+            end
+            table.insert(out, ch)
+        end
+    end
+    table.insert(out, string.rep("\\", backslashes * 2) .. '"')
+    return table.concat(out)
+end
+
+-- The `--module-dir <dir>` / `--module-dir=<dir>` values of a service ImagePath, in command-line
+-- order (KeelHost hostvm/hostvm_service.cpp takeModuleDirArguments() puts each in front of the
+-- ones before it, so the last one is searched first). Empty values, which add no directory, are
+-- left out. Returns (dirs, nil) or (nil, errorReason).
+function ExtractServiceModuleArgs(imagePath)
     if type(imagePath) ~= "string" or imagePath:match("^%s*$") then
         return nil, "empty service ImagePath"
     end
@@ -3034,15 +3277,13 @@ local function ExtractServiceModuleDirs(imagePath)
             if idx + 1 > #argTokens then
                 return nil, "dangling --module-dir without value in service ImagePath"
             end
-            local rawDir = argTokens[idx + 1]
-            if rawDir ~= "" then
-                table.insert(dirs, 1, rawDir)
+            if argTokens[idx + 1] ~= "" then
+                table.insert(dirs, argTokens[idx + 1])
             end
             idx = idx + 2
         elseif tok:sub(1, 13) == "--module-dir=" then
-            local rawDir = tok:sub(14)
-            if rawDir ~= "" then
-                table.insert(dirs, 1, rawDir)
+            if tok:sub(14) ~= "" then
+                table.insert(dirs, tok:sub(14))
             end
             idx = idx + 1
         else
@@ -3052,175 +3293,333 @@ local function ExtractServiceModuleDirs(imagePath)
     return dirs, nil
 end
 
-local function AppendPathEntries(out, rawList)
-    if type(rawList) ~= "string" or rawList == "" then return end
-    for entry in (rawList .. ";"):gmatch("([^;]*);") do
-        local cleaned = entry:match("^%s*(.-)%s*$")
-        if cleaned ~= "" then
-            table.insert(out, cleaned)
-        end
+-- The command line of the host service: KeelHost.exe, the --module-dir arguments (quoted as
+-- needed, in their order) and `daemon <name>` (UPGRADING.md C.3).
+function HostServiceCommandLine(exe, svcName, moduleArgs)
+    local parts = {'"' .. exe .. '"'}
+    for _, dir in ipairs(moduleArgs or {}) do
+        table.insert(parts, "--module-dir")
+        table.insert(parts, QuoteWindowsArgument(dir))
     end
+    table.insert(parts, "daemon")
+    table.insert(parts, svcName)
+    return table.concat(parts, " ")
 end
 
--- Scans installed KeelHost modules following hostvm/hostvm_service.cpp (takeModuleDirArguments +
--- loadModuleRegistry) and hostvm/module_registry.cpp (moduleSearchPath + applyOverrides + scan):
---   1. Built-in "lua" module.
---   2. <module_info name="..." enable="..." path="..."/> overrides from KeelHost\keelhost.xml in
---      document order (enable="0" disables the module and removes any built-in/pinned vmtypes;
---      path="..." pins the module identity so lower-priority copies of the same module name cannot
---      leak older vmtypes).
---   3. Module search directories in exact KeelHost precedence:
---        service ImagePath --module-dir -> KEELHOST_MODULE_PATH (system registry & process env) ->
---        <hostvm_info module_dir="..."> -> KeelHost\modules.
--- Returns (vmtypesSet, scanComplete, scanStatus, scanErrors):
---   - scanStatus == "complete" (scanComplete == true) ONLY when every configured search scope,
---     keelhost.xml (if present), directory listing, and module.xml read/parse succeeded with zero
---     errors AND at least one module manifest was inspected.
---   - scanStatus == "partial_failure" (scanComplete == false) when any service ImagePath, env var,
---     custom search directory, directory enumeration, or manifest read/parse failed.
---   - scanStatus == "unavailable" (scanComplete == false) when no manifests exist or APIs lack support.
--- Callers fail safe and keep fragments untouched whenever scanComplete is false.
-function CollectInstalledHostVmTypes(keelhostDir)
-    local modules = {
-        lua = {name = "lua", builtin = true, vmtypes = {"lua"}},
+local MODULE_PATH_VAR = "KEELHOST_MODULE_PATH"
+local SYSTEM_ENVIRONMENT_KEY = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+
+-- installx.RegQueryValue under HKLM: "ok", value, kind; "missing", nil, "key"|"value" when it is not
+-- there; "error", nil, description when it cannot be read (it may be there).
+local function ReadMachineRegistry(path, name)
+    local value, kind, stage = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, path, name)
+    if value ~= nil then
+        return "ok", value, kind
+    end
+    if kind == 2 then
+        return "missing", nil, stage
+    end
+    return "error", nil, "error " .. tostring(kind) .. " reading the " .. tostring(stage)
+end
+
+-- What the host service is started with, as the service control manager starts it: the
+-- --module-dir arguments of its ImagePath, and KEELHOST_MODULE_PATH from its own Environment
+-- (REG_MULTI_SZ under its key, which wins) or else from the system environment. The installer's
+-- own environment is not the service's: it is compared separately (CollectInstalledHostVmTypes).
+-- A value this installer cannot settle (unreadable, %VAR% the service control manager would
+-- expand in its own environment, an unexpected type, set twice) is recorded as an error.
+local function ReadHostServiceModuleScope(svcName, recordError)
+    local scope = {name = svcName, exists = false, readable = true, moduleArgs = {}}
+    local svcKey = "SYSTEM\\CurrentControlSet\\Services\\" .. svcName
+    local status, imagePath, info = ReadMachineRegistry(svcKey, "ImagePath")
+    if status == "missing" and info == "key" then
+        -- Not registered yet: `KeelHost.exe service install` registers it without --module-dir.
+        scope.envSource = "system"
+    else
+        scope.exists = true
+        if status ~= "ok" or type(imagePath) ~= "string" or imagePath:match("^%s*$") then
+            scope.readable = false
+            recordError("cannot read ImagePath for service " .. svcName .. " ("
+                        .. (status == "ok" and "empty" or status == "missing" and "no ImagePath value"
+                            or tostring(info)) .. ")")
+        else
+            scope.imagePath = imagePath
+            local args, parseErr = ExtractServiceModuleArgs(imagePath)
+            if not args then
+                scope.readable = false
+                recordError("cannot parse --module-dir from service " .. svcName .. " ImagePath: " .. tostring(parseErr))
+            else
+                scope.moduleArgs = args
+                for _, dir in ipairs(args) do
+                    if dir:find("%", 1, true) then
+                        recordError("--module-dir \"" .. dir .. "\" of service " .. svcName
+                                    .. " holds %VAR%, which the service control manager expands in its own environment")
+                    end
+                end
+            end
+        end
+        local envStatus, env, envKind = ReadMachineRegistry(svcKey, "Environment")
+        if envStatus == "ok" then
+            if envKind ~= "multi_sz" then
+                recordError("Environment of service " .. svcName .. " is " .. tostring(envKind) .. ", not REG_MULTI_SZ")
+            else
+                local found, count = nil, 0
+                for _, entry in ipairs(env) do
+                    local name, value = entry:match("^([^=]+)=(.*)$")
+                    if name and name:lower() == MODULE_PATH_VAR:lower() then
+                        found, count = value, count + 1
+                    end
+                end
+                if count > 1 then
+                    recordError("Environment of service " .. svcName .. " sets " .. MODULE_PATH_VAR .. " " .. count .. " times")
+                elseif found ~= nil then
+                    if found:find("%", 1, true) then
+                        recordError(MODULE_PATH_VAR .. " in the Environment of service " .. svcName
+                                    .. " holds %VAR%: cannot tell what the service gets")
+                    end
+                    scope.serviceEnvValue = found
+                end
+            end
+        elseif envStatus == "error" then
+            recordError("cannot read the Environment of service " .. svcName .. " (" .. tostring(envKind) .. ")")
+        end
+    end
+    local sysStatus, sysValue, sysKind = ReadMachineRegistry(SYSTEM_ENVIRONMENT_KEY, MODULE_PATH_VAR)
+    if sysStatus == "ok" then
+        if sysKind ~= "sz" and sysKind ~= "expand_sz" then
+            recordError("system " .. MODULE_PATH_VAR .. " is " .. tostring(sysKind) .. ", not a string")
+        else
+            if sysKind == "expand_sz" and sysValue:find("%", 1, true) then
+                recordError("system " .. MODULE_PATH_VAR .. " is REG_EXPAND_SZ with %VAR% (" .. sysValue
+                            .. "): cannot tell what the service gets")
+            end
+            scope.systemEnvValue = sysValue
+        end
+    elseif sysStatus == "error" then
+        recordError("cannot read the system " .. MODULE_PATH_VAR .. " (" .. tostring(sysKind) .. ")")
+    end
+    if scope.serviceEnvValue ~= nil then
+        scope.envValue, scope.envSource = scope.serviceEnvValue, "service Environment"
+    else
+        scope.envValue, scope.envSource = scope.systemEnvValue, "system environment"
+    end
+    return scope
+end
+
+-- KEELHOST_MODULE_PATH as the daemon reads it in loadModuleRegistry(): the environment it was
+-- started with, each --module-dir put in front (takeModuleDirArguments), then replaced by a global
+-- <env_var name="KEELHOST_MODULE_PATH"> of keelhost.xml when there is one (onDaemonStart() applies
+-- those before it loads the module registry; an empty value removes the variable).
+local function EffectiveModulePath(baseEnv, moduleArgs, siteEnv)
+    if siteEnv ~= nil then
+        return siteEnv
+    end
+    local value = baseEnv or ""
+    for _, dir in ipairs(moduleArgs or {}) do
+        value = (value ~= "") and (dir .. ";" .. value) or dir
+    end
+    return value
+end
+
+-- The entries of a KEELHOST_MODULE_PATH value as moduleSearchPath() splits it (empty ones skipped),
+-- lower-cased and joined, to compare two values.
+local function ModulePathKey(value)
+    local entries = {}
+    for entry in (tostring(value or "") .. ";"):gmatch("([^;]*);") do
+        if entry ~= "" then table.insert(entries, entry:lower()) end
+    end
+    return table.concat(entries, ";")
+end
+
+-- hostvm/module_registry.cpp moduleSearchPath(): each entry of the KEELHOST_MODULE_PATH value, then
+-- <hostvm_info module_dir>, then KeelHost\modules; relative ones under KeelHost.exe's directory, a
+-- directory listed twice kept once. KeelHost takes every entry literally (no %VAR% expansion, no
+-- trimming): an entry with leading or trailing blanks, or one it would resolve differently from
+-- this installer, is recorded as an error.
+local function ModuleSearchDirs(keelhostDir, envValue, configDir, recordError)
+    local dirs, seen = {}, {}
+    local function add(raw, explicit, origin)
+        if raw:match("^%s") or raw:match("%s$") then
+            recordError("module search path entry \"" .. raw .. "\" (" .. origin .. ") has leading or trailing blanks")
+            return
+        end
+        local resolved = ResolveUnderHostDir(keelhostDir, raw)
+        if not resolved then
+            recordError("unresolvable module search path: " .. raw .. " (" .. origin .. ")")
+            return
+        end
+        if not seen[resolved:lower()] then
+            seen[resolved:lower()] = true
+            table.insert(dirs, {path = resolved, explicit = explicit, origin = origin})
+        end
+    end
+    for entry in (tostring(envValue or "") .. ";"):gmatch("([^;]*);") do
+        if entry ~= "" then add(entry, true, MODULE_PATH_VAR) end
+    end
+    if type(configDir) == "string" and configDir ~= "" then
+        add(configDir, true, "<hostvm_info module_dir>")
+    end
+    add(keelhostDir .. "\\modules", false, "default")
+    return dirs
+end
+
+-- Reads the module.xml of `dir`: the manifest; or nil, "missing" when there is none (the file is
+-- not there: ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND); or nil, "error", why when it cannot be
+-- read or KeelHost would refuse it. Read directly: an attribute query that fails is no proof that
+-- the file is not there.
+local function LoadModuleManifest(dir)
+    local manifestPath = dir .. "\\module.xml"
+    local xml, readErr = installx.FileReadText(manifestPath)
+    if type(xml) ~= "string" then
+        if readErr == 2 or readErr == 3 then
+            return nil, "missing", manifestPath
+        end
+        return nil, "error", "cannot read module manifest " .. manifestPath .. " (error " .. tostring(readErr) .. ")"
+    end
+    local manifest, parseErr = ParseModuleManifest(xml)
+    if not manifest then
+        return nil, "error", "cannot parse module manifest " .. manifestPath .. ": " .. tostring(parseErr)
+    end
+    return manifest
+end
+
+-- One evaluation of KeelHost's ModuleRegistry (hostvm/module_registry.cpp: addBuiltin lua,
+-- applyOverrides, scan) for one module search path, with the host version KeelHost compares
+-- min_host with. A manifest that cannot be read or validated is recorded as an error instead of
+-- being guessed at; every other rule is KeelHost's:
+--   * a module that needs a newer host is left out without taking its name: a compatible copy
+--     further down the search path (KeelHost\modules) still provides its vmtypes;
+--   * a <module_info path> whose module needs a newer host, or names another module, blocks that
+--     module name (blockIdentity): no other copy takes over and its vmtypes are blocked;
+--   * enable="0" drops a module, built in or not; a pinned module keeps the others of its name out;
+--   * the first module of a name wins, and a vmtype belongs to the first module providing it.
+local function EvaluateModuleRegistry(keelhostDir, overrides, searchDirs, hostVersion, recordError)
+    local reg = {
+        modules = {lua = {name = "lua", builtin = true, vmtypes = {"lua"}}},
+        provider = {lua = "lua"},
+        pinned = {}, disabled = {}, disabledVmtypes = {},
+        blockedModules = {}, blockedVmtypes = {},
+        incompatible = {}, manifestsSeen = 0,
     }
-    local vmtypeProvider = {lua = "lua"}
-    local disabled = {}
-    local pinned = {}
-    local blocked = {}
-    local scanErrors = {}
-    local manifestsSeen = 0
 
-    local function recordError(msg)
-        table.insert(scanErrors, msg)
+    local function blockVmtypeIfUnclaimed(vt, owner, reason)
+        if vt == "" or reg.disabledVmtypes[vt] then return end
+        local prov = reg.provider[vt]
+        if prov ~= nil then
+            local mod = reg.modules[prov]
+            if mod and (not mod.builtin or prov ~= owner) then
+                return
+            end
+            reg.provider[vt] = nil
+        end
+        reg.blockedVmtypes[vt] = reason
     end
 
-    if not installx.FileReadText or not installx.FilePathListDirs then
-        return {lua = true}, false, "unavailable", scanErrors
+    local function blockIdentity(name, vmtypes, reason)
+        local all = {}
+        for _, vt in ipairs(vmtypes) do table.insert(all, vt) end
+        if name ~= "" and not reg.disabled[name] then
+            local existing = reg.modules[name]
+            if existing and not existing.builtin then
+                return
+            end
+            if existing and existing.builtin then
+                for _, vt in ipairs(existing.vmtypes) do
+                    reg.provider[vt] = nil
+                    table.insert(all, vt)
+                end
+                reg.modules[name] = nil
+            end
+            reg.blockedModules[name] = reason
+        end
+        for _, vt in ipairs(all) do
+            blockVmtypeIfUnclaimed(vt, name, reason)
+        end
     end
 
-    local function registerPlugin(manifest, expectedName, sourceDir)
-        local modName = manifest.name
-        if expectedName ~= nil and expectedName ~= "" then
-            if modName ~= expectedName then
-                blocked[expectedName] = true
-                installx.LogPrint("WARNING: <module_info name=\"" .. expectedName .. "\"> in "
-                                  .. sourceDir .. " holds module " .. modName .. "; module left out")
+    -- ModuleRegistry::addPlugin(): true when the module of `dir` was registered.
+    local function addPlugin(dir, manifest, expectedName)
+        local name = manifest.name
+        if expectedName ~= nil then
+            if name ~= expectedName then
+                local msg = "<module_info name=\"" .. expectedName .. "\"> left out: " .. dir .. " holds module " .. name
+                blockIdentity(expectedName, {}, msg)
+                installx.LogPrint("WARNING: " .. msg)
                 return false
             end
         else
-            if disabled[modName] or pinned[modName] or blocked[modName] then
+            if reg.disabled[name] then
+                for _, vt in ipairs(manifest.vmtypes) do reg.disabledVmtypes[vt] = name end
                 return false
             end
+            if reg.pinned[name] then return false end
+            local blockedReason = reg.blockedModules[name]
+            if blockedReason then
+                for _, vt in ipairs(manifest.vmtypes) do blockVmtypeIfUnclaimed(vt, name, blockedReason) end
+                return false
+            end
+            for _, vt in ipairs(manifest.vmtypes) do
+                if reg.blockedVmtypes[vt] then return false end
+            end
         end
-
-        local existing = modules[modName]
+        if manifest.minHost > hostVersion then
+            local msg = "module " .. name .. " in " .. dir .. " needs a newer host (min_host "
+                        .. FormatHostVersion(manifest.minHost) .. ", KeelHost " .. FormatHostVersion(hostVersion) .. ")"
+            table.insert(reg.incompatible, msg)
+            if expectedName ~= nil then
+                blockIdentity(expectedName, manifest.vmtypes, msg)
+            end
+            return false
+        end
+        local existing = reg.modules[name]
         if existing and not existing.builtin then
             return false
         end
         for _, vt in ipairs(manifest.vmtypes) do
-            local owner = vmtypeProvider[vt]
-            if owner ~= nil and owner ~= modName then
+            local owner = reg.provider[vt]
+            if owner ~= nil and owner ~= name then
                 return false
             end
         end
-        if existing and existing.builtin then
-            for _, vt in ipairs(existing.vmtypes) do
-                vmtypeProvider[vt] = nil
-            end
-            modules[modName] = nil
+        if existing then
+            for _, vt in ipairs(existing.vmtypes) do reg.provider[vt] = nil end
+            reg.modules[name] = nil
         end
-        modules[modName] = {name = modName, builtin = false, vmtypes = manifest.vmtypes, dir = sourceDir}
-        for _, vt in ipairs(manifest.vmtypes) do
-            vmtypeProvider[vt] = modName
-        end
+        reg.modules[name] = {name = name, builtin = false, vmtypes = manifest.vmtypes, dir = dir}
+        for _, vt in ipairs(manifest.vmtypes) do reg.provider[vt] = name end
         return true
     end
 
-    -- Step 1: Parse KeelHost\keelhost.xml (when present) for <hostvm_info module_dir> and
-    -- <module_info> overrides, and apply overrides before directory scanning.
-    local siteConfig = keelhostDir .. "\\keelhost.xml"
-    local configModuleDir = nil
-    local moduleOverrides = {}
-    if installx.FilePathExists(siteConfig) then
-        local siteXml, readErr = installx.FileReadText(siteConfig)
-        if type(siteXml) ~= "string" then
-            recordError("cannot read " .. siteConfig .. " (error " .. tostring(readErr) .. ")")
-        else
-            local elements, parseErr = ParseXmlElements(siteXml)
-            if not elements then
-                recordError("cannot parse " .. siteConfig .. ": " .. tostring(parseErr))
-            else
-                local root = elements[1]
-                if not root or (root.tag ~= "hostvm_server" and root.tag ~= "hostvm") then
-                    recordError("unexpected root element in " .. siteConfig .. ": <" .. tostring(root and root.tag) .. ">")
-                else
-                    for idx = 2, #elements do
-                        local el = elements[idx]
-                        if el.depth == 1 then
-                            if el.tag == "hostvm_info" and configModuleDir == nil then
-                                local md = el.attrs.module_dir
-                                if type(md) == "string" and md ~= "" then
-                                    configModuleDir = md
-                                end
-                            elseif el.tag == "module_info" then
-                                table.insert(moduleOverrides, {
-                                    name = el.attrs.name,
-                                    enable = el.attrs.enable,
-                                    path = el.attrs.path,
-                                })
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    for _, ov in ipairs(moduleOverrides) do
+    -- ModuleRegistry::applyOverrides(), in document order.
+    for _, ov in ipairs(overrides) do
         local name = ov.name
         if type(name) == "string" and name ~= "" then
-            local enableVal = ov.enable
-            local isDisabled = (enableVal ~= nil and enableVal ~= "" and tonumber(enableVal) == 0)
-            if isDisabled then
-                local existing = modules[name]
+            if not ov.enable then
+                local existing = reg.modules[name]
                 if existing then
                     for _, vt in ipairs(existing.vmtypes) do
-                        vmtypeProvider[vt] = nil
+                        reg.provider[vt] = nil
+                        reg.disabledVmtypes[vt] = name
                     end
-                    modules[name] = nil
+                    reg.modules[name] = nil
                 end
-                pinned[name] = nil
-                blocked[name] = nil
-                disabled[name] = true
-            elseif not disabled[name] and type(ov.path) == "string" and ov.path ~= "" then
-                local expanded, expOk, missingVar = ExpandWindowsEnvVars(ov.path)
-                if not expOk then
-                    recordError("unexpanded env %" .. tostring(missingVar) .. "% in <module_info name=\""
-                                .. name .. "\" path=\"" .. ov.path .. "\">")
+                reg.pinned[name] = nil
+                reg.blockedModules[name] = nil
+                reg.disabled[name] = true
+            elseif not reg.disabled[name] and type(ov.path) == "string" and ov.path ~= "" then
+                local resolved = ResolveUnderHostDir(keelhostDir, ov.path)
+                if not resolved then
+                    recordError("unresolvable <module_info path=\"" .. ov.path .. "\"> for module " .. name)
                 else
-                    local resolved = ResolveUnderHostDir(keelhostDir, expanded)
-                    if not resolved then
-                        recordError("unresolvable <module_info path=\"" .. ov.path .. "\"> for module " .. name)
+                    local manifest, status, why = LoadModuleManifest(resolved)
+                    if not manifest then
+                        recordError(status == "missing"
+                                    and ("missing pinned manifest " .. why .. " for module " .. name)
+                                    or ("pinned module " .. name .. ": " .. why))
                     else
-                        local manifestPath = resolved .. "\\module.xml"
-                        if not installx.FilePathExists(manifestPath) then
-                            recordError("missing pinned manifest " .. manifestPath .. " for module " .. name)
-                        else
-                            local xml, readErr = installx.FileReadText(manifestPath)
-                            if type(xml) ~= "string" then
-                                recordError("cannot read pinned manifest " .. manifestPath .. " (error " .. tostring(readErr) .. ")")
-                            else
-                                local manifest, parseErr = ParseModuleManifest(xml)
-                                if not manifest then
-                                    recordError("cannot parse pinned manifest " .. manifestPath .. ": " .. tostring(parseErr))
-                                else
-                                    manifestsSeen = manifestsSeen + 1
-                                    if registerPlugin(manifest, name, resolved) then
-                                        pinned[name] = true
-                                    end
-                                end
-                            end
+                        reg.manifestsSeen = reg.manifestsSeen + 1
+                        if addPlugin(resolved, manifest, name) then
+                            reg.pinned[name] = true
                         end
                     end
                 end
@@ -3228,85 +3627,11 @@ function CollectInstalledHostVmTypes(keelhostDir)
         end
     end
 
-    -- Step 2: Assemble module search path in exact KeelHost precedence:
-    --   service ImagePath --module-dir -> KEELHOST_MODULE_PATH -> <hostvm_info module_dir> -> KeelHost\modules
-    local rawSearchDirs = {}
-    if installx.RegGetValue and HRootKey then
-        local svcName = _hostServiceName or ActiveHostServiceName()
-        if ServiceExists(svcName) then
-            local svcKey = "SYSTEM\\CurrentControlSet\\Services\\" .. svcName
-            local imagePath = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, svcKey, "ImagePath")
-            if type(imagePath) ~= "string" or imagePath:match("^%s*$") then
-                recordError("cannot read ImagePath for service " .. svcName)
-            else
-                local svcDirs, parseErr = ExtractServiceModuleDirs(imagePath)
-                if not svcDirs then
-                    recordError("cannot parse --module-dir from service " .. svcName .. " ImagePath: " .. tostring(parseErr))
-                else
-                    for _, entry in ipairs(svcDirs) do
-                        AppendPathEntries(rawSearchDirs, entry)
-                    end
-                end
-            end
-        end
-
-        local sysEnvPath = installx.RegGetValue(
-            HRootKey.HKEY_LOCAL_MACHINE,
-            "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
-            "KEELHOST_MODULE_PATH")
-        if type(sysEnvPath) == "string" and sysEnvPath ~= "" then
-            AppendPathEntries(rawSearchDirs, sysEnvPath)
-        end
-    end
-    local procEnvPath = os and os.getenv and os.getenv("KEELHOST_MODULE_PATH") or nil
-    if type(procEnvPath) == "string" and procEnvPath ~= "" then
-        AppendPathEntries(rawSearchDirs, procEnvPath)
-    end
-    if type(configModuleDir) == "string" and configModuleDir ~= "" then
-        table.insert(rawSearchDirs, configModuleDir)
-    end
-
-    local orderedDirs = {}
-    local seenDirs = {}
-    local function addSearchDir(rawEntry, explicit)
-        local expanded, expOk, missingVar = ExpandWindowsEnvVars(rawEntry)
-        if not expOk then
-            recordError("unexpanded env %" .. tostring(missingVar) .. "% in module search path: " .. rawEntry)
-            return
-        end
-        local expandedParts = {}
-        AppendPathEntries(expandedParts, expanded)
-        if #expandedParts == 0 then
-            return
-        end
-        for _, part in ipairs(expandedParts) do
-            local resolved = ResolveUnderHostDir(keelhostDir, part)
-            if not resolved then
-                recordError("unresolvable module search path: " .. part)
-            else
-                local key = resolved:lower()
-                if not seenDirs[key] then
-                    seenDirs[key] = true
-                    table.insert(orderedDirs, {path = resolved, explicit = explicit})
-                end
-            end
-        end
-    end
-
-    for _, rawEntry in ipairs(rawSearchDirs) do
-        addSearchDir(rawEntry, true)
-    end
-    addSearchDir(keelhostDir .. "\\modules", false)
-
-    -- Step 3: Scan every directory in precedence order; any directory access/enumeration error or
-    -- manifest read/parse error marks the scan incomplete so callers fail safe.
-    for _, entry in ipairs(orderedDirs) do
+    -- ModuleRegistry::scan(): <dir>\<subdirectory>\module.xml, subdirectories in name order.
+    for _, entry in ipairs(searchDirs) do
         local dir = entry.path
-        if not installx.FilePathExists(dir) then
-            if entry.explicit then
-                recordError("inaccessible module search directory: " .. dir)
-            end
-        else
+        local kind, probeErr = installx.FilePathProbe(dir)
+        if kind == "dir" then
             local subdirs, listErr = installx.FilePathListDirs(dir)
             if type(subdirs) ~= "table" then
                 recordError("cannot enumerate module directory " .. dir .. " (error " .. tostring(listErr) .. ")")
@@ -3314,63 +3639,256 @@ function CollectInstalledHostVmTypes(keelhostDir)
                 table.sort(subdirs)
                 for _, sub in ipairs(subdirs) do
                     local subDir = dir .. "\\" .. sub
-                    local manifestPath = subDir .. "\\module.xml"
-                    if installx.FilePathExists(manifestPath) then
-                        local xml, readErr = installx.FileReadText(manifestPath)
-                        if type(xml) ~= "string" then
-                            recordError("cannot read module manifest " .. manifestPath .. " (error " .. tostring(readErr) .. ")")
-                        else
-                            local manifest, parseErr = ParseModuleManifest(xml)
-                            if not manifest then
-                                recordError("cannot parse module manifest " .. manifestPath .. ": " .. tostring(parseErr))
-                            else
-                                manifestsSeen = manifestsSeen + 1
-                                registerPlugin(manifest, nil, subDir)
+                    local manifest, status, why = LoadModuleManifest(subDir)
+                    if manifest then
+                        reg.manifestsSeen = reg.manifestsSeen + 1
+                        addPlugin(subDir, manifest, nil)
+                    elseif status == "error" then
+                        recordError(why)
+                    end
+                end
+            end
+        elseif kind == nil then
+            recordError("cannot query module search directory " .. dir .. " (error " .. tostring(probeErr) .. ")")
+        elseif kind == false then
+            if entry.explicit then
+                recordError("inaccessible module search directory: " .. dir .. " (" .. entry.origin .. ", error "
+                            .. tostring(probeErr) .. ")")
+            end
+        else
+            recordError("module search path " .. dir .. " is not a directory")
+        end
+    end
+
+    local provided = {}
+    for vt in pairs(reg.provider) do provided[vt] = true end
+    local blocked = {}
+    for vt, reason in pairs(reg.blockedVmtypes) do
+        if not provided[vt] then blocked[vt] = reason end
+    end
+    return {provided = provided, blocked = blocked, incompatible = reg.incompatible,
+            manifestsSeen = reg.manifestsSeen}
+end
+
+-- The host version KeelHost compares min_host with: what `KeelHost.exe version` of the KeelHost.exe
+-- this setup put in place prints (HOSTVM_VERSION, e.g. "3.26.12.2"; the executable carries no
+-- version resource). Returns the packed version and its text, or nil and why.
+function BundledHostVersion(keelhostDir)
+    local exe = keelhostDir .. "\\KeelHost.exe"
+    local kind, probeErr = installx.FilePathProbe(exe)
+    if kind ~= "file" then
+        return nil, "cannot find " .. exe .. " (" .. tostring(kind) .. ", error " .. tostring(probeErr) .. ")"
+    end
+    local exitCode, output = installx.ProcessCaptureOutput('"' .. exe .. '" version', 30)
+    if exitCode == nil then
+        return nil, "cannot run \"" .. exe .. "\" version (error " .. tostring(output) .. ")"
+    end
+    local line = tostring(output or ""):match("^%s*(.-)%s*$")
+    local value = (exitCode == 0) and ParseHostVersion(line) or nil
+    if value == nil then
+        return nil, "\"" .. exe .. "\" version exited " .. tostring(exitCode) .. " printing \"" .. line
+                    .. "\", not a version like 3.26.12.2"
+    end
+    return value, line
+end
+
+-- The --module-dir arguments of the host service the last scan relied on ({name, args}), so that
+-- PostSetup gives the service exactly these when it points it at KeelHost.exe; nil when the scan
+-- could not read them.
+local _hostServiceModuleScope = nil
+
+-- Scans installed KeelHost modules the way the KeelHost.exe this setup installs would see them when
+-- the service control manager starts the host service: hostvm/hostvm_service.cpp
+-- (takeModuleDirArguments, onDaemonStart, loadModuleRegistry) and hostvm/module_registry.cpp
+-- (moduleSearchPath, applyOverrides, scan, addPlugin) with the host version of that KeelHost.exe.
+--   1. Built-in "lua" module.
+--   2. keelhost.xml: <module_info name enable path> in document order, <hostvm_info module_dir>,
+--      and a global <env_var name="KEELHOST_MODULE_PATH"> (which replaces the service's value).
+--   3. Module search path: KEELHOST_MODULE_PATH as the service gets it (its own Environment, else
+--      the system environment) with its ImagePath's --module-dir in front -> <hostvm_info
+--      module_dir> -> KeelHost\modules.
+-- The installer's own KEELHOST_MODULE_PATH is not the service's. When it differs, the scan warns and
+-- also evaluates the search path with it, and a vmtype counts as provided when either evaluation
+-- provides it: a fragment the service can use is never disabled because of the installer's
+-- environment, nor one the installer's environment provides.
+-- Returns (vmtypesSet, scanComplete, scanStatus, scanErrors, details):
+--   - "complete" (scanComplete == true) only when everything above was read and settled and at
+--     least one module manifest was inspected;
+--   - "partial_failure" when anything could not be read or settled (an unreadable registry value,
+--     path or manifest, a manifest KeelHost would refuse, an undeterminable host version, ...);
+--   - "unavailable" when no manifest exists or the APIs are missing.
+--   details: {hostVersion, blocked = {vmtype = reason}, incompatible = {...}, envMismatch}.
+-- Callers fail safe and keep fragments untouched whenever scanComplete is false.
+function CollectInstalledHostVmTypes(keelhostDir)
+    local scanErrors, recorded = {}, {}
+    local details = {blocked = {}, incompatible = {}}
+    -- Both evaluations of the search path (see below) may meet the same problem: recorded once.
+    local function recordError(msg)
+        if not recorded[msg] then
+            recorded[msg] = true
+            table.insert(scanErrors, msg)
+        end
+    end
+    _hostServiceModuleScope = nil
+
+    if not installx.FileReadText or not installx.FilePathListDirs or not installx.FilePathProbe
+       or not installx.RegQueryValue or not installx.ProcessCaptureOutput then
+        return {lua = true}, false, "unavailable", scanErrors, details
+    end
+
+    local hostVersion, hostVersionText = BundledHostVersion(keelhostDir)
+    if hostVersion == nil then
+        recordError("cannot determine the KeelHost host version: " .. tostring(hostVersionText))
+        hostVersion = 0xFFFFFFFF
+    else
+        details.hostVersion = hostVersionText
+    end
+
+    -- keelhost.xml, read directly: not there means no overrides; any other read error is an error.
+    local siteConfig = keelhostDir .. "\\keelhost.xml"
+    local configModuleDir, siteEnv = nil, nil
+    local overrides = {}
+    local siteXml, readErr = installx.FileReadText(siteConfig)
+    if type(siteXml) ~= "string" then
+        if readErr ~= 2 and readErr ~= 3 then
+            recordError("cannot read " .. siteConfig .. " (error " .. tostring(readErr) .. ")")
+        end
+    else
+        local elements, parseErr = ParseXmlElements(siteXml)
+        if not elements then
+            recordError("cannot parse " .. siteConfig .. ": " .. tostring(parseErr))
+        else
+            local root = elements[1]
+            if not root or (root.tag ~= "hostvm_server" and root.tag ~= "hostvm") then
+                recordError("unexpected root element in " .. siteConfig .. ": <" .. tostring(root and root.tag) .. ">")
+            else
+                local infoCount, envCount = 0, 0
+                for idx = 2, #elements do
+                    local el = elements[idx]
+                    if el.depth == 1 then
+                        if el.tag == "hostvm_info" then
+                            infoCount = infoCount + 1
+                            configModuleDir = el.attrs.module_dir
+                        elseif el.tag == "module_info" then
+                            local enableText = el.attrs.enable
+                            local enable = true
+                            if enableText ~= nil then
+                                local number = enableText:match("^%d+$") and tonumber(enableText) or nil
+                                if number == nil or number > 255 then
+                                    recordError("<module_info name=\"" .. tostring(el.attrs.name) .. "\" enable=\""
+                                                .. enableText .. "\"> is not a number 0-255")
+                                else
+                                    enable = number ~= 0
+                                end
                             end
+                            table.insert(overrides, {name = el.attrs.name, enable = enable, path = el.attrs.path})
+                        elseif el.tag == "env_var" and type(el.attrs.name) == "string"
+                               and el.attrs.name:lower() == MODULE_PATH_VAR:lower() then
+                            envCount = envCount + 1
+                            siteEnv = el.attrs.value or ""
                         end
                     end
+                end
+                if infoCount > 1 then
+                    recordError(siteConfig .. " has " .. infoCount .. " <hostvm_info> elements")
+                end
+                if envCount > 1 then
+                    recordError(siteConfig .. " sets " .. MODULE_PATH_VAR .. " " .. envCount .. " times")
                 end
             end
         end
     end
 
-    local vmtypes = {}
-    for vt in pairs(vmtypeProvider) do
-        vmtypes[vt] = true
+    local svcName = _hostServiceName or ActiveHostServiceName()
+    local scope = ReadHostServiceModuleScope(svcName, recordError)
+    if scope.readable then
+        _hostServiceModuleScope = {name = svcName, args = scope.moduleArgs}
     end
+
+    local function evaluate(baseEnv)
+        local value = EffectiveModulePath(baseEnv, scope.moduleArgs, siteEnv)
+        return EvaluateModuleRegistry(keelhostDir, overrides,
+                                      ModuleSearchDirs(keelhostDir, value, configModuleDir, recordError),
+                                      hostVersion, recordError)
+    end
+
+    local result = evaluate(scope.envValue)
+    local vmtypes, manifestsSeen = {}, result.manifestsSeen
+    for vt in pairs(result.provided) do vmtypes[vt] = true end
+    for vt, reason in pairs(result.blocked) do details.blocked[vt] = reason end
+    for _, msg in ipairs(result.incompatible) do table.insert(details.incompatible, msg) end
+
+    local procEnv = os and os.getenv and os.getenv(MODULE_PATH_VAR) or nil
+    if siteEnv == nil and ModulePathKey(procEnv) ~= ModulePathKey(scope.envValue) then
+        details.envMismatch = {process = procEnv or "", service = scope.envValue or "", source = scope.envSource}
+        installx.LogPrint("WARNING: this installer's " .. MODULE_PATH_VAR .. " (\"" .. tostring(procEnv or "")
+                          .. "\") differs from the one service " .. svcName .. " is started with (\""
+                          .. tostring(scope.envValue or "") .. "\", " .. tostring(scope.envSource)
+                          .. "); modules found under either are kept usable and no fragment is disabled for a"
+                          .. " vmtype either provides")
+        local alt = evaluate(procEnv)
+        for vt in pairs(alt.provided) do
+            if not vmtypes[vt] then
+                vmtypes[vt] = true
+                installx.LogPrint("WARNING: vmtype " .. vt .. " is provided only through this installer's "
+                                  .. MODULE_PATH_VAR .. "; the service does not see it")
+            end
+        end
+        for vt, reason in pairs(alt.blocked) do
+            if not vmtypes[vt] then details.blocked[vt] = reason end
+        end
+        if alt.manifestsSeen > manifestsSeen then manifestsSeen = alt.manifestsSeen end
+    end
+    for vt in pairs(vmtypes) do details.blocked[vt] = nil end
+    for _, msg in ipairs(details.incompatible) do
+        installx.LogPrint("WARNING: " .. msg .. "; left out as KeelHost leaves it out")
+    end
+
     if #scanErrors > 0 then
-        return vmtypes, false, "partial_failure", scanErrors
+        return vmtypes, false, "partial_failure", scanErrors, details
     end
     if manifestsSeen == 0 then
-        return vmtypes, false, "unavailable", scanErrors
+        return vmtypes, false, "unavailable", scanErrors, details
     end
-    return vmtypes, true, "complete", scanErrors
+    return vmtypes, true, "complete", scanErrors, details
 end
 
--- Returns an ordered list of vmtypes declared in `xmlPath` that are absent from `installedVmTypes`.
-local function FindMissingFragmentVmTypes(xmlPath, installedVmTypes, scanComplete)
+-- What a fragment declares against what the scan found. Returns (missing, status):
+--   status "ok": missing lists the vmtypes no installed module provides (empty when all are);
+--   status "indeterminate": the fragment cannot be read or parsed (or uses a DTD/entity this
+--     installer does not evaluate), or names a vmtype whose module KeelHost blocks because of a
+--     configuration error (a pinned module that needs a newer host): missing is empty and the
+--     fragment is left as it is.
+local function FindMissingFragmentVmTypes(xmlPath, installedVmTypes, scanComplete, blockedVmTypes)
     if not scanComplete or not installx.FileReadText then
-        return {}
+        return {}, "indeterminate"
     end
     local xml, readErr = installx.FileReadText(xmlPath)
     if type(xml) ~= "string" then
         installx.LogPrint("WARNING: cannot read fragment " .. xmlPath .. " (error " .. tostring(readErr)
                           .. "); leaving fragment untouched")
-        return {}
+        return {}, "indeterminate"
     end
     local declared, parseErr = ExtractFragmentVmTypes(xml)
     if declared == nil then
         installx.LogPrint("WARNING: cannot parse fragment " .. xmlPath .. ": " .. tostring(parseErr)
                           .. "; leaving fragment untouched")
-        return {}
+        return {}, "indeterminate"
     end
     local missing = {}
     for _, vt in ipairs(declared) do
         if not installedVmTypes[vt] then
+            local blockedReason = blockedVmTypes and blockedVmTypes[vt]
+            if blockedReason then
+                installx.LogPrint("WARNING: fragment " .. xmlPath .. " uses vmtype " .. vt
+                                  .. ", which KeelHost blocks (" .. tostring(blockedReason)
+                                  .. "); leaving fragment untouched")
+                return {}, "indeterminate"
+            end
             table.insert(missing, vt)
         end
     end
-    return missing
+    return missing, "ok"
 end
 
 -- Picks a non-conflicting `<name>.disabled[-N]` path inside `directory` for disabling an active
@@ -3416,7 +3934,7 @@ end
 -- Fragments declaring a vmtype not provided by any installed KeelHost module are backed up as
 -- `<name>.disabled` instead of activated so KeelHost never enters a crash-loop.
 -- Returns migrated count (or nil and offending path on error).
-local function MigrateFragmentsFromDir(srcDir, dstDir, installedVmTypes, hasManifests, disabledNames)
+local function MigrateFragmentsFromDir(srcDir, dstDir, installedVmTypes, hasManifests, disabledNames, blockedVmTypes)
     if not installx.FilePathExists(srcDir) then
         return 0
     end
@@ -3431,7 +3949,7 @@ local function MigrateFragmentsFromDir(srcDir, dstDir, installedVmTypes, hasMani
         if name:lower():match("%.xml$") then
             local src = srcDir .. "\\" .. name
             local dst = dstDir .. "\\" .. name
-            local missing = FindMissingFragmentVmTypes(src, installedVmTypes, hasManifests)
+            local missing = FindMissingFragmentVmTypes(src, installedVmTypes, hasManifests, blockedVmTypes)
             if #missing > 0 then
                 if not installx.FilePathExists(dst) then
                     local disabledDst = dstDir .. "\\" .. name .. ".disabled"
@@ -3491,7 +4009,8 @@ function InstallHostFragments()
         return failed(legacyPending)
     end
 
-    local installedVmTypes, hasModuleManifests, scanStatus, scanErrors = CollectInstalledHostVmTypes(keelhostDir)
+    local installedVmTypes, hasModuleManifests, scanStatus, scanErrors, scanDetails = CollectInstalledHostVmTypes(keelhostDir)
+    local blockedVmTypes = scanDetails and scanDetails.blocked or {}
     if not hasModuleManifests and scanErrors and #scanErrors > 0 then
         installx.LogPrint("WARNING: KeelHost module scan incomplete (" .. tostring(scanStatus)
                           .. "); keeping existing/migrated fragments untouched to avoid disabling working extensions. Details: "
@@ -3519,7 +4038,7 @@ function InstallHostFragments()
     local strayDir = keelhostDir .. "\\hostvm.d"
     if installx.FilePathExists(strayDir) then
         local moved, badPath = MigrateFragmentsFromDir(strayDir, directory, installedVmTypes,
-                                                       hasModuleManifests, disabledNames)
+                                                       hasModuleManifests, disabledNames, blockedVmTypes)
         if moved == nil then return failed(badPath) end
         if not MoveToLegacyBackup(strayDir, keelhostDir, "hostvm.d") then
             ErrorHint(_strResource.KEELHOST_STALE_FAILED .. strayDir)
@@ -3566,7 +4085,7 @@ function InstallHostFragments()
             for _, name in ipairs(files) do
                 if name:lower():match("%.xml$") then
                     local path = directory .. "\\" .. name
-                    local missing = FindMissingFragmentVmTypes(path, installedVmTypes, hasModuleManifests)
+                    local missing = FindMissingFragmentVmTypes(path, installedVmTypes, hasModuleManifests, blockedVmTypes)
                     if #missing > 0 then
                         if legacyFragmentNames[name:lower()] then
                             local ok, disabledPath = DisableActiveFragmentFile(directory, name)
@@ -3614,9 +4133,13 @@ function InstallHostFragments()
         end
         local migrated, disabled = 0, 0
         for _, entry in ipairs(legacySources) do
-            local missing = FindMissingFragmentVmTypes(entry.src, installedVmTypes, hasModuleManifests)
-            if #missing > 0 then
-                if installx.FilePathExists(entry.dst) then
+            if installx.FilePathExists(entry.dst) then
+                -- An interrupted run already put this fragment in place, and the site may have
+                -- edited it since: what the active copy says now decides, not the legacy source.
+                -- It is disabled only when it names a vmtype no module provides; one that is valid
+                -- or cannot be settled stays as it is.
+                local missing = FindMissingFragmentVmTypes(entry.dst, installedVmTypes, hasModuleManifests, blockedVmTypes)
+                if #missing > 0 then
                     local ok, disabledPath = DisableActiveFragmentFile(directory, entry.name)
                     if not ok then
                         installx.LogPrint("Legacy fragment disable interrupted at " .. entry.dst .. "; retry will resume")
@@ -3625,7 +4148,16 @@ function InstallHostFragments()
                     disabled = disabled + 1
                     installx.LogPrint("WARNING: disabled legacy fragment " .. entry.dst .. " -> " .. disabledPath
                                       .. " (missing module for vmtype: " .. table.concat(missing, ", ") .. ")")
+                    RecordUniqueName(disabledNames, entry.name)
                 else
+                    installx.LogPrint("Keep already migrated fragment: " .. entry.dst)
+                    if not MigratePyScriptsForXml(entry.dst, true) then
+                        return false
+                    end
+                end
+            else
+                local missing = FindMissingFragmentVmTypes(entry.src, installedVmTypes, hasModuleManifests, blockedVmTypes)
+                if #missing > 0 then
                     local disabledDst = directory .. "\\" .. entry.name .. ".disabled"
                     if not installx.FilePathExists(disabledDst) then
                         local ok, copyErr = installx.FilePathCopy(entry.src, disabledDst, true)
@@ -3638,10 +4170,8 @@ function InstallHostFragments()
                     disabled = disabled + 1
                     installx.LogPrint("WARNING: disabled legacy fragment " .. entry.name .. " -> " .. entry.name
                                       .. ".disabled (missing module for vmtype: " .. table.concat(missing, ", ") .. ")")
-                end
-                RecordUniqueName(disabledNames, entry.name)
-            else
-                if not installx.FilePathExists(entry.dst) then
+                    RecordUniqueName(disabledNames, entry.name)
+                else
                     local ok, copyErr = installx.FilePathCopy(entry.src, entry.dst, true)
                     if not ok and copyErr ~= 80 and copyErr ~= 183 then
                         if installx.FilePathExists(entry.dst) then installx.FilePathDelete(entry.dst) end
@@ -3653,9 +4183,9 @@ function InstallHostFragments()
                         migrated = migrated + 1
                         installx.LogPrint("Migrated legacy fragment: " .. entry.src .. " -> " .. entry.dst)
                     end
-                end
-                if not MigratePyScriptsForXml(entry.dst, true) then
-                    return false
+                    if not MigratePyScriptsForXml(entry.dst, true) then
+                        return false
+                    end
                 end
             end
         end
@@ -4369,6 +4899,7 @@ local function RunPostSetupBody()
     _missingPyScripts = {}
     _pyhostvmMigratedScripts = {}
     _keptPyHostVMInfo = nil
+    _hostServiceModuleScope = nil
 
     local keelhost = ComponentSelected("TaijiMPC.KeelHost")
     local client = ComponentSelected("TaijiMPC.TaijiMPC6")
@@ -4472,26 +5003,62 @@ local function RunPostSetupBody()
     if keelhost then
         local svcName = _hostServiceName or ActiveHostServiceName()
         local keelhostExe = _dirCompany .. "\\KeelHost\\KeelHost.exe"
+        -- The module scan of InstallHostFragments decided which fragments stay active from the
+        -- --module-dir arguments this service is started with; the service keeps exactly those.
+        local scanned = _hostServiceModuleScope
+        if scanned and scanned.name:lower() ~= svcName:lower() then scanned = nil end
+        -- Update binPath in place (UPGRADING.md C.3) so service account, recovery policy, startup
+        -- type and description are preserved without DeleteService/1072 races. Each argument is
+        -- quoted for CommandLineToArgvW, and the whole binPath once more for sc.exe.
+        local function SetHostBinPath(moduleArgs)
+            local binPath = HostServiceCommandLine(keelhostExe, svcName, moduleArgs)
+            installx.ProcessExecute('sc.exe config ' .. svcName .. ' binPath= ' .. QuoteWindowsArgument(binPath), true, 60)
+            return binPath
+        end
+        -- The service now runs keelhostExe with exactly `moduleArgs`, or setup fails.
+        local function VerifyHostBinPath(moduleArgs, expected)
+            local image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
+                "SYSTEM\\CurrentControlSet\\Services\\" .. svcName, "ImagePath")
+            local args = type(image) == "string" and ExtractServiceModuleArgs(image) or nil
+            local same = args ~= nil and #args == #moduleArgs
+            for i = 1, same and #args or 0 do
+                same = same and args[i] == moduleArgs[i]
+            end
+            if not SamePath(ServiceExecutable(svcName), keelhostExe) or not same then
+                return false, FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(image), expected))
+            end
+            return true
+        end
         if ServiceExists(svcName) then
             if not ServiceBelongsToInstallRoot(svcName) then
                 return FailServices(string.format(_strResource.SERVICE_TAKEN, svcName, tostring(ServiceExecutable(svcName))))
             end
             local regExe = ServiceExecutable(svcName)
             if not SamePath(regExe, keelhostExe) then
-                -- Update binPath in place (UPGRADING.md C.3) so service account, recovery policy,
-                -- startup type and description are preserved without DeleteService/1072 races.
-                local binPath = '\\"' .. keelhostExe .. '\\" daemon ' .. svcName
-                installx.ProcessExecute('sc.exe config ' .. svcName .. ' binPath= "' .. binPath .. '"', true, 60)
-                local verified = ServiceExecutable(svcName)
-                if not SamePath(verified, keelhostExe) then
-                    return FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
+                local moduleArgs, argsErr = scanned and scanned.args, "not read by the module scan"
+                if not moduleArgs then
+                    local image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
+                        "SYSTEM\\CurrentControlSet\\Services\\" .. svcName, "ImagePath")
+                    moduleArgs, argsErr = ExtractServiceModuleArgs(image)
+                end
+                if not moduleArgs then
+                    return FailServices(string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName, tostring(argsErr)))
+                end
+                if not VerifyHostBinPath(moduleArgs, SetHostBinPath(moduleArgs)) then
+                    return false
                 end
             end
         else
+            -- `service install` registers `"KeelHost.exe" daemon <name>`, as the scan assumed for a
+            -- service that is not there.
             KeelHost("service install " .. svcName)
-            local verified = ServiceExecutable(svcName)
-            if not SamePath(verified, keelhostExe) then
-                return FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
+            local moduleArgs = scanned and scanned.args or {}
+            local expected = HostServiceCommandLine(keelhostExe, svcName, moduleArgs)
+            if #moduleArgs > 0 then
+                SetHostBinPath(moduleArgs)
+            end
+            if not VerifyHostBinPath(moduleArgs, expected) then
+                return false
             end
         end
         -- The service now runs keelhostExe (verified above, or registered so already), also when the

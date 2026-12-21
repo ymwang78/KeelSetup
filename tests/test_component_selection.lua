@@ -27,11 +27,48 @@ local failStartService, failStopService, failUnzip, serviceStateSeq
 -- installx.ServiceState reports with "unknown".
 local stopPendingService, queryErrors
 local function lower(path) return tostring(path or ""):lower() end
+-- CommandLineToArgvW (the post-2008 CRT rules), written independently of Install.lua's tokenizer.
+local function argv(cmd)
+    local out, i, n = {}, 1, #cmd
+    while true do
+        while i <= n and cmd:sub(i, i):match("[ \t]") do i = i + 1 end
+        if i > n then return out end
+        local buf, inQuote = {}, false
+        while i <= n do
+            local c = cmd:sub(i, i)
+            if c == "\\" then
+                local j = i
+                while j <= n and cmd:sub(j, j) == "\\" do j = j + 1 end
+                local k = j - i
+                if cmd:sub(j, j) == '"' then
+                    table.insert(buf, string.rep("\\", k // 2))
+                    if k % 2 == 1 then table.insert(buf, '"'); i = j + 1 else i = j end
+                else
+                    table.insert(buf, string.rep("\\", k)); i = j
+                end
+            elseif c == '"' then
+                if inQuote and cmd:sub(i + 1, i + 1) == '"' then table.insert(buf, '"'); i = i + 2
+                else inQuote = not inQuote; i = i + 1 end
+            elseif not inQuote and c:match("[ \t]") then
+                break
+            else
+                table.insert(buf, c); i = i + 1
+            end
+        end
+        table.insert(out, table.concat(buf))
+    end
+end
 local function startsWith(text, prefix)
     return text:sub(1, #prefix):lower() == prefix:lower()
 end
 
 HRootKey = {HKEY_LOCAL_MACHINE = 2}
+-- This machine's own KEELHOST_MODULE_PATH must not leak into the module scan.
+local realGetenv = os.getenv
+os.getenv = function(k)
+    if k == "KEELHOST_MODULE_PATH" then return nil end
+    return realGetenv(k)
+end
 CSIDL = {COMMON_DESKTOPDIRECTORY = 25, COMMON_STARTMENU = 22}
 RunBatchFile = function(path) table.insert(commands, "bat " .. path) return true end
 ErrorHint = function(message) table.insert(errors, message) end
@@ -63,6 +100,33 @@ installx = {
         if values == nil then return nil end
         if name == "" then return true end
         return values[lower(name)]
+    end,
+    -- Strings are REG_SZ, numbers REG_DWORD; ImagePath as sc.exe and the SCM store it.
+    RegQueryValue = function(root, path, name)
+        local values = registry[lower(path)]
+        if values == nil then return nil, 2, "key" end
+        local v = values[lower(name)]
+        if v == nil then return nil, 2, "value" end
+        if type(v) == "number" then return v, "dword" end
+        if type(v) == "boolean" then return v and 1 or 0, "dword" end
+        return v, lower(name) == "imagepath" and "expand_sz" or "sz"
+    end,
+    -- A directory is one the test lists, or an existing path without an extension.
+    FilePathProbe = function(path)
+        local key = lower(path)
+        if dirSubdirs[key] ~= nil or dirFiles[key] ~= nil then return "dir" end
+        if installx.FilePathExists(path) then
+            return path:match("%.[^\\]+$") and "file" or "dir"
+        end
+        return false, 2
+    end,
+    -- `KeelHost.exe version` of the KeelHost.exe this setup installed.
+    ProcessCaptureOutput = function(command, waitSec)
+        table.insert(commands, "capture " .. command)
+        if command == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" version' then
+            return 0, "3.26.12.2\r\n"
+        end
+        return nil, 2
     end,
     RegSetValue = function(root, path, name, value)
         table.insert(commands, "reg " .. path .. "|" .. name .. "=" .. tostring(value))
@@ -154,9 +218,11 @@ installx = {
                     imagepath = '"' .. exe .. '" daemon ' .. svc,
                 }
             else
-                local scSvc, scBin = command:match('^sc%.exe%s+config%s+(%S+)%s+binPath=%s+"(.+)"$')
+                -- sc.exe reads its arguments as CommandLineToArgvW does: binPath= is the next one.
+                local scSvc, scRest = command:match('^sc%.exe%s+config%s+(%S+)%s+binPath=%s+(.+)$')
+                local scArgs = scRest and argv(scRest)
+                local scBin = scArgs and #scArgs == 1 and scArgs[1] or nil
                 if scSvc and scBin then
-                    scBin = scBin:gsub('\\"', '"')
                     local key = lower("SYSTEM\\CurrentControlSet\\Services\\" .. scSvc)
                     registry[key] = registry[key] or {}
                     registry[key].imagepath = scBin
@@ -2916,5 +2982,126 @@ check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml")] == true
       "P1 #1 e2e: active SiteMod fragment kept active during same-name re-install")
 check(ui.visible["errortiplab"] ~= true,
       "P1 #1 e2e: no false disabled notice on finish page: " .. tostring(ui.text["errortiplab"]))
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 2 P2 #5 end-to-end: the legacy HostVM.exe service is pointed at KeelHost.exe with its
+-- --module-dir arguments kept, quoted for CommandLineToArgvW, and verified in the final ImagePath;
+-- the module scan relied on exactly those, so the fragments they serve stay active.
+----------------------------------------------------------------------------------------------------
+local function setupModuleDirUpgrade(imagePath, extraFiles, extraText, extraSubdirs)
+    local opts = {
+        installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+        keelhostXml = false,
+        serviceSpecs = {HostVM = {"running", imagePath}},
+        files = {
+            ROOT .. "\\HostVM\\HostVM.exe",
+            ROOT .. "\\HostVM\\hostvm.xml",
+            ROOT .. "\\HostVM\\hostvm.d",
+            ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml",
+            ROOT .. "\\HostVM\\hostvm.d\\300-site.xml",
+            ROOT .. "\\KeelHost\\modules",
+            ROOT .. "\\KeelHost\\modules\\ident",
+            ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+            "D:\\Site Mods",
+            "D:\\Site Mods\\Site",
+            "D:\\Site Mods\\Site\\module.xml",
+        },
+        fileText = {
+            [ROOT .. "\\HostVM\\hostvm.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+            [ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml"] =
+                '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="frontsensor"/></hostvm_fragment>',
+            [ROOT .. "\\HostVM\\hostvm.d\\300-site.xml"] =
+                '<hostvm_fragment><subvm_info vmtype="Site" vmname="site1"/></hostvm_fragment>',
+            [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+                '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+            ["D:\\Site Mods\\Site\\module.xml"] =
+                '<module name="Site" version="1.0" min_host="3.26.1.0"><library windows="kh_site.dll"/><vmtype name="Site"/></module>',
+        },
+        dirFiles = {
+            [ROOT .. "\\HostVM\\hostvm.d"] = {"200-frontsensor.xml", "300-site.xml"},
+            [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        },
+        dirSubdirs = {
+            [ROOT .. "\\KeelHost\\modules"] = {"ident"},
+            ["D:\\Site Mods"] = {"Site"},
+        },
+        args = {components = "TaijiMPC.KeelHost"},
+    }
+    for _, p in ipairs(extraFiles or {}) do table.insert(opts.files, p) end
+    for p, t in pairs(extraText or {}) do opts.fileText[p] = t end
+    for d, l in pairs(extraSubdirs or {}) do opts.dirSubdirs[d] = l end
+    scenario(opts)
+    StartSetup()
+    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+    commands = {}
+end
+local hostvmKey = lower("SYSTEM\\CurrentControlSet\\Services\\HostVM")
+local keelhostExe = ROOT .. "\\KeelHost\\KeelHost.exe"
+
+-- Reviewer's case: HostVM.exe ... --module-dir "D:\Site Mods".
+setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')
+check(PostSetup() == true, "R2 P2 #5: upgrade with --module-dir succeeds: " .. table.concat(errors, " | "))
+check(hasCommand('exec sc.exe config HostVM binPath= "\\"' .. keelhostExe .. '\\" --module-dir \\"D:\\Site Mods\\" daemon HostVM"'),
+      "R2 P2 #5: sc.exe gets binPath with the --module-dir argument quoted")
+check(registry[hostvmKey].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM',
+      "R2 P2 #5: final ImagePath keeps --module-dir: " .. tostring(registry[hostvmKey].imagepath))
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")] == true
+      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml.disabled")],
+      "R2 P2 #5: Site fragment served through --module-dir stays active")
+check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")]
+      and files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")] == true,
+      "R2 P2 #5: really missing SoftSensor fragment still disabled")
+check(hasCommand('capture "' .. keelhostExe .. '" version'), "R2 P2 #5: host version read from the installed KeelHost.exe")
+
+-- A trailing backslash, a second directory in the --module-dir= form, an argument with a quote:
+-- every value comes back unchanged and in order, and nothing more.
+setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods\\\\" --module-dir=D:\\More '
+                      .. '--module-dir "D:\\q\\"x" daemon HostVM',
+                      {"D:\\More", 'D:\\q"x'}, nil, {["D:\\More"] = {}, ['D:\\q"x'] = {}})
+check(PostSetup() == true, "R2 P2 #5: upgrade with tricky --module-dir values succeeds: " .. table.concat(errors, " | "))
+do
+    local image = registry[hostvmKey].imagepath
+    check(image == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods\\\\" --module-dir D:\\More --module-dir "D:\\q\\"x" daemon HostVM',
+          "R2 P2 #5: final ImagePath escapes a trailing backslash and a quote: " .. tostring(image))
+    local args = argv(image)
+    check(#args == 9 and args[3] == "D:\\Site Mods\\" and args[5] == "D:\\More" and args[7] == 'D:\\q"x'
+          and args[8] == "daemon" and args[9] == "HostVM", "R2 P2 #5: CommandLineToArgvW reads each value back")
+end
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")] == true, "R2 P2 #5: Site fragment stays active")
+
+-- An ImagePath whose --module-dir cannot be read: the scan keeps every fragment, and the service is
+-- not rewritten (that could drop a site module directory): setup fails with the reason.
+setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods daemon HostVM')
+check(PostSetup() == false, "R2 P2 #5: unreadable --module-dir fails setup")
+check(not hasCommand("sc.exe config HostVM"), "R2 P2 #5: service left unchanged")
+check(registry[hostvmKey].imagepath:find("HostVM.exe", 1, true) ~= nil, "R2 P2 #5: old ImagePath intact")
+check(#errors >= 1 and errors[#errors]:find("--module-dir", 1, true) ~= nil and errors[#errors]:find("HostVM", 1, true) ~= nil,
+      "R2 P2 #5: reason shown: " .. tostring(errors[#errors]))
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")] == true
+      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")],
+      "R2 P2 #5: incomplete scan disabled nothing")
+
+-- sc.exe that drops the arguments: the final ImagePath is verified, not just the executable.
+do
+    setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')
+    local origExecute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        local r = origExecute(command, ...)
+        if command:find("sc.exe config HostVM", 1, true) then
+            registry[hostvmKey].imagepath = '"' .. keelhostExe .. '" daemon HostVM'
+        end
+        return r
+    end
+    local ok = PostSetup()
+    installx.ProcessExecute = origExecute
+    check(ok == false and errors[#errors]:find("--module-dir", 1, true) ~= nil,
+          "R2 P2 #5: ImagePath without the expected --module-dir fails setup: " .. tostring(errors[#errors]))
+end
+
+-- An already-upgraded KeelHost.exe service keeps its ImagePath untouched.
+setupModuleDirUpgrade('"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM')
+check(PostSetup() == true and not hasCommand("sc.exe config HostVM")
+      and registry[hostvmKey].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM',
+      "R2 P2 #5: service already on KeelHost.exe is not rewritten")
 
 print("Component selection: " .. count .. " cases passed")

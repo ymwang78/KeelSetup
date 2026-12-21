@@ -80,6 +80,7 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 | Function | Description |
 |----------|-------------|
 | `FilePathExists(path)` | Check file/dir exists |
+| `FilePathProbe(path)` | `"file"` or `"dir"` when the path is there; `false, win32Error` when it is not (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` only); `nil, win32Error` when its attributes cannot be read (e.g. `ERROR_ACCESS_DENIED`), so it may be there |
 | `FilePathMkdir(path)` | Create directories recursively |
 | `FilePathDelete(path)` | Delete file or directory; read-only files are deleted too; a junction or link in the tree is removed itself, never followed |
 | `FilePathSecure(path, usersCanRead[, privateSubdirs])` | Create `path` as needed and make it a directory only SYSTEM and Administrators can change (owner Administrators, protected DACL, Users read & execute when `usersCanRead`), for a LocalSystem service to run from; the names in `privateSubdirs` (e.g. `{"Data"}`) give Users no access at any point; refuses a junction on the way or inside, a directory another user owns, and in an existing path any file or directory another user owns: `false, path, win32Error` |
@@ -103,6 +104,7 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 | Function | Description |
 |----------|-------------|
 | `ProcessExecute(cmd, hidden, waitSec)` | Run process (MSI-aware) |
+| `ProcessCaptureOutput(cmd[, waitSec])` | Run `cmd` exactly as given (no `%VAR%` expansion), hidden, at most `waitSec` seconds (default 10, at most 600; the process tree is ended after that). Returns the exit code and its stdout/stderr (at most 64 KiB), or `nil, win32Error` (`WAIT_TIMEOUT` 258 on timeout) |
 | `ProcessKill(name)` | Kill process by name |
 | `RunAsAdmin()` | UAC elevation |
 | `SetupFailed(reason)` | Mark setup as failed (non-zero exit code); a silent `/s` install closes |
@@ -114,6 +116,7 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 |----------|-------------|
 | `RegGetValue(root, path, key)` | Read registry value: REG_DWORD as a number, REG_SZ and REG_EXPAND_SZ (unexpanded) as a string of any length, nil otherwise; `key=""` only tests that the key exists |
 | `RegGetDefaultValue(root, path)` | Read a key's default value (like RegGetValue), nil if missing |
+| `RegQueryValue(root, path, name)` | Read a value with its type: `value, "dword"\|"sz"\|"expand_sz"` (unexpanded), `{strings}, "multi_sz"`, `false, "type<N>"` for other types; `nil, win32Error, "key"\|"value"` when it cannot be read (`ERROR_FILE_NOT_FOUND` means not there, any other error that it may be) |
 | `RegSetValue(root, path, key, value)` | Write registry value: an integer as REG_DWORD, a string as REG_SZ, or REG_EXPAND_SZ when the value already is one (the system PATH) |
 | `RegDeleteValue(root, path, key)` | Delete value |
 | `RegDeleteKey(root, path, key)` | Delete key tree |

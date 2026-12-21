@@ -35,3 +35,37 @@ cross-template duplicate names fail before creating any files. XML comments do n
 count as declarations. `HostVMSubvmNames(path, isFragment)` returns names or nil on
 parse/read failure. `FilePathCopy` additionally returns the Win32 error code so
 rollback never deletes a concurrent file on ERROR_FILE_EXISTS/ALREADY_EXISTS.
+
+## Fragments for modules that are not installed
+
+A migrated fragment whose `vmtype` no installed KeelHost module provides is kept as
+`<name>.disabled` instead of `<name>.xml`. `CollectInstalledHostVmTypes()` works out which vmtypes
+are provided the way the installed `KeelHost.exe` will when the service control manager starts the
+host service. It follows `hostvm/hostvm_service.cpp` and `hostvm/module_registry.cpp`:
+
+- The host version is what `KeelHost.exe version` prints (`3.26.12.2`), because the executable has
+  no version resource. KeelHost compares each module's `min_host` with it.
+- The search path starts with `KEELHOST_MODULE_PATH` as the service gets it. That comes from its
+  own `Environment` value, or else from the system environment. Its ImagePath `--module-dir`
+  arguments go in front, and a global `<env_var name="KEELHOST_MODULE_PATH">` in `keelhost.xml`
+  replaces the result.
+- Next come `<hostvm_info module_dir>` and then `KeelHost\modules`. `<module_info>` overrides apply
+  in document order.
+- A module that needs a newer host is left out without taking its name. A pinned one blocks its
+  name instead.
+
+The installer's own `KEELHOST_MODULE_PATH` is not the service's. When the two differ, the scan
+logs a warning and evaluates both. A vmtype counts as provided when either evaluation provides it.
+
+Anything the scan cannot settle makes it incomplete, and then no fragment is touched. This covers:
+
+- a value, directory or manifest it cannot read (only "not found" means absent);
+- an undeterminable host version;
+- a manifest KeelHost would refuse;
+- `%VAR%` in the service's values;
+- a DTD or an entity in the XML.
+
+A fragment that cannot be parsed, or that names a vmtype KeelHost blocks, is also left as it is.
+When the service is moved from `HostVM.exe` to `KeelHost.exe`, it keeps exactly the
+`--module-dir` arguments the scan relied on, quoted for `CommandLineToArgvW`. The final ImagePath
+is checked.

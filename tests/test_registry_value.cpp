@@ -2,6 +2,8 @@
 // Uses a scratch key under HKEY_CURRENT_USER\Software, deleted afterwards.
 #include <gtest/gtest.h>
 #include <string>
+#include <windows.h>
+#include <sddl.h>
 #include "../libsrc/InstallXpress/RegistryValue.h"
 
 class RegistryValueFixture : public ::testing::Test {
@@ -79,6 +81,71 @@ TEST_F(RegistryValueFixture, StringWriteKeepsExpandType) {
 TEST_F(RegistryValueFixture, UnicodeRoundTrip) {
     ASSERT_EQ(writeRegistryString(key, L"InstallPath", L"D:\\测试\\KeelBase"), ERROR_SUCCESS);
     EXPECT_EQ(readRegistryValue(key, L"InstallPath").text, L"D:\\测试\\KeelBase");
+}
+
+// installx.RegQueryValue: a key or value that is not there is ERROR_FILE_NOT_FOUND, told apart by
+// keyOpened (the scan of a service's environment treats only that as "not set").
+TEST_F(RegistryValueFixture, QueryTellsMissingKeyFromMissingValue) {
+    RegistryQuery noKey = queryRegistryValue(HKEY_CURRENT_USER, path + L"\\Absent", L"ImagePath");
+    EXPECT_FALSE(noKey.keyOpened);
+    EXPECT_EQ(noKey.status, ERROR_FILE_NOT_FOUND);
+    RegistryQuery noValue = queryRegistryValue(HKEY_CURRENT_USER, path, L"Environment");
+    EXPECT_TRUE(noValue.keyOpened);
+    EXPECT_EQ(noValue.status, ERROR_FILE_NOT_FOUND);
+}
+
+// A service's Environment is REG_MULTI_SZ ("NAME=VALUE" strings); KEELHOST_MODULE_PATH in it
+// reaches the service, the installer's own environment does not.
+TEST_F(RegistryValueFixture, QueryReadsMultiStringAndKeepsTypes) {
+    const wchar_t multi[] = L"KEELHOST_MODULE_PATH=D:\\Site Mods\0OTHER=1\0";
+    ASSERT_EQ(RegSetValueExW(key, L"Environment", 0, REG_MULTI_SZ, reinterpret_cast<const BYTE*>(multi),
+                             sizeof(multi)), ERROR_SUCCESS);
+    RegistryQuery env = queryRegistryValue(HKEY_CURRENT_USER, path, L"Environment");
+    ASSERT_EQ(env.status, ERROR_SUCCESS);
+    EXPECT_EQ(env.type, static_cast<DWORD>(REG_MULTI_SZ));
+    ASSERT_EQ(env.strings.size(), 2u);
+    EXPECT_EQ(env.strings[0], L"KEELHOST_MODULE_PATH=D:\\Site Mods");
+    EXPECT_EQ(env.strings[1], L"OTHER=1");
+
+    // Written without the terminating empty string (by hand, or by another tool).
+    const wchar_t bare[] = {L'A', L'=', L'1', L'\0', L'B', L'=', L'2'};
+    ASSERT_EQ(RegSetValueExW(key, L"Bare", 0, REG_MULTI_SZ, reinterpret_cast<const BYTE*>(bare), sizeof(bare)),
+              ERROR_SUCCESS);
+    RegistryQuery bareEnv = queryRegistryValue(HKEY_CURRENT_USER, path, L"Bare");
+    ASSERT_EQ(bareEnv.strings.size(), 2u);
+    EXPECT_EQ(bareEnv.strings[1], L"B=2");
+
+    setRaw(L"ImagePath", REG_EXPAND_SZ, L"\"%SystemRoot%\\KeelHost.exe\" daemon HostVM");
+    RegistryQuery image = queryRegistryValue(HKEY_CURRENT_USER, path, L"ImagePath");
+    EXPECT_EQ(image.type, static_cast<DWORD>(REG_EXPAND_SZ));
+    EXPECT_EQ(image.text, L"\"%SystemRoot%\\KeelHost.exe\" daemon HostVM");
+    ASSERT_EQ(writeRegistryDword(key, L"Start", 2), ERROR_SUCCESS);
+    RegistryQuery start = queryRegistryValue(HKEY_CURRENT_USER, path, L"Start");
+    EXPECT_EQ(start.type, static_cast<DWORD>(REG_DWORD));
+    EXPECT_EQ(start.number, 2u);
+}
+
+// A key that cannot be opened for reading is not a missing key: the error comes back as it is.
+TEST_F(RegistryValueFixture, QueryReportsAccessDeniedAsSuch) {
+    HKEY locked = nullptr;
+    const std::wstring lockedPath = path + L"\\Locked";
+    ASSERT_EQ(RegCreateKeyExW(HKEY_CURRENT_USER, lockedPath.c_str(), 0, nullptr, 0, KEY_ALL_ACCESS, nullptr,
+                              &locked, nullptr), ERROR_SUCCESS);
+    PSECURITY_DESCRIPTOR deny = nullptr;
+    // Everyone is refused reading values; the owner keeps READ_CONTROL and WRITE_DAC to undo it.
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(D;;KR;;;WD)(A;;KA;;;SY)",
+                                                                     SDDL_REVISION_1, &deny, nullptr));
+    ASSERT_EQ(RegSetKeySecurity(locked, DACL_SECURITY_INFORMATION, deny), ERROR_SUCCESS);
+    LocalFree(deny);
+    RegistryQuery query = queryRegistryValue(HKEY_CURRENT_USER, lockedPath, L"Environment");
+    EXPECT_FALSE(query.keyOpened);
+    EXPECT_EQ(query.status, ERROR_ACCESS_DENIED);
+    PSECURITY_DESCRIPTOR allow = nullptr;
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;KA;;;WD)", SDDL_REVISION_1, &allow,
+                                                                     nullptr));
+    EXPECT_EQ(RegSetKeySecurity(locked, DACL_SECURITY_INFORMATION, allow), ERROR_SUCCESS);
+    LocalFree(allow);
+    RegCloseKey(locked);
 }
 
 #ifndef USE_GTEST_MAIN

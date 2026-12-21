@@ -5,6 +5,11 @@
 -- backup move, and atomic rollback on copy errors.
 local fs, fileText, names, pyVmPaths, copied, moved, logs, registry
 local failCopy, failDelete, failMove, failRead, failListDir, partial, copyError, listError, markerFailure
+-- failReadCode: the error FileReadText gives for failRead (default 5, access denied); failProbe: a
+-- path FilePathProbe cannot query (error 5); regFail: {["<key path>|<name>"] = error} for values
+-- RegQueryValue cannot read; hostVersion: what `KeelHost.exe version` gives ({exit, output}, or
+-- {err = code} when it cannot run); procModulePath: this installer's own KEELHOST_MODULE_PATH.
+local failReadCode, failProbe, regFail, hostVersion, procModulePath, hideExists, captures
 local ROOT = "C:\\Test path\\中文"
 local directory = ROOT .. "\\KeelHost\\keelhost.d"
 local pending = directory .. "\\.keelhost-fragments.pending"
@@ -15,14 +20,50 @@ local legacyKeelhostD = ROOT .. "\\HostVM\\keelhost.d"
 local strayHostvmD = ROOT .. "\\KeelHost\\hostvm.d"
 local backupHostvmD = ROOT .. "\\KeelHost\\legacy-backup-hostvm.d"
 HRootKey = {HKEY_LOCAL_MACHINE = 2}
+-- This machine's own environment must not leak into the scan.
+local realGetenv = os.getenv
+os.getenv = function(k)
+    if k == "KEELHOST_MODULE_PATH" then return procModulePath end
+    return realGetenv(k)
+end
 
 installx = {
-    FilePathExists = function(path) return fs[path] ~= nil end,
+    FilePathExists = function(path)
+        if hideExists and path:find(hideExists, 1, true) then return false end
+        return fs[path] ~= nil
+    end,
+    FilePathProbe = function(path)
+        if failProbe and path:lower():find(failProbe:lower(), 1, true) then return nil, 5 end
+        if path == ROOT .. "\\KeelHost\\KeelHost.exe" and hostVersion then return "file" end
+        local kind = fs[path]
+        if kind == "dir" or kind == "file" then return kind end
+        return false, 2
+    end,
     RegGetValue = function(root, path, name)
         local values = registry and registry[tostring(path):lower()]
         if values == nil then return nil end
         if name == "" then return true end
-        return values[tostring(name):lower()]
+        local v = values[tostring(name):lower()]
+        if type(v) == "table" then return nil end
+        return v
+    end,
+    -- Values are strings (REG_SZ) or numbers (REG_DWORD), or {value = ..., kind = ...} for other types.
+    RegQueryValue = function(root, path, name)
+        local failCode = regFail and regFail[(tostring(path) .. "|" .. tostring(name)):lower()]
+        if failCode then return nil, failCode, "value" end
+        local values = registry and registry[tostring(path):lower()]
+        if values == nil then return nil, 2, "key" end
+        local v = values[tostring(name):lower()]
+        if v == nil then return nil, 2, "value" end
+        if type(v) == "table" then return v.value, v.kind end
+        if type(v) == "number" then return v, "dword" end
+        return v, "sz"
+    end,
+    ProcessCaptureOutput = function(cmd, waitSec)
+        table.insert(captures, cmd)
+        assert(cmd == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" version', "unexpected command: " .. cmd)
+        if hostVersion.err then return nil, hostVersion.err end
+        return hostVersion.exit, hostVersion.output
     end,
     FilePathListFiles = function(dir)
         if listError then return nil, 5 end
@@ -66,7 +107,7 @@ installx = {
     end,
     FileReadText = function(path)
         if failRead and path:lower():find(failRead:lower(), 1, true) then
-            return nil, 5
+            return nil, failReadCode or 5
         end
         if fileText[path] ~= nil then return fileText[path], 0 end
         return nil, 2
@@ -134,6 +175,8 @@ local function reset()
     end
     failCopy, failDelete, failMove, failRead, failListDir, partial, copyError, listError, markerFailure =
         nil, nil, nil, nil, nil, nil, nil, nil, nil
+    failReadCode, failProbe, regFail, procModulePath, hideExists, captures = nil, nil, nil, nil, nil, {}
+    hostVersion = {exit = 0, output = "3.26.12.2\r\n"}
 end
 local function logged(text)
     for _, line in ipairs(logs) do
@@ -801,5 +844,526 @@ fileText[strayHostvmD .. "\\200-frontsensor.xml"] =
 check(true, 1)  -- 1 .disabled from stray, 0 templates selected
 assert(#_migrationNotices == 1 and _migrationNotices[1]:find("200-frontsensor.xml", 1, true),
        "P2 #5b: notice emitted on #selected == 0 exit path: " .. tostring(_migrationNotices[1]))
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 2 review fixes (P1 #1, P1 #2, P2 #3, P2 #4, P2 #5, P2 #6)
+----------------------------------------------------------------------------------------------------
+local hostvmSvcKey = "system\\currentcontrolset\\services\\hostvm"
+local sysEnvKey = "system\\currentcontrolset\\control\\session manager\\environment"
+local keelhostExePath = ROOT .. "\\KeelHost\\KeelHost.exe"
+local siteConfigPath = ROOT .. "\\KeelHost\\keelhost.xml"
+local function addModule(dir, folder, xml)
+    fs[dir] = "dir"
+    fs[dir .. "\\" .. folder] = "dir"
+    fs[dir .. "\\" .. folder .. "\\module.xml"] = "file"
+    fileText[dir .. "\\" .. folder .. "\\module.xml"] = xml
+end
+local function moduleXml(name, vmtypes, extra)
+    local parts = {'<module name="' .. name .. '" version="1.0"' .. (extra or "") .. '><library windows="kh_' .. name:lower() .. '.dll"/>'}
+    for _, vt in ipairs(vmtypes) do table.insert(parts, '<vmtype name="' .. vt .. '"/>') end
+    table.insert(parts, "</module>")
+    return table.concat(parts)
+end
+-- An active keelhost.d fragment; `legacy` also lists it in HostVM\hostvm.d\ (migrated earlier).
+local function activeFragment(name, vmtype, legacy)
+    fs[directory .. "\\" .. name] = "file"
+    fileText[directory .. "\\" .. name] =
+        '<hostvm_fragment><subvm_info vmtype="' .. vmtype .. '" vmname="v_' .. name .. '"/></hostvm_fragment>'
+    if legacy then
+        fs[legacyHostvmD] = "dir"
+        fs[legacyHostvmD .. "\\" .. name] = "file"
+    end
+end
+local function isActive(name)
+    return fs[directory .. "\\" .. name] == "file" and not fs[directory .. "\\" .. name .. ".disabled"]
+end
+local function isDisabled(name)
+    return not fs[directory .. "\\" .. name] and fs[directory .. "\\" .. name .. ".disabled"] == "file"
+end
+local function scan()
+    return CollectInstalledHostVmTypes(ROOT .. "\\KeelHost")
+end
+local function anyError(errs, text)
+    for _, e in ipairs(errs) do
+        if e:find(text, 1, true) then return true end
+    end
+    return false
+end
+local function serviceImage(exe, moduleArgsText)
+    return '"' .. exe .. '"' .. (moduleArgsText and (" " .. moduleArgsText) or "") .. " daemon HostVM"
+end
+
+-- R2 P1 #1a (reviewer's case): nothing sets KEELHOST_MODULE_PATH for the service (no system value,
+-- no service Environment, no --module-dir). KeelHost\modules\Ext provides Old. This installer runs
+-- with KEELHOST_MODULE_PATH=D:\New, where a module of the same name Ext provides only Site. The
+-- service still loads the default Ext: the Old fragment stays active and the difference is logged.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+addModule(modulesDir, "Ext", moduleXml("Ext", {"Old"}))
+addModule("D:\\New", "Ext", moduleXml("Ext", {"Site"}))
+procModulePath = "D:\\New"
+activeFragment("200-old.xml", "Old", true)
+activeFragment("210-site.xml", "Site", true)
+activeFragment("220-gone.xml", "Gone", true)
+do
+    local vt, ok, status, errs, details = scan()
+    assert(ok == true and status == "complete", "R2 P1 #1a: scan complete: " .. tostring(status) .. " " .. table.concat(errs, "; "))
+    assert(vt.Old and vt.Site and not vt.Gone, "R2 P1 #1a: vmtypes either environment provides count, no other")
+    assert(details.envMismatch and details.envMismatch.process == "D:\\New" and details.envMismatch.service == "",
+           "R2 P1 #1a: environment difference reported")
+end
+check(true, 0)
+assert(isActive("200-old.xml"), "R2 P1 #1a: fragment the service's default Ext serves stays active")
+assert(isActive("210-site.xml"), "R2 P1 #1a: fragment served under this installer's environment is kept too")
+assert(isDisabled("220-gone.xml"), "R2 P1 #1a: a vmtype neither environment provides is still disabled")
+assert(logged("WARNING: this installer's KEELHOST_MODULE_PATH (\"D:\\New\") differs"), "R2 P1 #1a: warning logged")
+assert(logged("vmtype Site is provided only through this installer's KEELHOST_MODULE_PATH"),
+       "R2 P1 #1a: vmtype only the installer's environment provides is named")
+
+-- R2 P1 #1b: the service's own Environment (REG_MULTI_SZ) wins over the system value, whatever case
+-- the name has; this installer's environment agreeing with the service, nothing else is evaluated.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+addModule("D:\\SysMods", "SysMod", moduleXml("SysMod", {"SysOnly"}))
+addModule("D:\\SvcMods", "SvcMod", moduleXml("SvcMod", {"SvcOnly"}))
+registry[sysEnvKey] = {keelhost_module_path = "D:\\SysMods"}
+registry[hostvmSvcKey] = {
+    imagepath = serviceImage(ROOT .. "\\HostVM\\HostVM.exe"),
+    environment = {kind = "multi_sz", value = {"OTHER=1", "Keelhost_Module_Path=D:\\SvcMods"}},
+}
+procModulePath = "d:\\svcmods"
+activeFragment("200-sys.xml", "SysOnly", true)
+activeFragment("210-svc.xml", "SvcOnly", true)
+do
+    local vt, ok, status, errs, details = scan()
+    assert(ok and status == "complete" and vt.SvcOnly and not vt.SysOnly and details.envMismatch == nil,
+           "R2 P1 #1b: service Environment replaces the system value: " .. table.concat(errs, "; "))
+end
+check(true, 0)
+assert(isDisabled("200-sys.xml") and isActive("210-svc.xml"), "R2 P1 #1b: fragments follow the service's environment")
+
+-- R2 P1 #1c: a global <env_var name="KEELHOST_MODULE_PATH"> of keelhost.xml replaces the service's
+-- value and its --module-dir (onDaemonStart applies it before loading modules); this installer's
+-- environment no longer matters then.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+addModule("D:\\ArgMods", "ArgMod", moduleXml("ArgMod", {"ArgOnly"}))
+addModule("D:\\SiteEnv", "SiteEnvMod", moduleXml("SiteEnvMod", {"SiteEnvOnly"}))
+addModule("D:\\Other", "OtherMod", moduleXml("OtherMod", {"OtherOnly"}))
+registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath, "--module-dir D:\\ArgMods")}
+fs[siteConfigPath] = "file"
+fileText[siteConfigPath] = '<hostvm_server><env_var name="keelhost_module_path" value="D:\\SiteEnv"/></hostvm_server>'
+procModulePath = "D:\\Other"
+do
+    local vt, ok, status, errs, details = scan()
+    assert(ok and status == "complete" and vt.SiteEnvOnly and not vt.ArgOnly and not vt.OtherOnly
+           and details.envMismatch == nil, "R2 P1 #1c: keelhost.xml <env_var> decides: " .. table.concat(errs, "; "))
+end
+
+-- R2 P1 #1d: what the service gets that this installer cannot settle makes the scan incomplete and
+-- keeps every fragment: a registry value it cannot read (not "not found"), %VAR% the service
+-- control manager would expand in its own environment, an unexpected type, a duplicate, blanks.
+for _, case in ipairs({
+    {"service Environment REG_SZ", function()
+        registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath),
+                                  environment = {kind = "sz", value = "KEELHOST_MODULE_PATH=D:\\X"}}
+    end, "not REG_MULTI_SZ"},
+    {"service Environment sets it twice", function()
+        registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath),
+                                  environment = {kind = "multi_sz", value = {"KEELHOST_MODULE_PATH=D:\\X", "keelhost_module_path=D:\\Y"}}}
+    end, "2 times"},
+    {"service Environment unreadable", function()
+        registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath)}
+        regFail = {[hostvmSvcKey .. "|environment"] = 5}
+    end, "cannot read the Environment"},
+    {"service ImagePath unreadable", function()
+        registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath)}
+        regFail = {[hostvmSvcKey .. "|imagepath"] = 5}
+    end, "error 5 reading the value"},
+    {"system value REG_EXPAND_SZ with %VAR%", function()
+        registry[sysEnvKey] = {keelhost_module_path = {kind = "expand_sz", value = "%SITE%\\Mods"}}
+    end, "REG_EXPAND_SZ with %VAR%"},
+    {"system value unreadable", function()
+        registry[sysEnvKey] = {}
+        regFail = {[sysEnvKey .. "|keelhost_module_path"] = 5}
+    end, "cannot read the system KEELHOST_MODULE_PATH"},
+    {"system value REG_DWORD", function()
+        registry[sysEnvKey] = {keelhost_module_path = 7}
+    end, "is dword, not a string"},
+    {"--module-dir with %VAR%", function()
+        registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath, '--module-dir "%SITE%\\Mods"')}
+    end, "holds %VAR%"},
+    {"entry with a leading blank", function()
+        registry[sysEnvKey] = {keelhost_module_path = "D:\\Mods; D:\\More"}
+        procModulePath = "D:\\Mods; D:\\More"
+    end, "leading or trailing blanks"},
+}) do
+    reset()
+    _migrationNotices = {}
+    installDefaultModules()
+    activeFragment("220-gone.xml", "Gone", true)
+    case[2]()
+    local _, ok, status, errs = scan()
+    assert(ok == false and status == "partial_failure" and anyError(errs, case[3]),
+           "R2 P1 #1d: " .. case[1] .. ": " .. tostring(status) .. " " .. table.concat(errs, "; "))
+    check(true, 0)
+    assert(isActive("220-gone.xml"), "R2 P1 #1d: " .. case[1] .. " keeps fragments")
+end
+
+-- R2 P1 #2: module_registry.cpp ParseHostVersion, exactly.
+assert(ParseHostVersion("3.26.12.2") == 0x031A0C02 and ParseHostVersion("2.26.45.0") == 0x021A2D00,
+       "R2 P1 #2: version packed a byte a field")
+assert(ParseHostVersion("1.2.3.4.") == 0x01020304, "R2 P1 #2: a trailing '.' ends the last field (std::getline)")
+for _, bad in ipairs({"", "3.26.12", "3.26.12.2.1", "3.26.12.2..", "256.0.0.0", "0001.2.3.4", "3..12.2",
+                      ".3.26.12", "3.26.12.x", "3.26.12.+2", " 3.26.12.2", "3.26.12.2 "}) do
+    assert(ParseHostVersion(bad) == nil, "R2 P1 #2: not a host version: '" .. bad .. "'")
+end
+
+-- R2 P1 #2a (reviewer's case): a higher-priority module needing a newer host (min_host="99.1.1.1",
+-- through --module-dir) is left out without taking its name: the compatible KeelHost\modules\Ext
+-- still provides Ext. A vmtype only the incompatible one has is not provided (KeelHost leaves it out).
+reset()
+_migrationNotices = {}
+installDefaultModules()
+addModule(modulesDir, "Ext", moduleXml("Ext", {"Ext"}))
+addModule("D:\\SiteMods", "Ext", moduleXml("Ext", {"Ext", "ExtNext"}, ' min_host="99.1.1.1"'))
+registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath, "--module-dir D:\\SiteMods")}
+activeFragment("200-ext.xml", "Ext", true)
+activeFragment("210-extnext.xml", "ExtNext", true)
+do
+    local vt, ok, status, errs, details = scan()
+    assert(ok and status == "complete" and vt.Ext and not vt.ExtNext, "R2 P1 #2a: " .. table.concat(errs, "; "))
+    assert(details.hostVersion == "3.26.12.2" and #details.incompatible == 1
+           and details.incompatible[1]:find("min_host 99.1.1.1, KeelHost 3.26.12.2", 1, true),
+           "R2 P1 #2a: incompatible candidate reported")
+    assert(captures[1] == '"' .. keelhostExePath .. '" version', "R2 P1 #2a: host version asked from the installed KeelHost.exe")
+end
+check(true, 0)
+assert(isActive("200-ext.xml"), "R2 P1 #2a: compatible default Ext keeps the Ext fragment active")
+assert(isDisabled("210-extnext.xml"), "R2 P1 #2a: vmtype only the incompatible module provides is missing")
+assert(logged("needs a newer host"), "R2 P1 #2a: incompatible module logged")
+
+-- R2 P1 #2b: same layout, min_host equal to the host version: the --module-dir copy wins.
+reset()
+installDefaultModules()
+addModule(modulesDir, "Ext", moduleXml("Ext", {"Ext"}))
+addModule("D:\\SiteMods", "Ext", moduleXml("Ext", {"Ext", "ExtNext"}, ' min_host="3.26.12.2"'))
+registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath, "--module-dir D:\\SiteMods")}
+do
+    local vt, ok = scan()
+    assert(ok and vt.Ext and vt.ExtNext, "R2 P1 #2b: min_host == host version is compatible")
+end
+
+-- R2 P1 #2c: a pinned <module_info path> whose module needs a newer host blocks the module name
+-- (blockIdentity): the default copy does not take over, and a fragment using the blocked vmtype is
+-- left as it is (a site configuration error, logged) rather than disabled.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+addModule(modulesDir, "Ext", moduleXml("Ext", {"Ext"}))
+fs["D:\\PinExt"] = "dir"
+fs["D:\\PinExt\\module.xml"] = "file"
+fileText["D:\\PinExt\\module.xml"] = moduleXml("Ext", {"Ext"}, ' min_host="99.1.1.1"')
+fs[siteConfigPath] = "file"
+fileText[siteConfigPath] = '<hostvm_server><module_info name="Ext" path="D:\\PinExt"/></hostvm_server>'
+activeFragment("200-ext.xml", "Ext", true)
+activeFragment("220-gone.xml", "Gone", true)
+do
+    local vt, ok, status, errs, details = scan()
+    assert(ok and not vt.Ext and details.blocked.Ext and details.blocked.Ext:find("needs a newer host", 1, true),
+           "R2 P1 #2c: pinned incompatible module blocks its vmtypes: " .. table.concat(errs, "; "))
+end
+check(true, 0)
+assert(isActive("200-ext.xml"), "R2 P1 #2c: fragment of a blocked vmtype left untouched")
+assert(isDisabled("220-gone.xml"), "R2 P1 #2c: really missing vmtype still disabled")
+assert(logged("which KeelHost blocks"), "R2 P1 #2c: blocked vmtype logged")
+
+-- R2 P1 #2d: a host version this installer cannot determine, or a manifest version attribute
+-- KeelHost would refuse, makes the scan incomplete: fragments are kept.
+for _, case in ipairs({
+    {"KeelHost.exe cannot run", function() hostVersion = {err = 2} end, "cannot run"},
+    {"no KeelHost.exe", function() hostVersion = nil end, "cannot find"},
+    {"exit code 1", function() hostVersion = {exit = 1, output = "3.26.12.2"} end, "exited 1"},
+    {"not a version", function() hostVersion = {exit = 0, output = "KeelHost 3.26\r\n"} end, "not a version"},
+    {"min_host malformed", function() addModule(modulesDir, "Ext", moduleXml("Ext", {"Ext"}, ' min_host="3.26"')) end,
+     'min_host "3.26" is not a version'},
+    {"library not a plain file name", function()
+        addModule(modulesDir, "Ext", '<module name="Ext"><library windows="..\\kh_ext.dll"/><vmtype name="Ext"/></module>')
+    end, "not a plain file name"},
+    {"worker launcher outside the module", function()
+        addModule(modulesDir, "Ext", '<module name="Ext"><library windows="kh_ext.dll"/><worker_launcher windows="..\\w.exe"/><vmtype name="Ext"/></module>')
+    end, "relative .exe path"},
+    {"enable not a number", function()
+        fs[siteConfigPath] = "file"
+        fileText[siteConfigPath] = '<hostvm_server><module_info name="Ext" enable="no"/></hostvm_server>'
+    end, 'enable="no"'},
+}) do
+    reset()
+    _migrationNotices = {}
+    installDefaultModules()
+    activeFragment("220-gone.xml", "Gone", true)
+    case[2]()
+    local _, ok, status, errs = scan()
+    assert(ok == false and status == "partial_failure" and anyError(errs, case[3]),
+           "R2 P1 #2d: " .. case[1] .. ": " .. tostring(status) .. " " .. table.concat(errs, "; "))
+    check(true, 0)
+    assert(isActive("220-gone.xml"), "R2 P1 #2d: " .. case[1] .. " keeps fragments")
+end
+do
+    local m = ParseModuleManifest('<module name="W"><library windows="kh_w.dll"/><worker_launcher windows="bin\\Worker.EXE"/><vmtype name="W"/></module>')
+    assert(m and m.workerLauncher == "bin\\Worker.EXE" and m.minHost == 0, "R2 P1 #2: valid worker launcher accepted")
+    for _, bad in ipairs({"w.exe ", "bin\\con.exe", "bin\\\\w.exe", ".exe", "w.dll", "a:b.exe", "bin\\w?.exe", "COM1 .x\\w.exe"}) do
+        local m2 = ParseModuleManifest('<module name="W"><library windows="kh_w.dll"/><worker_launcher windows="' .. bad .. '"/></module>')
+        assert(m2 == nil, "R2 P1 #2: worker launcher refused like KeelHost: " .. bad)
+    end
+    assert(ParseModuleManifest('<module name="W"><library windows="kh_w.dll"/><worker_launcher windows="a.exe"/><worker_launcher windows="b.exe"/></module>') == nil,
+           "R2 P1 #2: duplicate worker launcher refused")
+    local last = ParseModuleManifest('<module name="W"><library windows="a.dll"/><library windows="b.dll"/></module>')
+    assert(last and last.library == "b.dll", "R2 P1 #2: last <library> wins")
+end
+
+-- R2 P2 #3: "not there" (ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND) told apart from "cannot read"
+-- for module.xml, keelhost.xml, the default modules directory and extension directories.
+for _, case in ipairs({
+    {"module.xml access denied", function() failRead = "ident\\module.xml" end, "ident\\module.xml (error 5)"},
+    {"keelhost.xml access denied", function()
+        fs[siteConfigPath] = "file"
+        fileText[siteConfigPath] = "<hostvm_server/>"
+        failRead = "KeelHost\\keelhost.xml"
+    end, "keelhost.xml (error 5)"},
+    {"default modules directory access denied", function() failProbe = modulesDir end, "cannot query module search directory"},
+    {"extension directory access denied", function()
+        addModule("D:\\ExtMods", "SiteMod", moduleXml("SiteMod", {"SiteMod"}))
+        registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath, "--module-dir D:\\ExtMods")}
+        failProbe = "D:\\ExtMods"
+    end, "D:\\ExtMods (error 5)"},
+    {"extension directory missing", function()
+        registry[hostvmSvcKey] = {imagepath = serviceImage(keelhostExePath, '--module-dir "D:\\Gone Mods"')}
+    end, "inaccessible module search directory: D:\\Gone Mods"},
+}) do
+    reset()
+    _migrationNotices = {}
+    installDefaultModules()
+    activeFragment("220-gone.xml", "Gone", true)
+    case[2]()
+    local _, ok, status, errs = scan()
+    assert(ok == false and status == "partial_failure" and anyError(errs, case[3]),
+           "R2 P2 #3: " .. case[1] .. ": " .. tostring(status) .. " " .. table.concat(errs, "; "))
+    check(true, 0)
+    assert(isActive("220-gone.xml"), "R2 P2 #3: " .. case[1] .. " keeps fragments")
+end
+for _, code in ipairs({2, 3}) do
+    -- module.xml really not there: that subdirectory holds no module (KeelHost skips it too).
+    reset()
+    installDefaultModules()
+    fs[modulesDir .. "\\Empty"] = "dir"
+    failRead = "Empty\\module.xml"
+    failReadCode = code
+    local vt, ok, status = scan()
+    assert(ok and status == "complete" and vt.ident, "R2 P2 #3: module.xml error " .. code .. " means not there")
+end
+do
+    -- keelhost.xml not there: no overrides; a FilePathExists that says no is not trusted for a
+    -- manifest (read directly).
+    reset()
+    installDefaultModules()
+    hideExists = "\\module.xml"
+    local vt, ok, status = scan()
+    assert(ok and status == "complete" and vt.ident and vt.py, "R2 P2 #3: manifests read directly, not after FilePathExists")
+    -- default modules directory not there: nothing to scan, nothing is guessed.
+    reset()
+    local vt2, ok2, status2 = scan()
+    assert(not ok2 and status2 == "unavailable" and vt2.lua, "R2 P2 #3: missing default modules directory is unavailable")
+    -- the bridge without FilePathProbe: unavailable, fragments kept
+    reset()
+    installDefaultModules()
+    local probe = installx.FilePathProbe
+    installx.FilePathProbe = nil
+    local _, ok3, status3 = scan()
+    installx.FilePathProbe = probe
+    assert(not ok3 and status3 == "unavailable", "R2 P2 #3: no FilePathProbe means unavailable")
+    local capture = installx.ProcessCaptureOutput
+    installx.ProcessCaptureOutput = nil
+    local _, ok4, status4 = scan()
+    installx.ProcessCaptureOutput = capture
+    assert(not ok4 and status4 == "unavailable", "R2 P2 #3: no ProcessCaptureOutput means unavailable")
+    -- the same problem met by both evaluations (service and installer environment) is reported once
+    reset()
+    installDefaultModules()
+    addModule("D:\\New", "Ext", moduleXml("Ext", {"Site"}))
+    procModulePath = "D:\\New"
+    failRead = "ident\\module.xml"
+    local _, ok5, status5, errs5 = scan()
+    assert(not ok5 and status5 == "partial_failure" and #errs5 == 1, "R2 P2 #3: one error, once: " .. table.concat(errs5, "; "))
+end
+
+-- R2 P2 #4 (reviewer's case): resuming an interrupted migration, an active copy that already exists
+-- is judged by what it says now. The legacy source references Gone, the site has since rewritten
+-- the active copy to the built-in lua: it stays active. An active copy that cannot be read is left
+-- as it is; one that now names a missing vmtype is disabled even though its source was valid.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[legacyHostvmD] = "dir"
+fs[migrationPending] = "dir"
+fs[legacyHostvmD .. "\\200-retry.xml"] = "file"
+fileText[legacyHostvmD .. "\\200-retry.xml"] = '<hostvm_fragment><subvm_info vmtype="Gone" vmname="r1"/></hostvm_fragment>'
+fs[directory .. "\\200-retry.xml"] = "file"
+fileText[directory .. "\\200-retry.xml"] = '<hostvm_fragment><subvm_info vmtype="lua" vmname="r1" vmpath="app.lua"/></hostvm_fragment>'
+fs[legacyHostvmD .. "\\210-broken.xml"] = "file"
+fileText[legacyHostvmD .. "\\210-broken.xml"] = '<hostvm_fragment><subvm_info vmtype="Gone" vmname="b1"/></hostvm_fragment>'
+fs[directory .. "\\210-broken.xml"] = "file"
+fileText[directory .. "\\210-broken.xml"] = '<hostvm_fragment><subvm_info vmtype="Gone" vmname="b1"'
+fs[legacyHostvmD .. "\\220-changed.xml"] = "file"
+fileText[legacyHostvmD .. "\\220-changed.xml"] = '<hostvm_fragment><subvm_info vmtype="lua" vmname="c1"/></hostvm_fragment>'
+activeFragment("220-changed.xml", "Gone")
+fs[legacyHostvmD .. "\\230-new.xml"] = "file"
+fileText[legacyHostvmD .. "\\230-new.xml"] = '<hostvm_fragment><subvm_info vmtype="Gone" vmname="n1"/></hostvm_fragment>'
+check(true, 1)  -- only 230-new.xml.disabled is copied
+assert(isActive("200-retry.xml"), "R2 P2 #4: active copy rewritten to lua kept on retry")
+assert(fileText[directory .. "\\200-retry.xml"]:find('vmtype="lua"', 1, true), "R2 P2 #4: the site's edit is untouched")
+assert(isActive("210-broken.xml"), "R2 P2 #4: active copy that cannot be parsed kept on retry")
+assert(isDisabled("220-changed.xml"), "R2 P2 #4: active copy now naming a missing vmtype disabled")
+assert(isDisabled("230-new.xml"), "R2 P2 #4: not yet migrated source judged by itself")
+assert(not fs[migrationPending], "R2 P2 #4: retry completes the migration")
+assert(#_migrationNotices == 1 and not _migrationNotices[1]:find("200-retry.xml", 1, true)
+       and _migrationNotices[1]:find("220-changed.xml", 1, true), "R2 P2 #4: notice lists only disabled fragments")
+
+-- R2 P2 #5: --module-dir arguments are quoted so CommandLineToArgvW gives each back unchanged
+-- (blanks, a trailing backslash, quotes: no extra argument can be injected).
+do
+    -- An independent CommandLineToArgvW decoder (the post-2008 CRT rules).
+    local function argv(cmd)
+        local out, i, n = {}, 1, #cmd
+        while true do
+            while i <= n and cmd:sub(i, i):match("[ \t]") do i = i + 1 end
+            if i > n then return out end
+            local buf, inQuote = {}, false
+            while i <= n do
+                local c = cmd:sub(i, i)
+                if c == "\\" then
+                    local j = i
+                    while j <= n and cmd:sub(j, j) == "\\" do j = j + 1 end
+                    local k = j - i
+                    if cmd:sub(j, j) == '"' then
+                        table.insert(buf, string.rep("\\", k // 2))
+                        if k % 2 == 1 then table.insert(buf, '"'); i = j + 1 else i = j end
+                    else
+                        table.insert(buf, string.rep("\\", k)); i = j
+                    end
+                elseif c == '"' then
+                    if inQuote and cmd:sub(i + 1, i + 1) == '"' then table.insert(buf, '"'); i = i + 2
+                    else inQuote = not inQuote; i = i + 1 end
+                elseif not inQuote and c:match("[ \t]") then
+                    break
+                else
+                    table.insert(buf, c); i = i + 1
+                end
+            end
+            table.insert(out, table.concat(buf))
+        end
+    end
+    local tricky = {"D:\\Site Mods", "D:\\Site Mods\\", "D:\\Mods", "D:\\Mods\\\\", 'D:\\a"b c',
+                    'D:\\x" daemon Evil --module-dir "C:\\y', "D:\\tab\there"}
+    local cmd = HostServiceCommandLine("C:\\Taiji Control\\KeelHost\\KeelHost.exe", "HostVM", tricky)
+    local args = argv(cmd)
+    assert(args[1] == "C:\\Taiji Control\\KeelHost\\KeelHost.exe" and #args == 1 + 2 * #tricky + 2
+           and args[#args - 1] == "daemon" and args[#args] == "HostVM", "R2 P2 #5: one argument per value: " .. cmd)
+    for k, dir in ipairs(tricky) do
+        assert(args[2 * k] == "--module-dir" and args[2 * k + 1] == dir, "R2 P2 #5: round trip of " .. dir)
+    end
+    local parsed = ExtractServiceModuleArgs(cmd)
+    assert(#parsed == #tricky, "R2 P2 #5: scan reads back every value")
+    for k, dir in ipairs(tricky) do assert(parsed[k] == dir, "R2 P2 #5: scan reads back " .. dir) end
+    -- sc.exe's own argument: the whole binPath quoted once more round-trips too.
+    local scArgs = argv("sc.exe config HostVM binPath= " .. QuoteWindowsArgument(cmd))
+    assert(#scArgs == 5 and scArgs[5] == cmd, "R2 P2 #5: binPath is one sc.exe argument")
+    assert(QuoteWindowsArgument('"C:\\K\\KeelHost.exe" daemon HostVM') == '"\\"C:\\K\\KeelHost.exe\\" daemon HostVM"',
+           "R2 P2 #5: binPath without --module-dir quoted as before")
+end
+
+-- R2 P2 #6 (reviewer's case): a DTD is not evaluated. KeelHost's Expat expands the internal entity
+-- (&kind; is "lua"); this installer cannot tell, so the fragment is left as it is, never disabled.
+do
+    local doctypeFragment = '<?xml version="1.0" encoding="utf-8"?>\n'
+        .. '<!DOCTYPE hostvm_fragment [<!ENTITY kind "lua">]>\n'
+        .. '<hostvm_fragment><subvm_info vmtype="&kind;" vmname="d1"/></hostvm_fragment>'
+    local vts, err = ExtractFragmentVmTypes(doctypeFragment)
+    assert(vts == nil and err:find("^indeterminate: ") and err:find("<!DOCTYPE>", 1, true), "R2 P2 #6: DOCTYPE indeterminate")
+    local vts2, err2 = ExtractFragmentVmTypes('<hostvm_fragment><subvm_info vmtype="&kind;"/></hostvm_fragment>')
+    assert(vts2 == nil and err2:find("^indeterminate: ") and err2:find("&kind;", 1, true), "R2 P2 #6: undeclared entity indeterminate")
+    local vts3, err3 = ExtractFragmentVmTypes('<hostvm_fragment>&ext;<subvm_info vmtype="lua"/></hostvm_fragment>')
+    assert(vts3 == nil and err3:find("^indeterminate: "), "R2 P2 #6: entity in character data indeterminate")
+    local m, merr = ParseModuleManifest('<!DOCTYPE module [<!ENTITY t "Ext">]><module name="Ext"><library windows="kh.dll"/><vmtype name="&t;"/></module>')
+    assert(m == nil and merr:find("^indeterminate: "), "R2 P2 #6: module.xml DOCTYPE indeterminate")
+
+    -- first-time migration: the fragment is migrated active, as it was in HostVM\.
+    reset()
+    _migrationNotices = {}
+    installDefaultModules()
+    fs[legacyHostvmD] = "dir"
+    fs[legacyHostvmD .. "\\200-doctype.xml"] = "file"
+    fileText[legacyHostvmD .. "\\200-doctype.xml"] = doctypeFragment
+    fs[legacyHostvmD .. "\\210-entity.xml"] = "file"
+    fileText[legacyHostvmD .. "\\210-entity.xml"] = '<hostvm_fragment><subvm_info vmtype="&kind;" vmname="e1"/></hostvm_fragment>'
+    check(true, 2)
+    assert(isActive("200-doctype.xml") and isActive("210-entity.xml") and #_migrationNotices == 0,
+           "R2 P2 #6: fragments with a DTD or an entity are never disabled")
+    assert(logged("cannot parse fragment") and logged("leaving fragment untouched"), "R2 P2 #6: logged")
+
+    -- re-install: an active fragment with a DTD is left untouched.
+    reset()
+    _migrationNotices = {}
+    installDefaultModules()
+    activeFragment("200-doctype.xml", "Gone", true)
+    fileText[directory .. "\\200-doctype.xml"] = doctypeFragment
+    check(true, 0)
+    assert(isActive("200-doctype.xml"), "R2 P2 #6: re-install keeps DTD fragment")
+
+    -- module.xml with an internal entity: the scan cannot settle that module, so nothing is disabled.
+    reset()
+    _migrationNotices = {}
+    installDefaultModules()
+    addModule(modulesDir, "Ext", '<!DOCTYPE module [<!ENTITY t "Ext">]><module name="Ext"><library windows="kh.dll"/><vmtype name="&t;"/></module>')
+    activeFragment("200-ext.xml", "Ext", true)
+    local _, ok, status, errs = scan()
+    assert(not ok and status == "partial_failure" and anyError(errs, "Ext\\module.xml") and anyError(errs, "indeterminate"),
+           "R2 P2 #6: module.xml with an entity makes the scan incomplete: " .. table.concat(errs, "; "))
+    check(true, 0)
+    assert(isActive("200-ext.xml"), "R2 P2 #6: fragment of that module kept")
+end
+
+-- R2 P2 #6: the parser is as strict as Expat wherever that changes what an element says.
+do
+    local function rejects(xml, indeterminate, what)
+        local el, err = ParseXmlElements(xml)
+        assert(el == nil, "R2 P2 #6: refuses " .. what)
+        assert((err:find("^indeterminate: ") ~= nil) == indeterminate, "R2 P2 #6: " .. what .. ": " .. err)
+    end
+    rejects('<a>&#x110000;</a>', false, "a character reference beyond U+10FFFF")
+    rejects('<a v="&#X41;"/>', false, "&#X (uppercase x)")
+    rejects('<a v="&#0;"/>', false, "&#0;")
+    rejects('<a v="&;"/>', false, "an empty reference")
+    rejects('<a v="a & b"/>', false, "a bare '&'")
+    rejects('<a><!-- a -- b --></a>', false, "'--' in a comment")
+    rejects('x<a/>', false, "text before the root")
+    rejects('<a/><b/>', false, "two roots")
+    rejects('<a/> <?xml version="1.0"?>', false, "a misplaced XML declaration")
+    rejects('<a v="\255"/>', false, "a byte that is not UTF-8")
+    rejects('<a v="\237\160\128"/>', false, "an encoded surrogate")
+    rejects('<a v="\1"/>', false, "a control character")
+    rejects('<a>]]></a>', false, "']]>' in character data")
+    rejects('<![CDATA[x]]><a/>', false, "CDATA outside the root")
+    rejects('<a v="1"v2="2"/>', false, "attributes without blank between")
+    rejects('<?xml version="1.0" encoding="GBK"?><a/>', true, "a declared encoding other than UTF-8")
+    rejects('<!ENTITY x "y"><a/>', false, "a markup declaration outside a DTD")
+    local el = ParseXmlElements('<a v="x\r\ny\tz" w="x&#10;y" u="&#0065;&#x42;&amp;lt;"/>')
+    assert(el and el[1].attrs.v == "x y z" and el[1].attrs.w == "x\ny" and el[1].attrs.u == "AB&lt;",
+           "R2 P2 #6: attribute-value normalization and references as Expat applies them")
+    assert(ParseXmlElements('<a>\228\184\173\230\150\135 &#x4E2D;</a>'), "R2 P2 #6: UTF-8 text and references accepted")
+end
 
 print("KeelHost template installer: " .. count .. " cases passed")
