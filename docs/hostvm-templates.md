@@ -74,25 +74,46 @@ included. The new command line goes to the service control manager through
 `installx.ServiceSetBinaryPath` (`ChangeServiceConfigW`), never through `ProcessExecute`, which
 would expand `%VAR%` in the installer's own environment. It is checked before it is written, and
 must read back exactly as written. Otherwise the old ImagePath is put back and setup fails, and the
-paused service runs the old command line again.
+paused service runs the old command line again. The old ImagePath is only ever written over a
+command line that still runs `KeelHost.exe` (the one setup wrote, or one read back from it with
+other arguments). The ImagePath is read again right before it is written back. One that points at
+another executable by then, or cannot be read, is left exactly as it is. The service is then not
+started by setup or by the restore of the paused services, and setup fails with the conflict.
 
 Before PostSetup configures and starts the host service, it reads again what the service is started
-with: its ImagePath and the type it is stored as, and `KEELHOST_MODULE_PATH` from its `Environment`
-and from the system environment. It does this whether the service runs `HostVM.exe` or already runs
-`KeelHost.exe`:
+with: its ImagePath and the type it is stored as, `KEELHOST_MODULE_PATH` from its `Environment` and
+from the system environment, and `keelhost.xml`. It does this whether the service runs `HostVM.exe`
+or already runs `KeelHost.exe`. Each value is compared as it was read: not there, there (its type
+and value), or not settled (a read error with its stage and Win32 error, a type it cannot have,
+`KEELHOST_MODULE_PATH` set twice in the `Environment`, `%VAR%`). A value that cannot be read
+therefore never compares equal to one that is not there.
 
-- Nothing changed since the scan: nothing to do.
-- The same executable with other `--module-dir` arguments, or another `KEELHOST_MODULE_PATH`: the
-  modules are scanned again. Every fragment this setup migrated, kept or disabled gets the state the
-  new scan calls for. One it disabled is put back when the new scan finds its modules or cannot
-  settle them; one it left active is disabled when the new scan finds a vmtype of it missing. The
-  finish page lists the fragments disabled after that. A fragment that cannot be put back or
-  disabled fails setup.
+- Nothing changed since the scan, and everything settled: nothing to do.
+- The same executable with other `--module-dir` arguments, another `KEELHOST_MODULE_PATH` or
+  `keelhost.xml`, a value read in another way (it could be read at the scan and cannot now, or the
+  other way round), or a value that cannot be settled now: the modules are scanned again. A scan
+  that cannot settle them puts back every fragment this setup disabled. Every fragment this setup
+  migrated, kept or disabled gets the state the new scan calls for. One it disabled is put back
+  when the new scan finds its modules or cannot settle them; one it left active is disabled when
+  the new scan finds a vmtype of it missing. The finish page lists the fragments disabled after
+  that. A fragment that cannot be put back or disabled fails setup.
 - Another executable: setup fails, and the service is neither changed nor started.
 
 The legacy `HostVM\HostVM.exe` and `hostctrl.exe`, and pyhostvm in WinPy313, stay until the host
-service runs `KeelHost.exe` and its start is confirmed. If `KeelHost.exe` does not start, the old
-ImagePath is put back and the paused service runs the old `HostVM.exe` again; one that was stopped
-stays stopped. That happens only while the ImagePath is still the one setup wrote: one changed by
-anything else is neither put back nor started. If a legacy file cannot be removed once
-`KeelHost.exe` runs, setup fails, and the service keeps running.
+service runs `KeelHost.exe` and its start is confirmed. A start command that returns successfully is
+not enough: `ProcessExecute` only reports how waiting for the command went. After switching a service
+from `HostVM.exe`, setup waits while the service control manager reports it starting (20 polls of
+500 ms at most), and reads the ImagePath again at every poll. Only a service reported `running` from
+`KeelHost.exe` is taken as started.
+
+If `KeelHost.exe` does not start (it stops, or is still starting when the wait ends), the service is
+stopped if needed, the old ImagePath is put back, and the paused service runs the old `HostVM.exe`
+again; one that was stopped stays stopped. That happens only while the ImagePath still runs
+`KeelHost.exe`. It is read again before the service is stopped and once it has stopped, right before
+the old one is written back. One changed by anything else at any of these points is neither put
+back nor started. If a legacy file cannot be removed once `KeelHost.exe` runs, setup fails, and the
+service keeps running.
+
+A host service that already runs `KeelHost.exe` keeps the convention of every service set up again:
+it is handed over while still starting after a start command that succeeded. Legacy files left over
+from an earlier version are removed only once it runs.

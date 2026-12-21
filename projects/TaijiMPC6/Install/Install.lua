@@ -56,6 +56,7 @@ local _strResourceCN = {
 	SERVICE_ROLLBACK_FAILED = "Windows 服务 %s 的原 ImagePath 未能恢复（应为 %s，当前 %s，%s），请手动恢复后重试",
 	SERVICE_SWITCH_START_FAILED = "Windows 服务 %s 改用 KeelHost.exe 后未能启动（状态 %s），旧版宿主文件均已保留",
 	SERVICE_SWITCH_ROLLED_BACK = "已恢复其原 ImagePath：%s",
+	SERVICE_ROLLBACK_CONFLICT = "Windows 服务 %s 的 ImagePath 已被改为 %s，不再是本安装写入的 KeelHost.exe 命令行，为安全起见未改回其原 ImagePath（%s），也未启动该服务，请人工核查",
 	SERVICE_CHANGED_SINCE_SCAN = "Windows 服务 %s 在模块扫描后被改为另一个可执行文件（扫描时 %s，现在 %s），为安全起见未修改也未启动该服务，请人工核查后重试",
 	MODULE_SCOPE_RESCAN_FAILED = "Windows 服务 %s 的模块搜索参数在扫描后已变化，按新参数调整配置片段失败：%s",
 	WINPY_NEEDS_PYKEELHOST = "当前 WinPy313 缺少 pykeelhost，安装/升级 KeelHost 必须同时升级 WinPy313",
@@ -123,6 +124,7 @@ local _strResourceEN = {
 	SERVICE_ROLLBACK_FAILED = "The original ImagePath of Windows service %s could not be restored (expected %s, current %s, %s). Restore it manually and retry",
 	SERVICE_SWITCH_START_FAILED = "Windows service %s did not start from KeelHost.exe (state %s); the legacy host files were kept",
 	SERVICE_SWITCH_ROLLED_BACK = "its original ImagePath was restored: %s",
+	SERVICE_ROLLBACK_CONFLICT = "The ImagePath of Windows service %s was changed to %s, which is no longer the KeelHost.exe command line this setup wrote; for safety its original ImagePath (%s) was not put back and the service was not started. Verify it manually",
 	SERVICE_CHANGED_SINCE_SCAN = "Windows service %s was pointed at another executable after the module scan (scanned %s, now %s); for safety it was neither changed nor started. Verify it and retry",
 	MODULE_SCOPE_RESCAN_FAILED = "The module search arguments of Windows service %s changed after the module scan, and the config fragments could not be adjusted to them: %s",
 	WINPY_NEEDS_PYKEELHOST = "The installed WinPy313 lacks pykeelhost; upgrading KeelHost requires upgrading WinPy313 together",
@@ -1233,6 +1235,22 @@ local function RetargetSelectedService(name, exe)
     return nil
 end
 
+-- This setup leaves the service `name` of a selected component as it finds it, and never starts
+-- it: its ImagePath is no longer what this setup wrote or found there (another executable set by
+-- someone else meanwhile, or one that cannot be read), or could not be put back. The entry
+-- StopSelectedComponents recorded stays, and RestorePausedServices reports `msg` for it instead of
+-- starting it. Returns true when there is an entry (the restore then reports it), false when there
+-- is none (the caller reports it).
+local function HoldSelectedService(name, msg)
+    for _, entry in ipairs(_pausedServices) do
+        if entry.selected and tostring(entry.name):lower() == tostring(name):lower() then
+            entry.held = msg
+            return true
+        end
+    end
+    return false
+end
+
 -- PostSetup has issued the start of the service `name` of a selected component (`commandOk`: what
 -- ProcessExecute returned, the result of waiting for the command, not its exit code). The entry
 -- StopSelectedComponents recorded for it, if any, is dropped only once the start is confirmed:
@@ -1510,6 +1528,10 @@ end
 -- Restores one paused service: nil once it is confirmed running and still is the service that was
 -- paused, otherwise the message (the entry then stays recorded).
 local function RestorePausedService(entry)
+    if entry.held then
+        installx.LogPrint("Paused service " .. entry.name .. " left as found, not started: " .. entry.held)
+        return entry.held
+    end
     local idErr = PausedServiceIdentityError(entry)
     if idErr then
         return idErr
@@ -1554,6 +1576,7 @@ end
 
 -- Restores all services paused by StopSelectedComponents() (idempotent), whether or not their stop
 -- was confirmed. For every pending entry:
+--   0. Reports one PostSetup left as it found it (HoldSelectedService) and does not start it;
 --   1. Re-verifies executable path & install-root identity (refuses to start if tampered);
 --   2. Reads the state again, waiting while it is "stop_pending": a stop that completed late is
 --      restored like any other, and a service running again needs nothing;
@@ -3504,9 +3527,21 @@ end
 -- (REG_MULTI_SZ under its key, which wins) or else from the system environment. The installer's
 -- own environment is not the service's: it is compared separately (CollectInstalledHostVmTypes).
 -- A value this installer cannot settle (unreadable, %VAR% the service control manager would
--- expand in its own environment, an unexpected type, set twice) is recorded as an error.
+-- expand in its own environment, an unexpected type, set twice) is recorded as an error, and kept
+-- in scope.errors.
+-- How each value was read is kept as well (scope.imageState, serviceEnvState, systemEnvState):
+-- "unregistered", "absent", "present <type> <value>" (the ImagePath: "present <type>", its text
+-- being scope.imagePath), or "error <what>" (the read error with its stage and Win32 error, a type
+-- the value cannot have, KEELHOST_MODULE_PATH set more than once), so that a value that cannot be
+-- read or settled never reads like one that is not there (HostModuleScopeSnapshot).
 local function ReadHostServiceModuleScope(svcName, recordError)
-    local scope = {name = svcName, exists = false, readable = true, moduleArgs = {}}
+    local scope = {name = svcName, exists = false, readable = true, moduleArgs = {}, errors = {},
+                   imageState = "unregistered", serviceEnvState = "unregistered", systemEnvState = "absent"}
+    local report = recordError
+    recordError = function(msg)
+        table.insert(scope.errors, msg)
+        report(msg)
+    end
     local svcKey = "SYSTEM\\CurrentControlSet\\Services\\" .. svcName
     local status, imagePath, info = ReadMachineRegistry(svcKey, "ImagePath")
     if status == "missing" and info == "key" then
@@ -3516,11 +3551,12 @@ local function ReadHostServiceModuleScope(svcName, recordError)
         scope.exists = true
         if status ~= "ok" or type(imagePath) ~= "string" or imagePath:match("^%s*$") then
             scope.readable = false
-            recordError("cannot read ImagePath for service " .. svcName .. " ("
-                        .. (status == "ok" and "empty" or status == "missing" and "no ImagePath value"
-                            or tostring(info)) .. ")")
+            local why = status == "ok" and "empty" or status == "missing" and "no ImagePath value" or tostring(info)
+            scope.imageState = "error " .. why
+            recordError("cannot read ImagePath for service " .. svcName .. " (" .. why .. ")")
         else
             scope.imagePath, scope.imageKind = imagePath, info
+            scope.imageState = "present " .. tostring(info)
             local args, parseErr = ExtractServiceModuleArgs(imagePath)
             if not args then
                 scope.readable = false
@@ -3536,20 +3572,26 @@ local function ReadHostServiceModuleScope(svcName, recordError)
             end
         end
         local envStatus, env, envKind = ReadMachineRegistry(svcKey, "Environment")
+        scope.serviceEnvState = "absent"
         if envStatus == "ok" then
-            if envKind ~= "multi_sz" then
+            if envKind ~= "multi_sz" or type(env) ~= "table" then
+                scope.serviceEnvState = "error type " .. tostring(envKind)
                 recordError("Environment of service " .. svcName .. " is " .. tostring(envKind) .. ", not REG_MULTI_SZ")
             else
-                local found, count = nil, 0
+                local found, count, values = nil, 0, {}
                 for _, entry in ipairs(env) do
-                    local name, value = entry:match("^([^=]+)=(.*)$")
+                    local name, value = tostring(entry):match("^([^=]+)=(.*)$")
                     if name and name:lower() == MODULE_PATH_VAR:lower() then
                         found, count = value, count + 1
+                        table.insert(values, value)
                     end
                 end
                 if count > 1 then
+                    scope.serviceEnvState = "error " .. MODULE_PATH_VAR .. " set " .. count .. " times: "
+                                            .. table.concat(values, "\1")
                     recordError("Environment of service " .. svcName .. " sets " .. MODULE_PATH_VAR .. " " .. count .. " times")
                 elseif found ~= nil then
+                    scope.serviceEnvState = "present multi_sz " .. found
                     if found:find("%", 1, true) then
                         recordError(MODULE_PATH_VAR .. " in the Environment of service " .. svcName
                                     .. " holds %VAR%: cannot tell what the service gets")
@@ -3558,14 +3600,17 @@ local function ReadHostServiceModuleScope(svcName, recordError)
                 end
             end
         elseif envStatus == "error" then
+            scope.serviceEnvState = "error " .. tostring(envKind)
             recordError("cannot read the Environment of service " .. svcName .. " (" .. tostring(envKind) .. ")")
         end
     end
     local sysStatus, sysValue, sysKind = ReadMachineRegistry(SYSTEM_ENVIRONMENT_KEY, MODULE_PATH_VAR)
     if sysStatus == "ok" then
-        if sysKind ~= "sz" and sysKind ~= "expand_sz" then
+        if (sysKind ~= "sz" and sysKind ~= "expand_sz") or type(sysValue) ~= "string" then
+            scope.systemEnvState = "error type " .. tostring(sysKind)
             recordError("system " .. MODULE_PATH_VAR .. " is " .. tostring(sysKind) .. ", not a string")
         else
+            scope.systemEnvState = "present " .. sysKind .. " " .. sysValue
             if sysKind == "expand_sz" and sysValue:find("%", 1, true) then
                 recordError("system " .. MODULE_PATH_VAR .. " is REG_EXPAND_SZ with %VAR% (" .. sysValue
                             .. "): cannot tell what the service gets")
@@ -3573,6 +3618,7 @@ local function ReadHostServiceModuleScope(svcName, recordError)
             scope.systemEnvValue = sysValue
         end
     elseif sysStatus == "error" then
+        scope.systemEnvState = "error " .. tostring(sysKind)
         recordError("cannot read the system " .. MODULE_PATH_VAR .. " (" .. tostring(sysKind) .. ")")
     end
     if scope.serviceEnvValue ~= nil then
@@ -3583,21 +3629,48 @@ local function ReadHostServiceModuleScope(svcName, recordError)
     return scope
 end
 
+-- keelhost.xml as a module scan reads it (installx.FileReadText: the text, or nil and the error):
+-- "present <text>", "absent" (not there), or "error <Win32 error>".
+local function SiteConfigState(text, readErr)
+    if type(text) == "string" then
+        return "present " .. text
+    end
+    if readErr == 2 or readErr == 3 then
+        return "absent"
+    end
+    return "error " .. tostring(readErr)
+end
+
 -- What a module scan read of the host service, from ReadHostServiceModuleScope: whether it is
 -- registered, its ImagePath (the executable and the --module-dir arguments) and the type it is
--- stored as, and KEELHOST_MODULE_PATH from its own Environment and from the system environment.
--- `key` tells two apart; `exe` is the executable (nil when not registered or not readable).
+-- stored as, and KEELHOST_MODULE_PATH from its own Environment and from the system environment,
+-- each as it was read: absent, present (its type and value), or not settled (the read error with
+-- its stage and Win32 error, a type it cannot have, the variable set twice, %VAR%), with every
+-- error the reading recorded; and keelhost.xml as the scan read it (SiteConfigState, in
+-- scope.siteConfigState: its <env_var>, <hostvm_info module_dir> and <module_info> decide as well).
+-- `key` tells two apart, so that a value that cannot be read or settled never compares equal to
+-- one that is not there; `unsettled`: something could not be read or settled (a scan reading this
+-- decides on nothing); `exe` is the executable (nil when not registered or not readable).
 local function HostModuleScopeSnapshot(svcName, scope)
     local function text(value)
         return value == nil and "\1" or tostring(value)
     end
+    local errors = scope.errors or {}
+    local site = scope.siteConfigState
+    local siteText = site == nil and "not read" or site:sub(1, 8) == "present " and ("present, " .. (#site - 8) .. " bytes")
+                     or site
     return {
         name = svcName,
         exists = scope.exists,
         imagePath = scope.imagePath,
         exe = scope.exists and ImagePathExecutable(scope.imagePath) or nil,
+        unsettled = #errors > 0 or (site ~= nil and site:sub(1, 6) == "error "),
+        states = "ImagePath " .. text(scope.imageState) .. ", service Environment " .. text(scope.serviceEnvState)
+                 .. ", system " .. MODULE_PATH_VAR .. " " .. text(scope.systemEnvState) .. ", keelhost.xml " .. siteText,
         key = table.concat({tostring(svcName):lower(), tostring(scope.exists), text(scope.imagePath),
-                            text(scope.imageKind), text(scope.serviceEnvValue), text(scope.systemEnvValue)}, "\0"),
+                            text(scope.imageKind), text(scope.imageState), text(scope.serviceEnvState),
+                            text(scope.systemEnvState), text(scope.serviceEnvValue), text(scope.systemEnvValue),
+                            table.concat(errors, "\1"), text(site)}, "\0"),
     }
 end
 
@@ -4052,7 +4125,9 @@ function CollectInstalledHostVmTypes(keelhostDir)
 
     local svcName = _hostServiceName or ActiveHostServiceName()
     local scope = ReadHostServiceModuleScope(svcName, recordError)
+    scope.siteConfigState = SiteConfigState(siteXml, readErr)
     _hostModuleScanSnapshot = HostModuleScopeSnapshot(svcName, scope)
+    _hostModuleScanSnapshot.keelhostDir = keelhostDir
     if scope.readable then
         _hostServiceModuleScope = {name = svcName, args = scope.moduleArgs, imagePath = scope.imagePath,
                                    imageKind = scope.imageKind}
@@ -4654,46 +4729,67 @@ end
 -- (_hostModuleScanSnapshot), and the fragments it kept or disabled follow from that. PostSetup reads
 -- it again before it configures and starts the service, whether the service runs the legacy
 -- HostVM.exe or KeelHost.exe already:
---   * the same: nothing to do;
---   * the same executable with other --module-dir arguments, or another KEELHOST_MODULE_PATH (its
---     ImagePath or the environment edited since the scan): the modules are scanned again and the
---     fragments follow (ReconcileHostFragments), until a scan reads what the service has;
+--   * the same, and settled: nothing to do;
+--   * the same executable with other --module-dir arguments, another KEELHOST_MODULE_PATH, or one
+--     read in another way (its ImagePath, the environment or keelhost.xml edited since the scan, a
+--     value that could be read then and cannot now, set twice now, of another type, or the other
+--     way round), or something that cannot be settled now at all: the modules are scanned again
+--     and the fragments follow (ReconcileHostFragments), until a scan reads what the service has.
+--     A scan that cannot settle it puts back every fragment the round disabled, and the finish
+--     page follows;
 --   * another executable: refused, the service is not the one scanned (nor is it started: the
 --     restore refuses it as changed, RestorePausedServices);
 --   * a registration gone since the scan: PostSetup registers it again with the scanned arguments.
 -- A service that is not registered is taken to be the one `service install` registers,
 -- "keelhostExe" daemon <name>. Returns true, or false and the message.
 function ConfirmHostModuleScan(svcName, keelhostExe)
+    local rescanned = false
     for _ = 1, 3 do
         local snapshot = _hostModuleScanSnapshot
         if snapshot == nil then
             return true
         end
-        local now = HostModuleScopeSnapshot(svcName, ReadHostServiceModuleScope(svcName, function() end))
-        if now.key == snapshot.key or (snapshot.exists and not now.exists) then
+        local scope = ReadHostServiceModuleScope(svcName, function() end)
+        if snapshot.keelhostDir then
+            scope.siteConfigState = SiteConfigState(installx.FileReadText(snapshot.keelhostDir .. "\\keelhost.xml"))
+        end
+        local now = HostModuleScopeSnapshot(svcName, scope)
+        if snapshot.exists and not now.exists then
             return true
         end
-        local currentExe = now.exists and now.exe or keelhostExe
-        local scannedExe = snapshot.exists and snapshot.exe or keelhostExe
-        if snapshot.exists and snapshot.imagePath == nil then
-            -- The scan could not read the ImagePath, and so settled nothing: no executable to keep.
-            scannedExe = currentExe
+        local same = now.key == snapshot.key
+        if same and (rescanned or not now.unsettled) then
+            return true
         end
-        if currentExe == nil or not SamePath(scannedExe, currentExe) then
-            local msg = string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName,
-                                      tostring(snapshot.imagePath or scannedExe), tostring(now.imagePath))
-            installx.LogPrint("ERROR: " .. msg)
-            return false, msg
+        if not same then
+            local currentExe = now.exists and now.exe or keelhostExe
+            local scannedExe = snapshot.exists and snapshot.exe or keelhostExe
+            if snapshot.exists and snapshot.imagePath == nil then
+                -- The scan could not read the ImagePath, and so settled nothing: no executable to keep.
+                scannedExe = currentExe
+            end
+            if currentExe == nil or not SamePath(scannedExe, currentExe) then
+                local msg = string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName,
+                                          tostring(snapshot.imagePath or scannedExe), tostring(now.imagePath))
+                installx.LogPrint("ERROR: " .. msg)
+                return false, msg
+            end
+            installx.LogPrint("WARNING: service " .. svcName .. " is started with other module search arguments than"
+                              .. " the module scan read (ImagePath " .. tostring(snapshot.imagePath) .. " -> "
+                              .. tostring(now.imagePath) .. "; " .. snapshot.states .. " -> " .. now.states
+                              .. "); scanning the modules again")
+        else
+            installx.LogPrint("WARNING: what service " .. svcName .. " is started with cannot be settled ("
+                              .. now.states .. "); scanning the modules again")
         end
-        installx.LogPrint("WARNING: service " .. svcName .. " is started with other module search arguments than"
-                          .. " the module scan read (ImagePath " .. tostring(snapshot.imagePath) .. " -> "
-                          .. tostring(now.imagePath) .. "); scanning the modules again")
         local ok, badPath = ReconcileHostFragments()
         if not ok then
             return false, string.format(_strResource.MODULE_SCOPE_RESCAN_FAILED, svcName, tostring(badPath))
         end
+        rescanned = true
     end
-    return false, string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName, "its ImagePath kept changing while setup read it")
+    return false, string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName,
+                                "its ImagePath, Environment or keelhost.xml kept changing while setup read them")
 end
 
 -- Qt6Core.dll imports icuuc.dll, and the TaiJiMPC6\icuuc.dll in the package forwards every export to
@@ -5438,8 +5534,8 @@ local function RunPostSetupBody()
     end
 
 	Progress(98)
-    -- Set when the host service was not confirmed started from KeelHost.exe below and was not
-    -- switched here: removes the legacy executables once the restore has it running.
+    -- Set when the host service was not switched here and was not confirmed running KeelHost.exe
+    -- below: removes the legacy executables once it runs (after the restore).
     local legacyCleanupPending = nil
     if keelhost then
         local svcName = _hostServiceName or ActiveHostServiceName()
@@ -5463,23 +5559,53 @@ local function RunPostSetupBody()
             end
             return true
         end
-        -- Puts `original` back when the new command line was not written as it is meant: the
-        -- service paused for this upgrade is then started again from it (FailServices restores it
-        -- with the command line it was paused with). nil once it is back, otherwise the message.
-        local function RestoreImagePath(original)
-            if original == nil or ReadImagePath() == original then
-                return nil
+        -- The ImagePath runs keelhostExe: it is the command line this setup wrote (or one read back
+        -- from it with other arguments), which undoing the switch may write over. Another
+        -- executable, set by someone else meanwhile, and an ImagePath that cannot be read are not
+        -- this setup's.
+        local function OwnsImagePath(image)
+            return SamePath(ImagePathExecutable(image), keelhostExe)
+        end
+        -- The switch cannot be undone over what the service has now: it is left exactly as found
+        -- and never started by this setup, neither here nor by the restore (HoldSelectedService).
+        -- `msg` goes to `parts` unless the restore reports it with the service.
+        local function LeaveServiceAsFound(msg, parts)
+            installx.LogPrint("ERROR: " .. msg)
+            if not HoldSelectedService(svcName, msg) then
+                table.insert(parts, msg)
+            end
+        end
+        -- Puts `original` back over the command line this setup wrote, and over nothing else: the
+        -- ImagePath is read again right before it is written. Running keelhostExe still, it is
+        -- written back and must read back exactly; `original` already, nothing is written; anything
+        -- else (another executable set meanwhile, or no ImagePath that can be read) is not
+        -- overwritten. The service paused for this upgrade is then started again from `original`
+        -- (FailServices restores it with the command line it was paused with); when the ImagePath
+        -- is not `original` in the end, it is left as it is and not started (LeaveServiceAsFound).
+        -- Returns true once `original` is back, otherwise false with the message in `parts` (or
+        -- with the restore).
+        local function RestoreImagePath(original, parts)
+            if original == nil then
+                return true
+            end
+            local current = ReadImagePath()
+            if current == original then
+                return true
+            end
+            if not OwnsImagePath(current) then
+                LeaveServiceAsFound(string.format(_strResource.SERVICE_ROLLBACK_CONFLICT, svcName, tostring(current),
+                                                  original), parts)
+                return false
             end
             local written, writeErr = WriteBinPath(original)
             local now = ReadImagePath()
             if written and now == original then
                 installx.LogPrint("Restored the ImagePath of service " .. svcName .. ": " .. original)
-                return nil
+                return true
             end
-            local msg = string.format(_strResource.SERVICE_ROLLBACK_FAILED, svcName, original, tostring(now),
-                                      written and "read back differently" or writeErr)
-            installx.LogPrint("ERROR: " .. msg)
-            return msg
+            LeaveServiceAsFound(string.format(_strResource.SERVICE_ROLLBACK_FAILED, svcName, original, tostring(now),
+                                              written and "read back differently" or writeErr), parts)
+            return false
         end
         -- Points the service at keelhostExe with the --module-dir arguments `dirs`, written as
         -- `fragments` (as the old command line wrote them). The command line is checked before
@@ -5501,10 +5627,7 @@ local function RunPostSetupBody()
             local parts = {string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(image), binPath)
                            .. (written and "" or " (" .. writeErr .. ")")}
             installx.LogPrint("ERROR: " .. parts[1])
-            local rollbackErr = RestoreImagePath(original)
-            if rollbackErr then
-                table.insert(parts, rollbackErr)
-            end
+            RestoreImagePath(original, parts)
             return FailServices(table.concat(parts, _strResource.HINT_SEP))
         end
         if ServiceExists(svcName) and not ServiceBelongsToInstallRoot(svcName) then
@@ -5588,74 +5711,105 @@ local function RunPostSetupBody()
         -- changed by someone else (which stays the answer to any change this setup did not make).
         local previousExe = RetargetSelectedService(svcName, keelhostExe)
         local commandOk = KeelHost("service start " .. svcName)
-        if switched and not commandOk then
-            -- A start reported failed may still be on its way: wait for it before undoing the switch.
-            PollServiceState(svcName, STARTING)
-        end
         -- Running KeelHost.exe, as the service control manager reports it ("start_pending" after a
-        -- command that succeeded counts, as for every service set up again here).
+        -- command that succeeded counts when `ok`, as for every service set up again here).
         local function RunsKeelHost(ok)
             local state = QueryServiceState(svcName)
             local exe = ServiceExecutable(svcName)
             return exe ~= nil and SamePath(exe, keelhostExe) and (state == "running" or (ok and state == "start_pending"))
         end
-        -- Handed over (no longer restored from _pausedServices) or, with no record (it was not
-        -- running, or a fresh install), confirmed running.
-        local started = HandOverSelectedService(svcName, commandOk)
-        if started == nil then
-            started = RunsKeelHost(commandOk)
-        end
-        if started then
-            -- Only now, with the host service running KeelHost.exe, the legacy executables and
-            -- pyhostvm go. Should that fail, the service keeps running as it was handed over.
-            local removed, removeErr = RemoveLegacyHostFiles(winpy)
-            if not removed then
-                return FailServices(removeErr)
-            end
-        elseif switched then
-            -- KeelHost.exe did not start: the service goes back to the ImagePath it had, whose
-            -- executable is still there, and FailServices restores it as it was paused (one that was
-            -- stopped stays stopped). Only while the ImagePath still is the one this setup wrote: one
-            -- changed by anything else is not this setup's to undo, nor to start.
+        if switched then
+            -- Switched here from the legacy HostVM.exe, whose executables are still there for the
+            -- switch to be undone. Whatever the start command returned (ProcessExecute reports how
+            -- waiting for the command went, not whether the service started), nothing is handed over
+            -- and nothing removed before the service control manager reports the service running:
+            -- it is waited for while it is starting (SERVICE_POLLS at most), its ImagePath read again
+            -- at every poll.
             local state, err = QueryServiceState(svcName)
-            local parts = {string.format(_strResource.SERVICE_SWITCH_START_FAILED, svcName, DescribeServiceState(state, err))}
-            local undo = ReadImagePath() == switched.binPath
-            if not undo then
-                -- RestorePausedServices refuses and reports a paused one; one that was not is reported here.
-                if previousExe == nil then
-                    table.insert(parts, string.format(_strResource.SERVICE_IDENTITY_CHANGED, svcName,
-                                                      tostring(ServiceExecutable(svcName))))
+            local polls = 0
+            while STARTING[state] and polls < SERVICE_POLLS and OwnsImagePath(ReadImagePath()) do
+                polls = polls + 1
+                if installx.Sleep then
+                    installx.Sleep(SERVICE_POLL_MS)
                 end
-            elseif state ~= nil and state ~= "stopped" then
-                -- Still starting, or in a state the start left it in: stopped before it is switched back.
-                KeelHost("service stop " .. svcName)
-                StopProcessAtPath(keelhostExe)
-                undo = WaitServiceStopped(svcName)
-                if not undo and previousExe == nil then
-                    table.insert(parts, string.format(_strResource.SERVICE_STOP_UNCONFIRMED, svcName))
+                state, err = QueryServiceState(svcName)
+            end
+            local image = ReadImagePath()
+            if not OwnsImagePath(image) then
+                -- Pointed at another executable by someone else meanwhile (or no longer readable):
+                -- not this setup's to undo, to start or to clean up after. Left as found.
+                local parts = {}
+                LeaveServiceAsFound(string.format(_strResource.SERVICE_IDENTITY_CHANGED, svcName,
+                                                  tostring(ImagePathExecutable(image) or image)), parts)
+                return FailServices(#parts > 0 and table.concat(parts, _strResource.HINT_SEP) or nil)
+            end
+            -- Running and still the service recorded (its executable keelhostExe): handed over, no
+            -- longer restored from _pausedServices; with no record (it was not running), confirmed.
+            local started = false
+            if state == "running" then
+                started = HandOverSelectedService(svcName, false)
+                if started == nil then
+                    started = RunsKeelHost(false)
                 end
             end
-            if undo then
-                local rollbackErr = RestoreImagePath(switched.original)
-                if rollbackErr then
-                    table.insert(parts, rollbackErr)
-                else
+            if started then
+                -- Only now, with the host service running KeelHost.exe, the legacy executables and
+                -- pyhostvm go. Should that fail, the service keeps running as it was handed over.
+                local removed, removeErr = RemoveLegacyHostFiles(winpy)
+                if not removed then
+                    return FailServices(removeErr)
+                end
+            else
+                -- KeelHost.exe did not start: stopped, or still starting when the wait ended. The
+                -- service goes back to the ImagePath it had, whose executable is still there, and
+                -- FailServices restores it as it was paused (one that was stopped stays stopped).
+                -- Only over the command line this setup wrote, read again above (before the service
+                -- is stopped) and once it has stopped, right before it is written back
+                -- (RestoreImagePath): changed by anyone else, the service is left as found.
+                local parts = {string.format(_strResource.SERVICE_SWITCH_START_FAILED, svcName, DescribeServiceState(state, err))}
+                local undo = true
+                if state ~= nil and state ~= "stopped" then
+                    -- Still starting, or in a state the start left it in: stopped before it is switched back.
+                    KeelHost("service stop " .. svcName)
+                    StopProcessAtPath(keelhostExe)
+                    undo = WaitServiceStopped(svcName)
+                    if not undo and previousExe == nil then
+                        table.insert(parts, string.format(_strResource.SERVICE_STOP_UNCONFIRMED, svcName))
+                    end
+                end
+                if undo and RestoreImagePath(switched.original, parts) then
                     RetargetSelectedService(svcName, previousExe)
                     table.insert(parts, string.format(_strResource.SERVICE_SWITCH_ROLLED_BACK, switched.original))
                 end
+                installx.LogPrint("ERROR: " .. table.concat(parts, _strResource.HINT_SEP))
+                return FailServices(table.concat(parts, _strResource.HINT_SEP))
             end
-            installx.LogPrint("ERROR: " .. table.concat(parts, _strResource.HINT_SEP))
-            return FailServices(table.concat(parts, _strResource.HINT_SEP))
         else
-            -- Not switched here (it runs KeelHost.exe already, or was registered again): it stays
-            -- recorded and the restore below starts it again; the legacy executables go once it runs.
-            legacyCleanupPending = function()
-                if not RunsKeelHost(false) then
-                    installx.LogPrint("Host service " .. svcName .. " does not run " .. keelhostExe
-                                      .. ": the legacy host executables are kept")
-                    return true
+            -- Not switched here: it runs KeelHost.exe already, or was registered again, so there is
+            -- no ImagePath of the legacy HostVM.exe to go back to. Handed over as every service set
+            -- up again here (no longer restored from _pausedServices), also while still
+            -- "start_pending" after a command that succeeded; with no record, confirmed so. The
+            -- legacy executables go only once it runs: now, or else after the restore below starts
+            -- it again or it has finished starting.
+            local started = HandOverSelectedService(svcName, commandOk)
+            if started == nil then
+                started = RunsKeelHost(commandOk)
+            end
+            if started and RunsKeelHost(false) then
+                local removed, removeErr = RemoveLegacyHostFiles(winpy)
+                if not removed then
+                    return FailServices(removeErr)
                 end
-                return RemoveLegacyHostFiles(winpy)
+            else
+                legacyCleanupPending = function()
+                    PollServiceState(svcName, STARTING)
+                    if not RunsKeelHost(false) then
+                        installx.LogPrint("Host service " .. svcName .. " does not run " .. keelhostExe
+                                          .. ": the legacy host executables are kept")
+                        return true
+                    end
+                    return RemoveLegacyHostFiles(winpy)
+                end
             end
         end
     end
