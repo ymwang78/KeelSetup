@@ -1169,6 +1169,19 @@ function PendingPausedServices()
     return names
 end
 
+-- PostSetup has set up again (configured and started) the service `name` of a selected component
+-- that StopSelectedComponents stopped: from now on it is PostSetup's, not restored from
+-- _pausedServices. Entries of services paused for another component's upgrade are kept.
+local function ForgetSelectedService(name)
+    local kept = {}
+    for _, entry in ipairs(_pausedServices) do
+        if not (entry.selected and tostring(entry.name):lower() == tostring(name):lower()) then
+            table.insert(kept, entry)
+        end
+    end
+    _pausedServices = kept
+end
+
 local function KeelHost(args)
     installx.ProcessExecute("\"" .. _dirCompany .. "\\KeelHost\\KeelHost.exe\" " .. args)
 end
@@ -1209,13 +1222,55 @@ local function StopOwnedHostService(svcName)
     return regExe
 end
 
+-- Pauses this root's host service (KeelHost, or legacy HostVM) when it is running, and otherwise
+-- ends a stray host process at its registered path. `selected`: the host is being upgraded, and
+-- PostSetup configures and starts it again (ForgetSelectedService); until then, and on every exit
+-- path that does not get there, RestorePausedServices restores it. Returns true or false, errMsg.
+local function PauseHostService(selected)
+    if not ServiceBelongsToInstallRoot(_hostServiceName) then
+        return true
+    end
+    -- Read before stopping: only a host service that was running is stopped and restored.
+    local hostExe = ServiceExecutable(_hostServiceName)
+    local readable, prevState = ReadPausableServiceState(_hostServiceName)
+    if not readable then
+        return false, prevState
+    end
+    if IsRunningState(prevState) then
+        local expectedDirs = (_hostServiceName:lower() == LEGACY_HOSTVM_SERVICE:lower())
+            and {_dirCompany .. "\\HostVM", _dirCompany .. "\\KeelHost"}
+            or {_dirCompany .. "\\KeelHost"}
+        return PauseService({
+            name = _hostServiceName,
+            exe = hostExe,
+            expectedDirs = expectedDirs,
+            useHostExe = true,
+            prevState = prevState,
+            selected = selected,
+        }, function()
+            local stoppedExe = StopOwnedHostService(_hostServiceName) or hostExe
+            if stoppedExe then
+                StopProcessAtPath(stoppedExe)
+            end
+        end)
+    end
+    -- Not running: nothing to restore. A host being upgraded is still asked to stop, as before
+    -- (harmless when stopped, and it ends one the service control manager does not report).
+    local stoppedExe = (selected and StopOwnedHostService(_hostServiceName)) or hostExe
+    if stoppedExe then
+        StopProcessAtPath(stoppedExe)
+    end
+    return true
+end
+
 -- Stops what holds files of the selected components open. Nothing of a component that is not
 -- selected is stopped, except what loads the WinPy313 or identification files being replaced:
 -- KeelHost (or legacy HostVM), coexisting HostVM5, and the data collector's / pySim's Python
 -- launchers. A service registered to another directory is left alone, and so are its processes.
--- Every running service paused here is recorded BEFORE its stop is requested, and
--- RestorePausedServices() restores it on every exit path, including one whose stop completes
--- late. A service whose state cannot be read stops the setup. Returns true or false, errMsg.
+-- Every running service stopped here, a selected component's own included, is recorded BEFORE its
+-- stop is requested, and RestorePausedServices() restores it on every exit path, including one
+-- whose stop completes late, unless PostSetup has set it up again. A service whose state cannot be
+-- read stops the setup. Returns true or false, errMsg.
 function StopSelectedComponents()
     _hostServiceName = ActiveHostServiceName()
     if #_pausedServices > 0 then
@@ -1233,42 +1288,19 @@ function StopSelectedComponents()
 
     local hostFilesChange = ComponentSelected("Common.WinPy313") or ComponentSelected("Common.Ident")
     if ComponentSelected("TaijiMPC.KeelHost") then
-        StopOwnedHostService(_hostServiceName)
+        local paused, pauseErr = PauseHostService(true)
+        if not paused then
+            return false, pauseErr
+        end
         installx.LogPrint("Stop KeelHost process under " .. _dirCompany)
         StopProcessAtPath(_dirCompany .. "\\KeelHost\\KeelHost.exe")
         if installx.FilePathExists(_dirCompany .. "\\HostVM\\HostVM.exe") then
             StopProcessAtPath(_dirCompany .. "\\HostVM\\HostVM.exe")
         end
     elseif hostFilesChange and _installed["TaijiMPC.KeelHost"] then
-        -- Read before stopping: only a host service that was running is stopped and restored.
-        if ServiceBelongsToInstallRoot(_hostServiceName) then
-            local hostExe = ServiceExecutable(_hostServiceName)
-            local readable, prevState = ReadPausableServiceState(_hostServiceName)
-            if not readable then
-                return false, prevState
-            end
-            if IsRunningState(prevState) then
-                local expectedDirs = (_hostServiceName:lower() == LEGACY_HOSTVM_SERVICE:lower())
-                    and {_dirCompany .. "\\HostVM", _dirCompany .. "\\KeelHost"}
-                    or {_dirCompany .. "\\KeelHost"}
-                local paused, pauseErr = PauseService({
-                    name = _hostServiceName,
-                    exe = hostExe,
-                    expectedDirs = expectedDirs,
-                    useHostExe = true,
-                    prevState = prevState,
-                }, function()
-                    local stoppedExe = StopOwnedHostService(_hostServiceName) or hostExe
-                    if stoppedExe then
-                        StopProcessAtPath(stoppedExe)
-                    end
-                end)
-                if not paused then
-                    return false, pauseErr
-                end
-            elseif hostExe then
-                StopProcessAtPath(hostExe)
-            end
+        local paused, pauseErr = PauseHostService(false)
+        if not paused then
+            return false, pauseErr
         end
     end
     if ComponentSelected("Common.Ident") then
@@ -1316,17 +1348,40 @@ function StopSelectedComponents()
             local owned, svcExe = ComponentServiceOwned(service)
             local exists = ServiceExists(service.name)
             if selected and exists and not owned then
-                -- StartSetup refused this (CheckComponentServiceOwners); the service changed since.
-                -- Nothing of it is stopped, and nothing is extracted for a service that cannot run.
+                -- StartSetup and PrepareInstall refused this (CheckComponentServiceOwners): the
+                -- service changed while the ones before it were stopping. Nothing of it is stopped,
+                -- nothing is extracted, and FailPrepare restores what was stopped before it.
                 local msg = ServiceConflictMessage(service.name, svcExe)
                 installx.LogPrint("ERROR: " .. msg)
                 return false, msg
             elseif paused and service.servicePython and exists and not owned then
                 installx.LogPrint("Skip service " .. service.name .. " of another installation (" .. tostring(svcExe) .. ")")
             elseif selected and exists then
-                installx.LogPrint("Stop service " .. service.name .. " ...")
-                installx.ProcessExecute("net.exe stop " .. service.name, true, 60)
-                if service.exe then StopProcessAtPath(_dirCompany .. "\\" .. service.exe) end
+                -- Recorded when running, like a paused service, until PostSetup starts it again.
+                local readable, prevState = ReadPausableServiceState(service.name)
+                if not readable then
+                    return false, prevState
+                end
+                local function stop()
+                    installx.LogPrint("Stop service " .. service.name .. " ...")
+                    installx.ProcessExecute("net.exe stop " .. service.name, true, 60)
+                    if service.exe then StopProcessAtPath(_dirCompany .. "\\" .. service.exe) end
+                end
+                if IsRunningState(prevState) then
+                    local stopped, stopErr = PauseService({
+                        name = service.name,
+                        exe = svcExe,
+                        expectedDirs = {serviceDir},
+                        useHostExe = false,
+                        prevState = prevState,
+                        selected = true,
+                    }, stop)
+                    if not stopped then
+                        return false, stopErr
+                    end
+                else
+                    stop()
+                end
             elseif paused and service.servicePython and exists then
                 local readable, prevState = ReadPausableServiceState(service.name)
                 if not readable then
@@ -1472,7 +1527,9 @@ end
 -- again on an upgrade (the scripts refuse to register a service that exists). A service of that
 -- name that is not this installation's (its ImagePath read again here, outside the component's
 -- directory or unreadable) is never started: that would run the other installation's copy while
--- this one's is not registered. Returns true, or false and the conflict.
+-- this one's is not registered. Returns true, or false and the conflict. A service this setup
+-- stopped and starts again here is no longer restored from _pausedServices; one in conflict stays
+-- recorded, and RestorePausedServices refuses to start it (its ImagePath changed).
 local function SetupComponentService(key, waitSec)
     local service = SERVICES[key]
     if not ComponentSelected(key) then
@@ -1488,6 +1545,7 @@ local function SetupComponentService(key, waitSec)
     else
         RunBatchFile(_dirCompany .. "\\" .. service.install, waitSec)
     end
+    ForgetSelectedService(service.name)
     return true
 end
 
@@ -1747,13 +1805,8 @@ function PrepareInstall()
     local plan = _pendingPlan or ComponentPlan()
     _pendingPlan = nil
 
-    local secured, problem, code = SecureInstallDirectories()
-    if not secured then
-        FailSetup(string.format(_strResource.UNSAFE_PATH, tostring(problem), tostring(code)))
-        return false
-    end
-
-    -- From here on a failure restores what StopSelectedComponents paused and says when it cannot.
+    -- A failure restores what StopSelectedComponents paused (or an earlier attempt left paused)
+    -- and says when it cannot.
     local function FailPrepare(message)
         local restoredOk, restoreErr = RestorePausedServices()
         local msg = tostring(message)
@@ -1761,6 +1814,24 @@ function PrepareInstall()
             msg = msg .. _strResource.HINT_SEP .. restoreErr
         end
         FailSetup(msg)
+        return false
+    end
+
+    -- The service owners StartSetup checked are read again before anything is secured, stopped or
+    -- extracted: on the worker thread this runs later, and a service taken over meanwhile must
+    -- fail the preparation before any service of this installation is stopped for it.
+    local hostOwnerOk, hostOwnerError = CheckHostServiceOwner()
+    if not hostOwnerOk then
+        return FailPrepare(hostOwnerError)
+    end
+    local servicesOk, serviceConflict = CheckComponentServiceOwners()
+    if not servicesOk then
+        return FailPrepare(serviceConflict)
+    end
+
+    local secured, problem, code = SecureInstallDirectories()
+    if not secured then
+        FailSetup(string.format(_strResource.UNSAFE_PATH, tostring(problem), tostring(code)))
         return false
     end
 
@@ -3135,8 +3206,9 @@ local function RunPostSetupBody()
         installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE, COMPONENTS_KEY, "TaijiMPC.HostVM")
     end
 
-    -- A service name taken by another installation since StartSetup checked it: the others are
-    -- still set up, then the setup fails with the conflict rather than report this one ready.
+    -- A service name taken by another installation since PrepareInstall checked it: the other
+    -- services, the host included, are still set up, then the setup fails with the conflict
+    -- rather than report this one ready.
     local serviceConflicts = {}
     for _, key in ipairs({"DataService.Svr", "DataService.Client", "TaijiSim.PYSim"}) do
         local serviceOk, conflict = SetupComponentService(key, 30)
@@ -3144,8 +3216,23 @@ local function RunPostSetupBody()
             table.insert(serviceConflicts, conflict)
         end
     end
-    if #serviceConflicts > 0 then
-        ErrorHint(table.concat(serviceConflicts, _strResource.HINT_SEP))
+    -- From here on a failure first restores every service still recorded as stopped (the ones
+    -- not set up again above or below, the host included), then reports the conflicts, the
+    -- failure and what could not be restored at once: ErrorHint shows only its last message.
+    local function FailServices(message)
+        _postSetupRestoreDone = true
+        local restoredOk, restoreErr = RestorePausedServices()
+        local parts = {}
+        for _, conflict in ipairs(serviceConflicts) do
+            table.insert(parts, conflict)
+        end
+        if message then
+            table.insert(parts, message)
+        end
+        if not restoredOk and restoreErr then
+            table.insert(parts, restoreErr)
+        end
+        ErrorHint(table.concat(parts, _strResource.HINT_SEP))
         return false
     end
 
@@ -3165,8 +3252,7 @@ local function RunPostSetupBody()
         local keelhostExe = _dirCompany .. "\\KeelHost\\KeelHost.exe"
         if ServiceExists(svcName) then
             if not ServiceBelongsToInstallRoot(svcName) then
-                ErrorHint(string.format(_strResource.SERVICE_TAKEN, svcName, tostring(ServiceExecutable(svcName))))
-                return false
+                return FailServices(string.format(_strResource.SERVICE_TAKEN, svcName, tostring(ServiceExecutable(svcName))))
             end
             local regExe = ServiceExecutable(svcName)
             if not SamePath(regExe, keelhostExe) then
@@ -3176,8 +3262,7 @@ local function RunPostSetupBody()
                 installx.ProcessExecute('sc.exe config ' .. svcName .. ' binPath= "' .. binPath .. '"', true, 60)
                 local verified = ServiceExecutable(svcName)
                 if not SamePath(verified, keelhostExe) then
-                    ErrorHint(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
-                    return false
+                    return FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
                 end
             end
             KeelHost("service start " .. svcName)
@@ -3185,11 +3270,15 @@ local function RunPostSetupBody()
             KeelHost("service install " .. svcName)
             local verified = ServiceExecutable(svcName)
             if not SamePath(verified, keelhostExe) then
-                ErrorHint(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
-                return false
+                return FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(verified), keelhostExe))
             end
             KeelHost("service start " .. svcName)
         end
+        -- Configured and started again: no longer restored from _pausedServices.
+        ForgetSelectedService(svcName)
+    end
+    if #serviceConflicts > 0 then
+        return FailServices(nil)
     end
     _postSetupRestoreDone = true
     local restoredOk, restoreErr = RestorePausedServices()

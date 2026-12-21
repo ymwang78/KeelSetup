@@ -2207,4 +2207,155 @@ installx.Sleep = nil
 check(restoredOk == true and hasCommand("net.exe start TaiJiDataCollector") and #PendingPausedServices() == 0
       and #errors == 0, "R4 P1 #2c: unchanged identity through both polls, restored and dropped")
 
+----------------------------------------------------------------------------------------------------
+-- Round 5 review regression tests: #1e/#1f with this installation's running host and database
+-- selected too. Whenever the collector's service is taken over, the other installation's service
+-- is never started, the setup fails with the conflict, and every service of this installation
+-- that was running is running again at the end.
+----------------------------------------------------------------------------------------------------
+
+-- This root's KeelHost, TaiJiDataSvc and TaiJiDataCollector all running and all upgraded.
+local function multiSelectScenario(options)
+    options = options or {}
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost", "DataService.Client"},
+        services = {"KeelHost"},
+        serviceSpecs = {
+            TaiJiDataSvc = {"running", COMPONENT_SERVICES[1].own},
+            TaiJiDataCollector = {options.collectorState or "running", COLLECTOR_IMAGE},
+        },
+        failUnzip = options.failUnzip,
+        args = {components = "TaijiMPC.KeelHost,DataService.Svr,DataService.Client"},
+    })
+end
+local function ownRunning()
+    return serviceStates["KeelHost"] == "running" and serviceStates["TaiJiDataSvc"] == "running"
+end
+local function countCommand(pattern)
+    local n = 0
+    for _, command in ipairs(commands) do
+        if command:find(pattern, 1, true) then n = n + 1 end
+    end
+    return n
+end
+
+-- R5 #1: without any take-over the same installation goes through, every service started again
+-- by PostSetup and none left recorded for restoring.
+multiSelectScenario()
+StartSetup()
+check(unzipped ~= nil and #PendingPausedServices() == 3 and serviceStates["KeelHost"] == "stopped"
+      and serviceStates["TaiJiDataSvc"] == "stopped" and serviceStates["TaiJiDataCollector"] == "stopped",
+      "R5 #1: the three running services stopped for the upgrade and recorded")
+commands, errors = {}, {}
+check(PostSetup() == true and ownRunning() and serviceStates["TaiJiDataCollector"] == "running"
+      and #PendingPausedServices() == 0 and #errors == 0,
+      "R5 #1: PostSetup starts them all again, nothing left to restore")
+check(hasCommand("service start KeelHost") and countCommand("net.exe start TaiJiDataSvc") == 1
+      and countCommand("net.exe start TaiJiDataCollector") == 1, "R5 #1: each started once, by PostSetup")
+
+-- R5 #2 (#1f extended): the collector is taken over after StartSetup, before the preparation on
+-- the worker thread: the preparation fails before anything is stopped.
+do
+    local origRunAsync = installx.RunAsyncPrepare
+    installx.RunAsyncPrepare = function(name) return name == "PrepareInstall" end
+    multiSelectScenario()
+    StartSetup()
+    registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
+    check(PrepareInstall() == false and unzipped == nil and hasError("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe"),
+          "R5 #2: take-over before the preparation fails it with the conflict")
+    check(not hasCommand("stop KeelHost") and not hasCommand("net.exe stop") and not hasCommand("stoppath ")
+          and not hasCommand("secure ") and ownRunning() and serviceStates["TaiJiDataCollector"] == "running"
+          and #PendingPausedServices() == 0, "R5 #2: nothing secured or stopped, this installation's services running")
+    check(OnInstallAborted() == true and ownRunning(), "R5 #2: the abort cleanup finds nothing to restore")
+    installx.RunAsyncPrepare = origRunAsync
+end
+
+-- R5 #3: the collector is taken over while the preparation stops KeelHost (after the checks): the
+-- preparation fails at the collector, and the KeelHost and TaiJiDataSvc it already stopped are
+-- restored. The other installation's collector is neither stopped nor started.
+do
+    multiSelectScenario()
+    local origExecute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        local result = origExecute(command, ...)
+        if command:find("stop KeelHost", 1, true) then
+            registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
+        end
+        return result
+    end
+    StartSetup()
+    installx.ProcessExecute = origExecute
+    check(unzipped == nil and hasCommand("stop KeelHost") and hasCommand("net.exe stop TaiJiDataSvc")
+          and hasError("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe"),
+          "R5 #3: take-over while stopping fails the preparation with the conflict")
+    check(ownRunning() and hasCommand("service start KeelHost") and hasCommand("net.exe start TaiJiDataSvc")
+          and #PendingPausedServices() == 0, "R5 #3: the stopped KeelHost and TaiJiDataSvc restored")
+    check(not hasCommand("net.exe stop TaiJiDataCollector") and not hasCommand("net.exe start TaiJiDataCollector")
+          and serviceStates["TaiJiDataCollector"] == "running", "R5 #3: the other installation's collector untouched")
+end
+
+-- R5 #4 (#1e extended): the collector, running and this installation's while preparing, is taken
+-- over after the extraction: PostSetup still configures and starts KeelHost and TaiJiDataSvc,
+-- does not start the collector, and fails reporting the conflict.
+multiSelectScenario()
+StartSetup()
+check(unzipped ~= nil, "R5 #4: the preparation goes through")
+registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
+commands, errors = {}, {}
+check(PostSetup() == false and ownRunning() and hasCommand("service start KeelHost")
+      and hasCommand("net.exe start TaiJiDataSvc"), "R5 #4: KeelHost and TaiJiDataSvc started again")
+check(not hasCommand("net.exe start TaiJiDataCollector") and serviceStates["TaiJiDataCollector"] == "stopped"
+      and #PendingPausedServices() == 1 and PendingPausedServices()[1] == "TaiJiDataCollector",
+      "R5 #4: the taken-over collector not started, kept recorded")
+check(#errors == 1 and errors[1]:find("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe", 1, true) ~= nil
+      and errors[1]:find("可执行路径已变更", 1, true) ~= nil,
+      "R5 #4: one report with the conflict and the refused restart: " .. tostring(errors[1]))
+
+-- R5 #5: the same with the collector stopped beforehand: only the conflict is reported.
+multiSelectScenario({collectorState = "stopped"})
+StartSetup()
+registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
+commands, errors = {}, {}
+check(PostSetup() == false and ownRunning() and not hasCommand("net.exe start TaiJiDataCollector")
+      and #PendingPausedServices() == 0, "R5 #5: KeelHost and TaiJiDataSvc running, collector not started")
+check(#errors == 1 and errors[1]:find("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe", 1, true) ~= nil
+      and errors[1]:find("可执行路径已变更", 1, true) == nil, "R5 #5: only the conflict reported: " .. tostring(errors[1]))
+
+-- R5 #6: the extraction cannot start: the selected services stopped for it are restored.
+multiSelectScenario({failUnzip = true})
+StartSetup()
+check(unzipped == nil and ownRunning() and serviceStates["TaiJiDataCollector"] == "running"
+      and #PendingPausedServices() == 0, "R5 #6: extraction failure restores all three")
+
+-- R5 #7: the installation is aborted (extraction failed or cancelled) after the preparation: the
+-- framework's abort cleanup restores the three selected services.
+multiSelectScenario()
+StartSetup()
+commands = {}
+check(OnInstallAborted() == true and ownRunning() and serviceStates["TaiJiDataCollector"] == "running"
+      and #PendingPausedServices() == 0, "R5 #7: abort after the preparation restores all three")
+
+-- R5 #8: KeelHost taken over after the extraction: PostSetup does not start it (nor restart it
+-- from the record), still starts this installation's TaiJiDataSvc and collector, and fails.
+multiSelectScenario()
+StartSetup()
+registry[serviceKey("KeelHost")].imagepath = "\"D:\\Other\\KeelHost\\KeelHost.exe\" daemon KeelHost"
+commands, errors = {}, {}
+check(PostSetup() == false and not hasCommand("service start KeelHost") and serviceStates["KeelHost"] == "stopped"
+      and serviceStates["TaiJiDataSvc"] == "running" and serviceStates["TaiJiDataCollector"] == "running",
+      "R5 #8: foreign KeelHost not started, own component services started")
+check(#errors == 1 and errors[1]:find("D:\\Other\\KeelHost\\KeelHost.exe", 1, true) ~= nil,
+      "R5 #8: one report with the host conflict: " .. tostring(errors[1]))
+
+-- R5 #9: PostSetup hands the services it starts again over to their own start: a database still
+-- "start_pending" when PostSetup ends does not fail an installation that went through, as before.
+multiSelectScenario()
+StartSetup()
+local slowStart = {}
+for i = 1, 25 do slowStart[i] = "start_pending" end
+serviceStateSeq["TaiJiDataSvc"] = slowStart
+commands, errors = {}, {}
+check(PostSetup() == true and #errors == 0 and #PendingPausedServices() == 0
+      and countCommand("net.exe start TaiJiDataSvc") == 1, "R5 #9: slow start of a set-up service is not a failure")
+
 print("Component selection: " .. count .. " cases passed")
