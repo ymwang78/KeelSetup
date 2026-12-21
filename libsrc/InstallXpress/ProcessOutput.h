@@ -10,11 +10,20 @@
 
 struct ProcessOutputResult {
     bool started = false;    // the process was created
-    bool finished = false;   // it exited within the time allowed; exitCode is its exit code
+    bool finished = false;   // it exited before the deadline; exitCode is its exit code
     DWORD exitCode = 0;
-    DWORD error = ERROR_SUCCESS;  // why it was not started, or WAIT_TIMEOUT when it did not finish
+    DWORD error = ERROR_SUCCESS;  // why it was not started, or WAIT_TIMEOUT when the deadline passed
     std::string output;      // what it wrote to stdout and stderr, at most maxBytes of it
     bool truncated = false;  // it wrote more than maxBytes
+    // The deadline passed before the program had exited and the pipe had been read to its end
+    // (also when a program it started held the pipe open), so the output may be incomplete.
+    bool timedOut = false;
+    // Reading the pipe failed with this error. ERROR_BROKEN_PIPE is not one: it only says every
+    // write end is closed, i.e. that the output has been read to its end.
+    DWORD readError = ERROR_SUCCESS;
+
+    // The program exited, and all it printed was read and kept.
+    bool complete() const { return finished && !timedOut && !truncated && readError == ERROR_SUCCESS; }
 };
 
 namespace installx_process {
@@ -34,20 +43,51 @@ struct ScopedHandle {
     bool valid() const { return handle != nullptr && handle != INVALID_HANDLE_VALUE; }
 };
 
-// Appends what the pipe holds right now without blocking; false once the writer has gone.
-inline bool drainPipe(HANDLE pipe, ProcessOutputResult& result, size_t maxBytes)
+enum class DrainState {
+    Pending,   // nothing more to read right now, or this call read its share (maxPerCall)
+    Closed,    // every write end is closed and the pipe has been read to its end
+    Failed,    // a read failed: result.readError
+    Deadline,  // deadlineTick has passed: result.timedOut
+};
+
+// How much one drainPipe call reads at most before it lets its caller look at the clock and the
+// process again.
+constexpr size_t kDrainShare = 256 * 1024;
+
+// Appends what the pipe holds right now without blocking. Every Peek/Read round first checks
+// deadlineTick (a GetTickCount64 value), so a writer that never stops cannot keep it reading: it
+// returns Deadline once the time is up, also while output beyond maxBytes is only being read and
+// dropped, and Pending once it has read maxPerCall bytes.
+inline DrainState drainPipe(HANDLE pipe, ProcessOutputResult& result, size_t maxBytes, ULONGLONG deadlineTick,
+                            size_t maxPerCall = kDrainShare)
 {
+    size_t taken = 0;
     for (;;) {
+        if (GetTickCount64() >= deadlineTick) {
+            result.timedOut = true;
+            return DrainState::Deadline;
+        }
+        if (taken >= maxPerCall) return DrainState::Pending;
         DWORD available = 0;
         if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) {
-            return false;  // ERROR_BROKEN_PIPE: every write end is closed
+            const DWORD error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE) return DrainState::Closed;
+            result.readError = error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE;
+            return DrainState::Failed;
         }
-        if (available == 0) return true;
+        if (available == 0) return DrainState::Pending;
         char buffer[4096];
+        size_t want = available < sizeof(buffer) ? available : sizeof(buffer);
+        if (want > maxPerCall - taken) want = maxPerCall - taken;
         DWORD read = 0;
-        const DWORD want = available < sizeof(buffer) ? available : static_cast<DWORD>(sizeof(buffer));
-        if (!ReadFile(pipe, buffer, want, &read, nullptr)) return false;
-        if (read == 0) return true;
+        if (!ReadFile(pipe, buffer, static_cast<DWORD>(want), &read, nullptr)) {
+            const DWORD error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE) return DrainState::Closed;
+            result.readError = error != ERROR_SUCCESS ? error : ERROR_GEN_FAILURE;
+            return DrainState::Failed;
+        }
+        if (read == 0) return DrainState::Pending;
+        taken += read;
         // Read on beyond maxBytes, so that a program printing more never blocks on a full pipe.
         const size_t room = result.output.size() < maxBytes ? maxBytes - result.output.size() : 0;
         if (read > room) result.truncated = true;
@@ -59,12 +99,16 @@ inline bool drainPipe(HANDLE pipe, ProcessOutputResult& result, size_t maxBytes)
 
 // Starts `commandLine` exactly as given (no environment expansion), without a window, with stdin
 // on NUL and stdout and stderr on one pipe, in a job object so that the program and anything it
-// starts end together. Waits at most timeoutMs for it to exit; past that it is terminated and the
-// result says WAIT_TIMEOUT.
+// starts end together. Everything happens within timeoutMs of the start: waiting for the program,
+// reading the pipe, and reading what is left in it once the program has exited and the job (with
+// anything the program left running) has been ended. When the time is up the program is ended and
+// the result says timedOut and WAIT_TIMEOUT.
 inline ProcessOutputResult runProcessCaptureOutput(const std::wstring& commandLine, DWORD timeoutMs,
                                                    size_t maxBytes = 64 * 1024)
 {
+    using installx_process::DrainState;
     using installx_process::ScopedHandle;
+    using installx_process::drainPipe;
     ProcessOutputResult result;
     if (commandLine.empty()) {
         result.error = ERROR_INVALID_PARAMETER;
@@ -151,18 +195,23 @@ inline ProcessOutputResult runProcessCaptureOutput(const std::wstring& commandLi
         result.started = false;
         return result;
     }
+    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     ResumeThread(thread.handle);
     // Our copy of the write end must go, or the pipe never reports that the child is done.
     writer.reset();
     nul.reset();
 
-    const ULONGLONG deadline = GetTickCount64() + timeoutMs;
-    bool open = true;
+    DrainState pipe = DrainState::Pending;
     for (;;) {
-        if (open) open = installx_process::drainPipe(reader.handle, result, maxBytes);
-        const DWORD wait = WaitForSingleObject(process.handle, 20);
+        if (pipe == DrainState::Pending) pipe = drainPipe(reader.handle, result, maxBytes, deadline);
+        const ULONGLONG now = GetTickCount64();
+        if (pipe == DrainState::Deadline || now >= deadline) {
+            result.timedOut = true;
+            break;
+        }
+        const ULONGLONG left = deadline - now;
+        const DWORD wait = WaitForSingleObject(process.handle, left < 20 ? static_cast<DWORD>(left) : 20);
         if (wait == WAIT_OBJECT_0) {
-            if (open) installx_process::drainPipe(reader.handle, result, maxBytes);
             GetExitCodeProcess(process.handle, &result.exitCode);
             result.finished = true;
             break;
@@ -171,13 +220,17 @@ inline ProcessOutputResult runProcessCaptureOutput(const std::wstring& commandLi
             result.error = GetLastError();
             break;
         }
-        if (GetTickCount64() >= deadline) {
-            result.error = WAIT_TIMEOUT;
-            break;
-        }
     }
-    // Ends the program if it is still running and anything it started (also when it has exited).
+    // Ends the program if it is still running, and anything it started: a program left behind
+    // that still holds the write end of the pipe could otherwise keep it open, and keep writing.
     TerminateJobObject(job.handle, 1);
     if (!result.finished) WaitForSingleObject(process.handle, 5000);
+    // What was written before that is still in the pipe: read it to its end, within the same
+    // deadline (a write end held outside the job keeps the pipe open until then).
+    while (pipe == DrainState::Pending) {
+        pipe = drainPipe(reader.handle, result, maxBytes, deadline);
+        if (pipe == DrainState::Pending) Sleep(1);
+    }
+    if (result.timedOut) result.error = WAIT_TIMEOUT;
     return result;
 }

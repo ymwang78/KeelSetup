@@ -12,6 +12,7 @@
 #include "ProcessOutput.h"
 #include "ProcessPath.h"
 #include "ServiceState.h"
+#include "ServiceConfig.h"
 #include <ShlObj_core.h>
 #include <sstream>
 #include <iostream>
@@ -1209,9 +1210,13 @@ static int l_ProcessExecute(lua_State * L)
 }
 
 // ProcessCaptureOutput(cmd[, waitSec]): runs cmd exactly as given (unlike ProcessExecute, %VAR% is
-// not expanded), hidden, and waits at most waitSec seconds (default 10, at most 600). Returns the
-// exit code and what it printed on stdout/stderr (at most 64 KiB); nil and a Win32 error when it
-// could not be started, or nil and WAIT_TIMEOUT (258) when it had to be ended. See ProcessOutput.h.
+// not expanded), hidden, and allows it waitSec seconds in all (default 10, at most 600), reading
+// its output included. Returns the exit code, what it printed on stdout/stderr (at most 64 KiB),
+// and whether that output is incomplete: truncated (it printed more), readError (a Win32 error
+// reading the pipe, 0 when none) and timedOut (the pipe was still open, held by something the
+// program started, when the time was up). Returns nil and a Win32 error when it could not be
+// started, or nil and WAIT_TIMEOUT (258) when it did not exit in time and was ended.
+// See ProcessOutput.h.
 extern "C"
 static int l_ProcessCaptureOutput(lua_State* L)
 {
@@ -1228,9 +1233,16 @@ static int l_ProcessCaptureOutput(lua_State* L)
         lua_pushinteger(L, result.error);
         return 2;
     }
+    if (!result.complete()) {
+        APPLOG(LOG_ERROR)("ProcessCaptureOutput output incomplete: %s (truncated %d, read error %lu, timed out %d)\n",
+                          cmd, result.truncated ? 1 : 0, result.readError, result.timedOut ? 1 : 0);
+    }
     lua_pushinteger(L, result.exitCode);
     lua_pushlstring(L, result.output.data(), result.output.size());
-    return 2;
+    lua_pushboolean(L, result.truncated);
+    lua_pushinteger(L, result.readError);
+    lua_pushboolean(L, result.timedOut);
+    return 5;
 }
 
 extern "C"
@@ -1643,6 +1655,37 @@ static int l_ServiceState(lua_State* L)
     }
 }
 
+// ServiceSetBinaryPath(name, binPath): points service `name` at the command line `binPath`, stored
+// exactly as given through the service control manager (ChangeServiceConfigW), never through a
+// command line: unlike `sc.exe config` run by ProcessExecute, %VAR% is not expanded in this
+// installer's environment, and the service control manager expands it in its own when it starts
+// the service. Every other setting of the service stays. Returns true once the service control
+// manager reads back exactly `binPath`; false and a Win32 error otherwise (87 for an empty name
+// or path, one with a NUL or invalid UTF-8 (1113), 1060 for a service that does not exist, 13 when
+// it reads back differently). See ServiceConfig.h.
+extern "C"
+static int l_ServiceSetBinaryPath(lua_State* L)
+{
+    size_t nameLength = 0;
+    size_t pathLength = 0;
+    const char* name = luaL_checklstring(L, 1, &nameLength);
+    const char* binPath = luaL_checklstring(L, 2, &pathLength);
+    std::wstring wideName;
+    std::wstring widePath;
+    DWORD error = utf8ToWideStrict(name, nameLength, wideName);
+    if (error == ERROR_SUCCESS) error = utf8ToWideStrict(binPath, pathLength, widePath);
+    if (error == ERROR_SUCCESS) error = setServiceBinaryPath(wideName, widePath);
+    if (error != ERROR_SUCCESS) {
+        APPLOG(LOG_ERROR)("ServiceSetBinaryPath: %s -> %s failed (error %lu)\n", name, binPath, error);
+        lua_pushboolean(L, false);
+        lua_pushinteger(L, (lua_Integer)error);
+        return 2;
+    }
+    APPLOG(LOG_TRACE)("ServiceSetBinaryPath: %s -> %s\n", name, binPath);
+    lua_pushboolean(L, true);
+    return 1;
+}
+
 // SetupFailed(reason): setup cannot start or go on. Records the failure for the exit code,
 // enables the close button and, in a silent install (/s), closes the installer, which would
 // otherwise wait for an extraction that never starts.
@@ -1997,6 +2040,7 @@ static const luaL_Reg reglib[] = {
 
     {"RunAsAdmin", l_RunAsAdmin},
     {"RunAsyncPrepare", l_RunAsyncPrepare},
+    {"ServiceSetBinaryPath", l_ServiceSetBinaryPath},
     {"ServiceState", l_ServiceState},
     {"Sleep", l_Sleep},
     {"SetupFailed", l_SetupFailed},

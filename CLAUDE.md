@@ -103,11 +103,12 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 ### Process
 | Function | Description |
 |----------|-------------|
-| `ProcessExecute(cmd, hidden, waitSec)` | Run process (MSI-aware) |
-| `ProcessCaptureOutput(cmd[, waitSec])` | Run `cmd` exactly as given (no `%VAR%` expansion), hidden, at most `waitSec` seconds (default 10, at most 600; the process tree is ended after that). Returns the exit code and its stdout/stderr (at most 64 KiB), or `nil, win32Error` (`WAIT_TIMEOUT` 258 on timeout) |
+| `ProcessExecute(cmd, hidden, waitSec)` | Run process (MSI-aware). `%VAR%` in `cmd` is expanded in the installer's own environment first, so never use it to write a command line meant to keep `%VAR%` (see `ServiceSetBinaryPath`) |
+| `ProcessCaptureOutput(cmd[, waitSec])` | Run `cmd` exactly as given (no `%VAR%` expansion), hidden, in `waitSec` seconds in all, reading its output included (default 10, at most 600; the process tree is ended after that, and also once the program exits, so nothing it left behind keeps the pipe open). Returns `exitCode, output, truncated, readError, timedOut`: stdout/stderr (at most 64 KiB), whether it printed more, a Win32 error reading the pipe (0 when none), and whether the pipe was still open when the time was up; output is complete only when those are `false, 0, false`. Returns `nil, win32Error` when it could not be started, or `nil, 258` (`WAIT_TIMEOUT`) when it did not exit in time |
 | `ProcessKill(name)` | Kill process by name |
 | `RunAsAdmin()` | UAC elevation |
 | `SetupFailed(reason)` | Mark setup as failed (non-zero exit code); a silent `/s` install closes |
+| `ServiceSetBinaryPath(name, binPath)` | Point service `name` at the command line `binPath`, stored exactly as given (`ChangeServiceConfigW`, REG_EXPAND_SZ ImagePath): `%VAR%` stays for the service control manager to expand when it starts the service. Every other setting stays. Returns `true` once it reads back exactly `binPath`, else `false, win32Error` (87 empty or NUL, 1113 invalid UTF-8, 1060 no such service, 13 read back differently) |
 | `ServiceState(name)` | Windows service state: "running", "stopped", "start_pending", ... ; nil if no such service; `"unknown", win32Error` when it cannot be queried, which is neither stopped nor absent |
 | `Sleep(ms)` | Wait `ms` milliseconds (at most 60000), e.g. between two `ServiceState` reads |
 

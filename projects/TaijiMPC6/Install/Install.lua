@@ -53,6 +53,7 @@ local _strResourceCN = {
 	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s），请安装到那个目录或先处理该服务",
 	SERVICE_CONFIG_FAILED = "Windows 服务 %s 配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
 	MODULE_ARGS_UNREADABLE = "无法读取 Windows 服务 %s 的 --module-dir 参数（%s），为免丢失站点模块目录未修改该服务，请检查其 ImagePath 后重试",
+	SERVICE_ROLLBACK_FAILED = "Windows 服务 %s 的原 ImagePath 未能恢复（应为 %s，当前 %s，%s），请手动恢复后重试",
 	WINPY_NEEDS_PYKEELHOST = "当前 WinPy313 缺少 pykeelhost，安装/升级 KeelHost 必须同时升级 WinPy313",
 	MIGRATION_NOTICE_PYHOSTVM = "已迁移脚本仍导入旧版 pyhostvm，请尽快改为 pykeelhost：%s",
 	MIGRATION_NOTICE_PYHOSTVM_SHORT = "%d 个迁移脚本仍导入 pyhostvm(请改为 pykeelhost)",
@@ -115,6 +116,7 @@ local _strResourceEN = {
 	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). Install into that directory or remove the conflicting service first",
 	SERVICE_CONFIG_FAILED = "Windows service %s configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
 	MODULE_ARGS_UNREADABLE = "Cannot read the --module-dir arguments of Windows service %s (%s). The service was left unchanged so that no site module directory is lost; check its ImagePath and retry",
+	SERVICE_ROLLBACK_FAILED = "The original ImagePath of Windows service %s could not be restored (expected %s, current %s, %s). Restore it manually and retry",
 	WINPY_NEEDS_PYKEELHOST = "The installed WinPy313 lacks pykeelhost; upgrading KeelHost requires upgrading WinPy313 together",
 	MIGRATION_NOTICE_PYHOSTVM = "Migrated scripts still import legacy pyhostvm (update to pykeelhost): %s",
 	MIGRATION_NOTICE_PYHOSTVM_SHORT = "%d script(s) import pyhostvm (update to pykeelhost)",
@@ -2723,9 +2725,87 @@ local function IsXmlSpaceByte(b)
     return b == 32 or b == 9 or b == 10 or b == 13
 end
 
+-- What follows "<?xml" up to "?>" of the XML declaration, read strictly as XML 1.0 XMLDecl:
+--   S 'version' Eq ('"' '1.' [0-9]+ '"' | "'" ... "'")
+--   (S 'encoding' Eq quoted EncName ([A-Za-z] [A-Za-z0-9._-]*))?
+--   (S 'standalone' Eq quoted ('yes' | 'no'))?  S?
+-- in this order, Eq being S? '=' S?, with matching quotes, a blank before each pseudo-attribute and
+-- nothing else. KeelHost's Expat refuses "<?xml?>" and other malformed declarations before it reads
+-- anything of the document. Returns true; nil and why when it is not such a declaration; nil and
+-- an "indeterminate: " reason for an encoding other than UTF-8 or US-ASCII (KeelHost reads the
+-- file as UTF-8 whatever it declares; what the author meant is not evaluated here).
+local function ParseXmlDeclaration(decl)
+    local pos, len = 1, #decl
+    local function skipSpaces()
+        local start = pos
+        while pos <= len and IsXmlSpaceByte(decl:byte(pos)) do
+            pos = pos + 1
+        end
+        return pos > start
+    end
+    -- `name` Eq and a quoted value at pos: the value, or nil.
+    local function pseudoAttribute(name)
+        if decl:sub(pos, pos + #name - 1) ~= name then
+            return nil
+        end
+        pos = pos + #name
+        skipSpaces()
+        if decl:sub(pos, pos) ~= "=" then
+            return nil
+        end
+        pos = pos + 1
+        skipSpaces()
+        local quote = decl:sub(pos, pos)
+        if quote ~= '"' and quote ~= "'" then
+            return nil
+        end
+        local close = decl:find(quote, pos + 1, true)
+        if not close then
+            return nil
+        end
+        local value = decl:sub(pos + 1, close - 1)
+        pos = close + 1
+        return value
+    end
+    if not skipSpaces() then
+        return nil, "XML declaration without version"
+    end
+    local version = pseudoAttribute("version")
+    if version == nil then
+        return nil, "XML declaration does not start with version=\"1.x\""
+    end
+    if not version:match("^1%.[0-9]+$") then
+        return nil, "XML declaration version \"" .. version .. "\" is not 1.x"
+    end
+    local spaced = skipSpaces()
+    local encoding
+    if spaced and decl:sub(pos, pos + 7) == "encoding" then
+        encoding = pseudoAttribute("encoding")
+        if encoding == nil or not encoding:match("^[A-Za-z][A-Za-z0-9._%-]*$") then
+            return nil, "XML declaration encoding \"" .. tostring(encoding) .. "\" is not an encoding name"
+        end
+        spaced = skipSpaces()
+    end
+    if spaced and decl:sub(pos, pos + 9) == "standalone" then
+        local standalone = pseudoAttribute("standalone")
+        if standalone ~= "yes" and standalone ~= "no" then
+            return nil, "XML declaration standalone \"" .. tostring(standalone) .. "\" is not yes or no"
+        end
+        skipSpaces()
+    end
+    if pos <= len then
+        return nil, "unexpected \"" .. decl:sub(pos, pos + 19) .. "\" in the XML declaration"
+    end
+    if encoding and encoding:lower() ~= "utf-8" and encoding:lower() ~= "us-ascii" then
+        return nil, XML_INDETERMINATE .. "encoding \"" .. encoding .. "\" is not evaluated (only UTF-8 and US-ASCII are)"
+    end
+    return true
+end
+
 -- Character-by-character XML element scanner, as strict as the Expat KeelHost reads these files
 -- with wherever that changes what an element says: UTF-8 and XML characters only, an optional
--- leading UTF-8 BOM and XML declaration, comments (no "--" inside), processing instructions, CDATA
+-- leading UTF-8 BOM and XML declaration (ParseXmlDeclaration; at the very start, nowhere else),
+-- comments (no "--" inside), processing instructions, CDATA
 -- and character data only inside the root element, references checked as Expat checks them,
 -- single- and double-quoted attribute values (a '>' in one does not end the tag) with entities
 -- decoded and whitespace normalized, matching close tags, one root element. A <!DOCTYPE> is not
@@ -2830,10 +2910,14 @@ function ParseXmlElements(xml)
             if target:lower() == "xml" and (target ~= "xml" or i ~= 1) then
                 return nil, "XML declaration not at the start of the document"
             end
+            local afterTarget = i + 2 + #target
+            if afterTarget < closePos and not IsXmlSpaceByte(text:byte(afterTarget)) then
+                return nil, "processing instruction target " .. target .. " not followed by a blank"
+            end
             if target == "xml" then
-                local encoding = text:sub(i + 5, closePos - 1):match("encoding%s*=%s*[\"']([^\"']*)[\"']")
-                if encoding and encoding:lower() ~= "utf-8" then
-                    return nil, XML_INDETERMINATE .. "encoding \"" .. encoding .. "\" is not evaluated (only UTF-8 is)"
+                local declOk, declErr = ParseXmlDeclaration(text:sub(afterTarget, closePos - 1))
+                if not declOk then
+                    return nil, declErr
                 end
             end
             i = closePos + 2
@@ -3159,18 +3243,20 @@ local function ResolveUnderHostDir(hostDir, rawPath)
 end
 
 -- Tokenizes a Windows command line (following CommandLineToArgvW quote and backslash rules).
--- Returns (argv, nil) or (nil, errorReason) on an unterminated quote.
+-- Returns (argv, nil, raw) or (nil, errorReason) on an unterminated quote; raw[k] is the text
+-- argv[k] was read from, quotes and backslashes as written.
 local function SplitWindowsCommandLine(cmdLine)
     if type(cmdLine) ~= "string" then
         return nil, "command line is not a string"
     end
-    local args = {}
+    local args, raw = {}, {}
     local i, n = 1, #cmdLine
     while i <= n do
         while i <= n and (cmdLine:sub(i, i) == " " or cmdLine:sub(i, i) == "\t") do
             i = i + 1
         end
         if i > n then break end
+        local tokenStart = i
         local buf = {}
         local inQuote = false
         while i <= n do
@@ -3213,8 +3299,9 @@ local function SplitWindowsCommandLine(cmdLine)
             return nil, "unterminated quote in command line"
         end
         table.insert(args, table.concat(buf))
+        table.insert(raw, cmdLine:sub(tokenStart, i - 1))
     end
-    return args, nil
+    return args, nil, raw
 end
 
 -- Quotes one argument so that SplitWindowsCommandLine (CommandLineToArgvW, the CRT) gives it back
@@ -3246,30 +3333,32 @@ end
 -- The `--module-dir <dir>` / `--module-dir=<dir>` values of a service ImagePath, in command-line
 -- order (KeelHost hostvm/hostvm_service.cpp takeModuleDirArguments() puts each in front of the
 -- ones before it, so the last one is searched first). Empty values, which add no directory, are
--- left out. Returns (dirs, nil) or (nil, errorReason).
+-- left out. Returns (dirs, nil, fragments) or (nil, errorReason); fragments[k] is dirs[k] as the
+-- ImagePath writes it ("--module-dir " and the value's text, or the whole --module-dir=... text),
+-- quotes, backslashes and %VAR% untouched.
 function ExtractServiceModuleArgs(imagePath)
     if type(imagePath) ~= "string" or imagePath:match("^%s*$") then
         return nil, "empty service ImagePath"
     end
     local trimmed = imagePath:match("^%s*(.-)%s*$")
-    local argTokens, err
+    local argTokens, err, rawTokens
     local startIndex = 2
     if trimmed:sub(1, 1) == '"' then
-        argTokens, err = SplitWindowsCommandLine(trimmed)
+        argTokens, err, rawTokens = SplitWindowsCommandLine(trimmed)
         if not argTokens then return nil, err end
     else
         local exe, rest = trimmed:match("^(.-%.[eE][xX][eE])(%s+.*)$")
         if exe and rest then
-            argTokens, err = SplitWindowsCommandLine(rest)
+            argTokens, err, rawTokens = SplitWindowsCommandLine(rest)
             if not argTokens then return nil, err end
             startIndex = 1
         else
-            argTokens, err = SplitWindowsCommandLine(trimmed)
+            argTokens, err, rawTokens = SplitWindowsCommandLine(trimmed)
             if not argTokens then return nil, err end
         end
     end
 
-    local dirs = {}
+    local dirs, fragments = {}, {}
     local idx = startIndex
     while idx <= #argTokens do
         local tok = argTokens[idx]
@@ -3279,31 +3368,91 @@ function ExtractServiceModuleArgs(imagePath)
             end
             if argTokens[idx + 1] ~= "" then
                 table.insert(dirs, argTokens[idx + 1])
+                table.insert(fragments, "--module-dir " .. rawTokens[idx + 1])
             end
             idx = idx + 2
         elseif tok:sub(1, 13) == "--module-dir=" then
             if tok:sub(14) ~= "" then
                 table.insert(dirs, tok:sub(14))
+                table.insert(fragments, rawTokens[idx])
             end
             idx = idx + 1
         else
             idx = idx + 1
         end
     end
-    return dirs, nil
+    return dirs, nil, fragments
 end
 
--- The command line of the host service: KeelHost.exe, the --module-dir arguments (quoted as
--- needed, in their order) and `daemon <name>` (UPGRADING.md C.3).
-function HostServiceCommandLine(exe, svcName, moduleArgs)
+-- The command line of the host service: KeelHost.exe, the --module-dir arguments in their order
+-- and `daemon <name>` (UPGRADING.md C.3). With `fragments` (from ExtractServiceModuleArgs) the
+-- arguments are written exactly as the old command line wrote them, so that the service control
+-- manager, which expands %VAR% in the ImagePath when it starts the service, gets the same text to
+-- expand as before; otherwise each of `moduleArgs` is quoted as needed.
+function HostServiceCommandLine(exe, svcName, moduleArgs, fragments)
     local parts = {'"' .. exe .. '"'}
-    for _, dir in ipairs(moduleArgs or {}) do
-        table.insert(parts, "--module-dir")
-        table.insert(parts, QuoteWindowsArgument(dir))
+    if fragments then
+        for _, fragment in ipairs(fragments) do
+            table.insert(parts, fragment)
+        end
+    else
+        for _, dir in ipairs(moduleArgs or {}) do
+            table.insert(parts, "--module-dir")
+            table.insert(parts, QuoteWindowsArgument(dir))
+        end
     end
     table.insert(parts, "daemon")
     table.insert(parts, svcName)
     return table.concat(parts, " ")
+end
+
+-- Checks a host service command line before anything is written: true, or false and why it
+-- cannot be written as it is meant. It must be text the service control manager stores as it is
+-- (valid UTF-8, no control character), start with `exe` (no %, which the service control manager
+-- would expand), hold nothing but --module-dir arguments that read back as exactly `moduleArgs`,
+-- and end with `daemon <svcName>`.
+function CheckHostBinPath(binPath, exe, svcName, moduleArgs)
+    if type(binPath) ~= "string" or binPath == "" then
+        return false, "empty command line"
+    end
+    if binPath:find("[\0-\31\127]") then
+        return false, "control character in " .. binPath
+    end
+    if utf8 and utf8.len and not utf8.len(binPath) then
+        return false, "invalid UTF-8 in " .. binPath
+    end
+    if exe:find("%", 1, true) then
+        return false, "the service control manager would expand % in " .. exe
+    end
+    local tokens, err = SplitWindowsCommandLine(binPath)
+    if not tokens then
+        return false, tostring(err) .. " in " .. binPath
+    end
+    if #tokens < 3 or tokens[1] ~= exe or tokens[#tokens - 1] ~= "daemon" or tokens[#tokens] ~= svcName then
+        return false, binPath .. " is not \"" .. exe .. "\" ... daemon " .. svcName
+    end
+    local dirs, i = {}, 2
+    while i <= #tokens - 2 do
+        local tok = tokens[i]
+        if tok == "--module-dir" and i + 1 <= #tokens - 2 and tokens[i + 1] ~= "" then
+            table.insert(dirs, tokens[i + 1])
+            i = i + 2
+        elseif tok:sub(1, 13) == "--module-dir=" and #tok > 13 then
+            table.insert(dirs, tok:sub(14))
+            i = i + 1
+        else
+            return false, "unexpected argument \"" .. tok .. "\" in " .. binPath
+        end
+    end
+    local same = #dirs == #(moduleArgs or {})
+    for k = 1, same and #dirs or 0 do
+        same = dirs[k] == moduleArgs[k]
+        if not same then break end
+    end
+    if not same then
+        return false, binPath .. " does not read back as --module-dir " .. table.concat(moduleArgs or {}, ", ")
+    end
+    return true
 end
 
 local MODULE_PATH_VAR = "KEELHOST_MODULE_PATH"
@@ -3343,7 +3492,7 @@ local function ReadHostServiceModuleScope(svcName, recordError)
                         .. (status == "ok" and "empty" or status == "missing" and "no ImagePath value"
                             or tostring(info)) .. ")")
         else
-            scope.imagePath = imagePath
+            scope.imagePath, scope.imageKind = imagePath, info
             local args, parseErr = ExtractServiceModuleArgs(imagePath)
             if not args then
                 scope.readable = false
@@ -3481,6 +3630,46 @@ local function LoadModuleManifest(dir)
         return nil, "error", "cannot parse module manifest " .. manifestPath .. ": " .. tostring(parseErr)
     end
     return manifest
+end
+
+-- The UTF-16 code units of UTF-8 text, as Windows holds a file name: a code point above U+FFFF
+-- becomes its surrogate pair. A byte that does not start a sequence counts as one unit of its own.
+local function Utf16CodeUnits(text)
+    local units, i, n = {}, 1, #text
+    while i <= n do
+        local b = text:byte(i)
+        local len = (b >= 0xF0 and b < 0xF8 and 4) or (b >= 0xE0 and b < 0xF0 and 3) or (b >= 0xC0 and b < 0xE0 and 2) or 1
+        local cp = (len == 1) and b or (b & (0xFF >> (len + 1)))
+        for k = 1, len - 1 do
+            cp = (cp << 6) | ((text:byte(i + k) or 0x80) & 0x3F)
+        end
+        if cp >= 0x10000 then
+            cp = cp - 0x10000
+            units[#units + 1] = 0xD800 + (cp >> 10)
+            units[#units + 1] = 0xDC00 + (cp & 0x3FF)
+        else
+            units[#units + 1] = cp
+        end
+        i = i + len
+    end
+    return units
+end
+
+-- True when name `a` comes before `b` in the order KeelHost's ModuleRegistry::scan() sorts the
+-- subdirectories of a module directory (std::sort of std::filesystem::path, which on Windows
+-- compares the UTF-16 code units of the names): U+10000 (D800 DC00) comes before U+E000, though
+-- its UTF-8 bytes (F0 ...) sort after EE ... . Case matters, as there.
+function Utf16Less(a, b)
+    if a == b then
+        return false
+    end
+    local ua, ub = Utf16CodeUnits(a), Utf16CodeUnits(b)
+    for k = 1, math.min(#ua, #ub) do
+        if ua[k] ~= ub[k] then
+            return ua[k] < ub[k]
+        end
+    end
+    return #ua < #ub
 end
 
 -- One evaluation of KeelHost's ModuleRegistry (hostvm/module_registry.cpp: addBuiltin lua,
@@ -3627,7 +3816,8 @@ local function EvaluateModuleRegistry(keelhostDir, overrides, searchDirs, hostVe
         end
     end
 
-    -- ModuleRegistry::scan(): <dir>\<subdirectory>\module.xml, subdirectories in name order.
+    -- ModuleRegistry::scan(): <dir>\<subdirectory>\module.xml, subdirectories in name order
+    -- (UTF-16 code units, Utf16Less).
     for _, entry in ipairs(searchDirs) do
         local dir = entry.path
         local kind, probeErr = installx.FilePathProbe(dir)
@@ -3636,7 +3826,7 @@ local function EvaluateModuleRegistry(keelhostDir, overrides, searchDirs, hostVe
             if type(subdirs) ~= "table" then
                 recordError("cannot enumerate module directory " .. dir .. " (error " .. tostring(listErr) .. ")")
             else
-                table.sort(subdirs)
+                table.sort(subdirs, Utf16Less)
                 for _, sub in ipairs(subdirs) do
                     local subDir = dir .. "\\" .. sub
                     local manifest, status, why = LoadModuleManifest(subDir)
@@ -3672,16 +3862,25 @@ end
 
 -- The host version KeelHost compares min_host with: what `KeelHost.exe version` of the KeelHost.exe
 -- this setup put in place prints (HOSTVM_VERSION, e.g. "3.26.12.2"; the executable carries no
--- version resource). Returns the packed version and its text, or nil and why.
+-- version resource). Returns the packed version and its text, or nil and why. Only output read
+-- to its end is taken: output cut off at the size limit (truncated), a failed pipe read
+-- (readError), or a pipe still open when the time was up (timedOut, held by something the program
+-- started) may hold part of a version, so the version is then unknown.
 function BundledHostVersion(keelhostDir)
     local exe = keelhostDir .. "\\KeelHost.exe"
     local kind, probeErr = installx.FilePathProbe(exe)
     if kind ~= "file" then
         return nil, "cannot find " .. exe .. " (" .. tostring(kind) .. ", error " .. tostring(probeErr) .. ")"
     end
-    local exitCode, output = installx.ProcessCaptureOutput('"' .. exe .. '" version', 30)
+    local exitCode, output, truncated, readError, timedOut =
+        installx.ProcessCaptureOutput('"' .. exe .. '" version', 30)
     if exitCode == nil then
         return nil, "cannot run \"" .. exe .. "\" version (error " .. tostring(output) .. ")"
+    end
+    if truncated ~= false or timedOut ~= false or readError ~= 0 then
+        return nil, "\"" .. exe .. "\" version printed output that may be incomplete (truncated "
+                    .. tostring(truncated) .. ", read error " .. tostring(readError) .. ", timed out "
+                    .. tostring(timedOut) .. ")"
     end
     local line = tostring(output or ""):match("^%s*(.-)%s*$")
     local value = (exitCode == 0) and ParseHostVersion(line) or nil
@@ -3692,9 +3891,10 @@ function BundledHostVersion(keelhostDir)
     return value, line
 end
 
--- The --module-dir arguments of the host service the last scan relied on ({name, args}), so that
--- PostSetup gives the service exactly these when it points it at KeelHost.exe; nil when the scan
--- could not read them.
+-- The --module-dir arguments of the host service the last scan relied on ({name, args, imagePath,
+-- imageKind}: imagePath is the ImagePath they were read from, nil when the service was not
+-- registered), so that PostSetup gives the service exactly these when it points it at
+-- KeelHost.exe, and nothing when the ImagePath changed since; nil when the scan could not read them.
 local _hostServiceModuleScope = nil
 
 -- Scans installed KeelHost modules the way the KeelHost.exe this setup installs would see them when
@@ -3802,7 +4002,8 @@ function CollectInstalledHostVmTypes(keelhostDir)
     local svcName = _hostServiceName or ActiveHostServiceName()
     local scope = ReadHostServiceModuleScope(svcName, recordError)
     if scope.readable then
-        _hostServiceModuleScope = {name = svcName, args = scope.moduleArgs}
+        _hostServiceModuleScope = {name = svcName, args = scope.moduleArgs, imagePath = scope.imagePath,
+                                   imageKind = scope.imageKind}
     end
 
     local function evaluate(baseEnv)
@@ -4430,8 +4631,7 @@ local function CleanupLegacyPyHostVMInSitePackages()
     end
     for _, path in ipairs(targets) do
         if not installx.FilePathDelete(path) then
-            ErrorHint(_strResource.KEELHOST_STALE_FAILED .. path)
-            return false
+            return false, _strResource.KEELHOST_STALE_FAILED .. path
         end
         installx.LogPrint("Removed legacy pyhostvm entry from WinPy313: " .. path)
     end
@@ -4442,7 +4642,30 @@ end
 -- false when one of them cannot be deleted, after showing the error. When cleanWinPy is false
 -- (Common.WinPy313 was not selected in this run), site-packages cleanup in WinPy313\ is deferred so
 -- unselected component directories are never modified.
-function RemoveStaleHostFiles(cleanWinPy)
+-- Removes the legacy executables in HostVM\ (LEGACY_HOSTVM_BINARIES) and, when `cleanWinPy` is not
+-- false, the legacy pyhostvm in WinPy313 (CleanupLegacyPyHostVMInSitePackages). PostSetup does this
+-- only once the host service runs KeelHost.exe: until then the paused HostVM service may have to
+-- be started again from its old command line. Returns true, or false and the message.
+function RemoveLegacyHostFiles(cleanWinPy)
+    for _, rel in ipairs(LEGACY_HOSTVM_BINARIES) do
+        local path = _dirCompany .. "\\" .. rel
+        if installx.FilePathExists(path) then
+            if not installx.FilePathDelete(path) then
+                return false, _strResource.KEELHOST_STALE_FAILED .. path
+            end
+            installx.LogPrint("Removed legacy executable after migration to KeelHost: " .. path)
+        end
+    end
+    -- Clean legacy pyhostvm in shared WinPy313 only when WinPy313 is part of this run (or called
+    -- directly without argument in unit tests) and no coexisting consumer remains.
+    if cleanWinPy ~= false then
+        return CleanupLegacyPyHostVMInSitePackages()
+    end
+    return true
+end
+
+-- `keepLegacy`: leave what RemoveLegacyHostFiles removes for PostSetup to remove later.
+function RemoveStaleHostFiles(cleanWinPy, keepLegacy)
     local keelhostDir = _dirCompany .. "\\KeelHost\\"
     for _, file in ipairs(STALE_KEELHOST_FILES) do
         local path = keelhostDir .. file.stale
@@ -4475,24 +4698,14 @@ function RemoveStaleHostFiles(cleanWinPy)
             end
         end
     end
-    for _, rel in ipairs(LEGACY_HOSTVM_BINARIES) do
-        local path = _dirCompany .. "\\" .. rel
-        if installx.FilePathExists(path) then
-            if not installx.FilePathDelete(path) then
-                ErrorHint(_strResource.KEELHOST_STALE_FAILED .. path)
-                return false
-            end
-            installx.LogPrint("Removed legacy executable after migration to KeelHost: " .. path)
-        end
+    if keepLegacy then
+        return true
     end
-    -- Clean legacy pyhostvm in shared WinPy313 only when WinPy313 is part of this run (or called
-    -- directly without argument in unit tests) and no coexisting consumer remains.
-    if cleanWinPy ~= false then
-        if not CleanupLegacyPyHostVMInSitePackages() then
-            return false
-        end
+    local removed, removeErr = RemoveLegacyHostFiles(cleanWinPy)
+    if not removed then
+        ErrorHint(removeErr)
     end
-    return true
+    return removed
 end
 
 -- OPC core components come in two Graybox packages, one per bitness, and each carries what the
@@ -4908,8 +5121,9 @@ local function RunPostSetupBody()
     -- Without keelhost.xml the host service cannot start, and a stale DLL or legacy hostvm.xml/d
     -- would break or block KeelHost. Checking them first means a failure stops before any runtime,
     -- service, registry or shortcut is touched.
+    -- The legacy HostVM executables stay until the host service runs KeelHost.exe (below).
     if keelhost and (not InstallHostConfig() or not InstallHostFragments()
-                     or not RemoveStaleHostFiles(winpy)) then
+                     or not RemoveStaleHostFiles(winpy, true)) then
         return false
     end
     -- A fresh install has keelhost.xml only now; its projects directories are secured before the
@@ -5003,31 +5217,71 @@ local function RunPostSetupBody()
     if keelhost then
         local svcName = _hostServiceName or ActiveHostServiceName()
         local keelhostExe = _dirCompany .. "\\KeelHost\\KeelHost.exe"
+        local svcKey = "SYSTEM\\CurrentControlSet\\Services\\" .. svcName
         -- The module scan of InstallHostFragments decided which fragments stay active from the
         -- --module-dir arguments this service is started with; the service keeps exactly those.
         local scanned = _hostServiceModuleScope
         if scanned and scanned.name:lower() ~= svcName:lower() then scanned = nil end
-        -- Update binPath in place (UPGRADING.md C.3) so service account, recovery policy, startup
-        -- type and description are preserved without DeleteService/1072 races. Each argument is
-        -- quoted for CommandLineToArgvW, and the whole binPath once more for sc.exe.
-        local function SetHostBinPath(moduleArgs)
-            local binPath = HostServiceCommandLine(keelhostExe, svcName, moduleArgs)
-            installx.ProcessExecute('sc.exe config ' .. svcName .. ' binPath= ' .. QuoteWindowsArgument(binPath), true, 60)
-            return binPath
+        local function ReadImagePath()
+            return installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, svcKey, "ImagePath")
         end
-        -- The service now runs keelhostExe with exactly `moduleArgs`, or setup fails.
-        local function VerifyHostBinPath(moduleArgs, expected)
-            local image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
-                "SYSTEM\\CurrentControlSet\\Services\\" .. svcName, "ImagePath")
-            local args = type(image) == "string" and ExtractServiceModuleArgs(image) or nil
-            local same = args ~= nil and #args == #moduleArgs
-            for i = 1, same and #args or 0 do
-                same = same and args[i] == moduleArgs[i]
+        -- Updates binPath in place (UPGRADING.md C.3) so service account, recovery policy, startup
+        -- type and description are preserved without DeleteService/1072 races. The command line
+        -- goes to the service control manager as it is (ChangeServiceConfigW), never through
+        -- ProcessExecute and sc.exe: ProcessExecute expands %VAR% in this installer's environment,
+        -- which would turn --module-dir "%SITE%\Mods" into this process's SITE, for good.
+        local function WriteBinPath(binPath)
+            if not installx.ServiceSetBinaryPath then
+                return false, "installx.ServiceSetBinaryPath unavailable"
             end
-            if not SamePath(ServiceExecutable(svcName), keelhostExe) or not same then
-                return false, FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(image), expected))
+            local written, err = installx.ServiceSetBinaryPath(svcName, binPath)
+            if not written then
+                return false, "error " .. tostring(err)
             end
             return true
+        end
+        -- Puts `original` back when the new command line was not written as it is meant: the
+        -- service paused for this upgrade is then started again from it (FailServices restores it
+        -- with the command line it was paused with). nil once it is back, otherwise the message.
+        local function RestoreImagePath(original)
+            if original == nil or ReadImagePath() == original then
+                return nil
+            end
+            local written, writeErr = WriteBinPath(original)
+            local now = ReadImagePath()
+            if written and now == original then
+                installx.LogPrint("Restored the ImagePath of service " .. svcName .. ": " .. original)
+                return nil
+            end
+            local msg = string.format(_strResource.SERVICE_ROLLBACK_FAILED, svcName, original, tostring(now),
+                                      written and "read back differently" or writeErr)
+            installx.LogPrint("ERROR: " .. msg)
+            return msg
+        end
+        -- Points the service at keelhostExe with the --module-dir arguments `dirs`, written as
+        -- `fragments` (as the old command line wrote them). The command line is checked before
+        -- anything is written, and must read back exactly as written; otherwise `original` is put
+        -- back and setup fails. Returns true, or false after FailServices.
+        local function SetHostBinPath(dirs, fragments, original)
+            local binPath = HostServiceCommandLine(keelhostExe, svcName, dirs, fragments)
+            local valid, why = CheckHostBinPath(binPath, keelhostExe, svcName, dirs)
+            if not valid then
+                installx.LogPrint("ERROR: not writing the ImagePath of service " .. svcName .. ": " .. tostring(why))
+                return FailServices(string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName, tostring(why)))
+            end
+            local written, writeErr = WriteBinPath(binPath)
+            local image = ReadImagePath()
+            if written and image == binPath then
+                return true
+            end
+            local parts = {string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(image), binPath)
+                           .. (written and "" or " (" .. writeErr .. ")")}
+            installx.LogPrint("ERROR: " .. parts[1])
+            local rollbackErr = RestoreImagePath(original)
+            if rollbackErr then
+                table.insert(parts, rollbackErr)
+            end
+            return FailServices(table.concat(parts, _strResource.HINT_SEP))
         end
         if ServiceExists(svcName) then
             if not ServiceBelongsToInstallRoot(svcName) then
@@ -5035,31 +5289,62 @@ local function RunPostSetupBody()
             end
             local regExe = ServiceExecutable(svcName)
             if not SamePath(regExe, keelhostExe) then
-                local moduleArgs, argsErr = scanned and scanned.args, "not read by the module scan"
-                if not moduleArgs then
-                    local image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
-                        "SYSTEM\\CurrentControlSet\\Services\\" .. svcName, "ImagePath")
-                    moduleArgs, argsErr = ExtractServiceModuleArgs(image)
+                local image, kind = ReadImagePath(), nil
+                if installx.RegQueryValue then
+                    local status, value, info = ReadMachineRegistry(svcKey, "ImagePath")
+                    if status == "ok" and value == image then kind = info end
                 end
-                if not moduleArgs then
+                local dirs, argsErr, fragments
+                if type(image) ~= "string" then
+                    argsErr = "cannot read its ImagePath"
+                elseif scanned and scanned.imagePath ~= image then
+                    argsErr = "ImagePath changed since the module scan read " .. tostring(scanned.imagePath)
+                else
+                    dirs, argsErr, fragments = ExtractServiceModuleArgs(image)
+                    -- The service control manager stores what it is given as REG_EXPAND_SZ: % in a
+                    -- REG_SZ command line, taken literally so far, would be expanded from then on.
+                    if dirs and kind ~= "expand_sz" and table.concat(fragments, " "):find("%", 1, true) then
+                        dirs, argsErr = nil, "ImagePath is " .. tostring(kind or "of an unknown type")
+                                              .. ", not REG_EXPAND_SZ, and has %"
+                    end
+                end
+                if not dirs then
+                    installx.LogPrint("ERROR: --module-dir of service " .. svcName .. ": " .. tostring(argsErr))
                     return FailServices(string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName, tostring(argsErr)))
                 end
-                if not VerifyHostBinPath(moduleArgs, SetHostBinPath(moduleArgs)) then
+                if not SetHostBinPath(dirs, fragments, image) then
                     return false
                 end
             end
         else
             -- `service install` registers `"KeelHost.exe" daemon <name>`, as the scan assumed for a
-            -- service that is not there.
+            -- service that is not there. A registration the scan read and that is gone since (the
+            -- legacy HostVM one, removed after StartSetup stopped it) gives its --module-dir
+            -- arguments, as the scan used them.
             KeelHost("service install " .. svcName)
-            local moduleArgs = scanned and scanned.args or {}
-            local expected = HostServiceCommandLine(keelhostExe, svcName, moduleArgs)
-            if #moduleArgs > 0 then
-                SetHostBinPath(moduleArgs)
+            local dirs, argsErr, fragments = {}, nil, {}
+            if scanned and scanned.imagePath then
+                dirs, argsErr, fragments = ExtractServiceModuleArgs(scanned.imagePath)
             end
-            if not VerifyHostBinPath(moduleArgs, expected) then
-                return false
+            if not dirs then
+                return FailServices(string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName, tostring(argsErr)))
+            elseif #dirs > 0 then
+                if not SetHostBinPath(dirs, fragments, ReadImagePath()) then
+                    return false
+                end
+            else
+                local image = ReadImagePath()
+                local args = type(image) == "string" and ExtractServiceModuleArgs(image) or nil
+                if not SamePath(ServiceExecutable(svcName), keelhostExe) or args == nil or #args > 0 then
+                    return FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, tostring(image),
+                                                      HostServiceCommandLine(keelhostExe, svcName, {})))
+                end
             end
+        end
+        -- The service runs KeelHost.exe now: the legacy executables, and pyhostvm, can go.
+        local removed, removeErr = RemoveLegacyHostFiles(winpy)
+        if not removed then
+            return FailServices(removeErr)
         end
         -- The service now runs keelhostExe (verified above, or registered so already), also when the
         -- legacy HostVM registration stopped by this setup was removed and is registered again here.

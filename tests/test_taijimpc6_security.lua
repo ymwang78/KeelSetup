@@ -124,15 +124,15 @@ installx = {
             registry["system\\currentcontrolset\\services\\" .. lower(svc)] = {
                 imagepath = '"' .. exe .. '" daemon ' .. svc,
             }
-        else
-            local scSvc, scBin = command:match('^sc%.exe%s+config%s+(%S+)%s+binPath=%s+"(.+)"$')
-            if scSvc and scBin then
-                scBin = scBin:gsub('\\"', '"')
-                registry["system\\currentcontrolset\\services\\" .. lower(scSvc)] = {
-                    imagepath = scBin,
-                }
-            end
         end
+        return true
+    end,
+    -- ChangeServiceConfigW: the command line is stored as given.
+    ServiceSetBinaryPath = function(name, binPath)
+        table.insert(commands, "setbinpath " .. name .. " " .. binPath)
+        local values = registry["system\\currentcontrolset\\services\\" .. lower(name)]
+        if values == nil then return false, 1060 end
+        values.imagepath = binPath
         return true
     end,
     ProcessKill = function(name) table.insert(commands, "kill " .. name) return true end,

@@ -7,8 +7,9 @@ local fs, fileText, names, pyVmPaths, copied, moved, logs, registry
 local failCopy, failDelete, failMove, failRead, failListDir, partial, copyError, listError, markerFailure
 -- failReadCode: the error FileReadText gives for failRead (default 5, access denied); failProbe: a
 -- path FilePathProbe cannot query (error 5); regFail: {["<key path>|<name>"] = error} for values
--- RegQueryValue cannot read; hostVersion: what `KeelHost.exe version` gives ({exit, output}, or
--- {err = code} when it cannot run); procModulePath: this installer's own KEELHOST_MODULE_PATH.
+-- RegQueryValue cannot read; hostVersion: what `KeelHost.exe version` gives ({exit, output,
+-- truncated, readError, timedOut}, or {err = code} when it cannot run); procModulePath: this
+-- installer's own KEELHOST_MODULE_PATH.
 local failReadCode, failProbe, regFail, hostVersion, procModulePath, hideExists, captures
 local ROOT = "C:\\Test path\\中文"
 local directory = ROOT .. "\\KeelHost\\keelhost.d"
@@ -63,7 +64,8 @@ installx = {
         table.insert(captures, cmd)
         assert(cmd == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" version', "unexpected command: " .. cmd)
         if hostVersion.err then return nil, hostVersion.err end
-        return hostVersion.exit, hostVersion.output
+        return hostVersion.exit, hostVersion.output, hostVersion.truncated == true, hostVersion.readError or 0,
+               hostVersion.timedOut == true
     end,
     FilePathListFiles = function(dir)
         if listError then return nil, 5 end
@@ -1088,6 +1090,13 @@ for _, case in ipairs({
     {"no KeelHost.exe", function() hostVersion = nil end, "cannot find"},
     {"exit code 1", function() hostVersion = {exit = 1, output = "3.26.12.2"} end, "exited 1"},
     {"not a version", function() hostVersion = {exit = 0, output = "KeelHost 3.26\r\n"} end, "not a version"},
+    -- R3 P2 #4: output that may be incomplete is no version, even when what was read looks like one.
+    {"output truncated", function() hostVersion = {exit = 0, output = "3.26.12.2", truncated = true} end,
+     "truncated true"},
+    {"pipe read failed", function() hostVersion = {exit = 0, output = "3.26.12.2", readError = 5} end,
+     "read error 5"},
+    {"pipe held open past the deadline", function() hostVersion = {exit = 0, output = "3.26.12.2", timedOut = true} end,
+     "timed out true"},
     {"min_host malformed", function() addModule(modulesDir, "Ext", moduleXml("Ext", {"Ext"}, ' min_host="3.26"')) end,
      'min_host "3.26" is not a version'},
     {"library not a plain file name", function()
@@ -1285,6 +1294,37 @@ do
            "R2 P2 #5: binPath without --module-dir quoted as before")
 end
 
+-- R3 P1 #1: the --module-dir arguments as the old ImagePath writes them are carried over unchanged
+-- (%SITE% included, which the service control manager expands when it starts the service), and the
+-- command line is checked before anything is written.
+do
+    local image = '"C:\\H\\HostVM.exe" --module-dir "%SITE%\\Mods" --module-dir=D:\\More --module-dir "" daemon HostVM'
+    local dirs, err, fragments = ExtractServiceModuleArgs(image)
+    assert(dirs and #dirs == 2 and dirs[1] == "%SITE%\\Mods" and dirs[2] == "D:\\More", "R3 P1 #1: values: " .. tostring(err))
+    assert(#fragments == 2 and fragments[1] == '--module-dir "%SITE%\\Mods"' and fragments[2] == "--module-dir=D:\\More",
+           "R3 P1 #1: fragments as written")
+    local exe = "C:\\Test path\\K\\KeelHost.exe"
+    local cmd = HostServiceCommandLine(exe, "HostVM", dirs, fragments)
+    assert(cmd == '"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More daemon HostVM', "R3 P1 #1: " .. cmd)
+    assert(CheckHostBinPath(cmd, exe, "HostVM", dirs) == true, "R3 P1 #1: carried-over command line accepted")
+    assert(CheckHostBinPath('"' .. exe .. '" daemon HostVM', exe, "HostVM", {}) == true, "R3 P1 #1: no --module-dir accepted")
+    local function refused(binPath, reason, binExe, wantDirs)
+        local ok, why = CheckHostBinPath(binPath, binExe or exe, "HostVM", wantDirs or dirs)
+        assert(ok == false and tostring(why):find(reason, 1, true), "R3 P1 #1: refused (" .. reason .. "): " .. tostring(why))
+    end
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mo\1ds" --module-dir=D:\\More daemon HostVM', "control character")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More\n daemon HostVM', "control character")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods\255" --module-dir=D:\\More daemon HostVM', "invalid UTF-8")
+    refused('"C:\\%P%\\KeelHost.exe" --module-dir "%SITE%\\Mods" --module-dir=D:\\More daemon HostVM', "would expand",
+            "C:\\%P%\\KeelHost.exe")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More --verbose daemon HostVM', "unexpected argument")
+    refused('"' .. exe .. '" --module-dir %SITE%\\Mods D:\\More daemon HostVM', "unexpected argument")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods daemon HostVM', "unterminated quote")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" daemon HostVM', "does not read back")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More daemon KeelHost', "daemon HostVM")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More', "daemon HostVM")
+end
+
 -- R2 P2 #6 (reviewer's case): a DTD is not evaluated. KeelHost's Expat expands the internal entity
 -- (&kind; is "lua"); this installer cannot tell, so the fragment is left as it is, never disabled.
 do
@@ -1365,5 +1405,118 @@ do
            "R2 P2 #6: attribute-value normalization and references as Expat applies them")
     assert(ParseXmlElements('<a>\228\184\173\230\150\135 &#x4E2D;</a>'), "R2 P2 #6: UTF-8 text and references accepted")
 end
+
+-- R3 P2 #2: the XML declaration is read as strictly as KeelHost's Expat reads it.
+do
+    local doc = '<a x="1"/>'
+    for _, decl in ipairs({
+        '<?xml version="1.0"?>', "<?xml version='1.1'?>", '<?xml version = "1.0" ?>',
+        '<?xml version="1.0" encoding="UTF-8"?>', "<?xml version='1.0' encoding='us-ascii' standalone='no' ?>",
+        '<?xml version="1.0"\r\n\tstandalone="yes"?>', '\239\187\191<?xml version="1.0" encoding="utf-8"?>',
+    }) do
+        local elements, err = ParseXmlElements(decl .. "\n" .. doc)
+        assert(elements and elements[1].attrs.x == "1", "R3 P2 #2: declaration accepted: " .. decl .. " (" .. tostring(err) .. ")")
+    end
+    for _, case in ipairs({
+        {"<?xml?>", "without version"},
+        {"<?xml ?>", "does not start with version"},
+        {'<?xml encoding="UTF-8"?>', "does not start with version"},
+        {'<?xml version="2.0"?>', 'version "2.0" is not 1.x'},
+        {'<?xml version="1."?>', "is not 1.x"},
+        {'<?xml version="1.0\'?>', "does not start with version"},
+        {'<?xml version=1.0?>', "does not start with version"},
+        {'<?xml version="1.0"encoding="UTF-8"?>', "unexpected"},
+        {'<?xml version="1.0" standalone="yes" encoding="UTF-8"?>', "unexpected"},
+        {'<?xml version="1.0" foo="bar"?>', "unexpected"},
+        {'<?xml version="1.0" encoding="8bit"?>', "is not an encoding name"},
+        {'<?xml version="1.0" encoding=""?>', "is not an encoding name"},
+        {'<?xml version="1.0" standalone="maybe"?>', "is not yes or no"},
+        {'<?xml version="1.0" standalone="yes" x?>', "unexpected"},
+        {'<?xml version="1.0"?' .. '?>', "unexpected"},
+        {' <?xml version="1.0"?>', "not at the start"},
+        {'<!-- c --><?xml version="1.0"?>', "not at the start"},
+        {'<?XML version="1.0"?>', "not at the start"},
+        {'<?xml-stylesheet"x"?>', "not followed by a blank"},
+    }) do
+        local elements, err = ParseXmlElements(case[1] .. doc)
+        assert(elements == nil and tostring(err):find(case[2], 1, true) and not tostring(err):find("^indeterminate: "),
+               "R3 P2 #2: declaration refused: " .. case[1] .. " -> " .. tostring(err))
+    end
+    local nested, nestedErr = ParseXmlElements('<?xml version="1.0"?><a><?xml version="1.0"?></a>')
+    assert(nested == nil and nestedErr:find("not at the start", 1, true), "R3 P2 #2: a second declaration refused")
+    local other, otherErr = ParseXmlElements('<?xml version="1.0" encoding="ISO-8859-1"?>' .. doc)
+    assert(other == nil and otherErr:find("^indeterminate: ") and otherErr:find("ISO-8859-1", 1, true),
+           "R3 P2 #2: another encoding is not evaluated: " .. tostring(otherErr))
+    assert(ParseXmlElements('<?xml version="1.0"?><?pi data?>' .. doc), "R3 P2 #2: other processing instructions still accepted")
+end
+
+-- R3 P2 #2 (reviewer's case): in the directory the service's --module-dir puts first, a module.xml
+-- of Ext that starts with "<?xml?>" and is otherwise valid (providing Site); KeelHost's Expat
+-- refuses it at line 1 column 5, before it has read the module name, so the default Ext (Old)
+-- registers. The scan is incomplete: the Old fragment stays active, and nothing is disabled.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+addModule(modulesDir, "Ext", moduleXml("Ext", {"Old"}))
+addModule("D:\\Prio", "Ext", "<?xml?>" .. moduleXml("Ext", {"Site"}))
+registry[hostvmSvcKey] = {imagepath = serviceImage(ROOT .. "\\HostVM\\HostVM.exe", "--module-dir D:\\Prio")}
+activeFragment("200-old.xml", "Old", true)
+activeFragment("220-gone.xml", "Gone", true)
+do
+    local vt, ok, status, errs = scan()
+    assert(ok == false and status == "partial_failure" and anyError(errs, "XML declaration without version")
+           and not vt.Site, "R3 P2 #2: module.xml with <?xml?> makes the scan incomplete: " .. table.concat(errs, "; "))
+end
+check(true, 0)
+assert(isActive("200-old.xml") and isActive("220-gone.xml"), "R3 P2 #2: no fragment disabled after a refused module.xml")
+
+-- The same declaration in a fragment: the fragment cannot be read as KeelHost reads it, so it is
+-- left as it is, even though the vmtype it names is missing.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+activeFragment("230-decl.xml", "Gone", true)
+fileText[directory .. "\\230-decl.xml"] = "<?xml?>" .. fileText[directory .. "\\230-decl.xml"]
+activeFragment("240-gone.xml", "Gone", true)
+do
+    local _, ok, status, errs = scan()
+    assert(ok == true and status == "complete", "R3 P2 #2: scan itself complete: " .. table.concat(errs, "; "))
+end
+check(true, 0)
+assert(isActive("230-decl.xml"), "R3 P2 #2: fragment starting with <?xml?> kept")
+assert(isDisabled("240-gone.xml"), "R3 P2 #2: well-formed fragment of the missing vmtype still disabled")
+
+-- R3 P2 #3: subdirectories in the order KeelHost sorts them on Windows (UTF-16 code units).
+local U10000, UE000 = "\240\144\128\128", "\238\128\128"
+assert(Utf16Less(U10000, UE000) and not Utf16Less(UE000, U10000), "R3 P2 #3: U+10000 (D800) before U+E000")
+assert(UE000 < U10000, "R3 P2 #3: (the UTF-8 bytes sort the other way)")
+assert(Utf16Less("B", "a") and Utf16Less("a", "ab") and not Utf16Less("ab", "a") and not Utf16Less("x", "x"),
+       "R3 P2 #3: code unit order, shorter first, case matters")
+assert(Utf16Less("\228\184\173", U10000) and Utf16Less("Z", "\228\184\173"), "R3 P2 #3: U+4E2D between ASCII and U+10000")
+do
+    local names = {UE000, "b", U10000, "A", "\239\188\161"}  -- U+FF21 sorts after U+10000 too
+    table.sort(names, Utf16Less)
+    assert(table.concat(names, "|") == table.concat({"A", "b", U10000, UE000, "\239\188\161"}, "|"),
+           "R3 P2 #3: sorted as UTF-16")
+end
+
+-- R3 P2 #3 (reviewer's case): in one search directory, a subdirectory named U+10000 holds Ext
+-- providing Old and one named U+E000 holds Ext providing Site. KeelHost reaches U+10000 first:
+-- Ext provides Old, the other Ext is skipped. The Old fragment stays active, the Site one is
+-- disabled.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+addModule(modulesDir, UE000, moduleXml("Ext", {"Site"}))
+addModule(modulesDir, U10000, moduleXml("Ext", {"Old"}))
+activeFragment("200-old.xml", "Old", true)
+activeFragment("210-site.xml", "Site", true)
+do
+    local vt, ok, status, errs = scan()
+    assert(ok == true and status == "complete" and vt.Old and not vt.Site,
+           "R3 P2 #3: the U+10000 Ext wins: " .. tostring(status) .. " " .. table.concat(errs, "; "))
+end
+check(true, 0)
+assert(isActive("200-old.xml") and isDisabled("210-site.xml"), "R3 P2 #3: fragments follow the Ext KeelHost loads")
 
 print("KeelHost template installer: " .. count .. " cases passed")

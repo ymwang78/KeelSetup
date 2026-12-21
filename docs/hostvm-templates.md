@@ -50,7 +50,8 @@ host service. It follows `hostvm/hostvm_service.cpp` and `hostvm/module_registry
   arguments go in front, and a global `<env_var name="KEELHOST_MODULE_PATH">` in `keelhost.xml`
   replaces the result.
 - Next come `<hostvm_info module_dir>` and then `KeelHost\modules`. `<module_info>` overrides apply
-  in document order.
+  in document order. The subdirectories of each directory are taken in the order KeelHost sorts
+  them on Windows, by UTF-16 code unit, so `U+10000` comes before `U+E000`.
 - A module that needs a newer host is left out without taking its name. A pinned one blocks its
   name instead.
 
@@ -61,11 +62,17 @@ Anything the scan cannot settle makes it incomplete, and then no fragment is tou
 
 - a value, directory or manifest it cannot read (only "not found" means absent);
 - an undeterminable host version;
-- a manifest KeelHost would refuse;
+- a manifest KeelHost would refuse, including one whose XML declaration is not a strict XML 1.0
+  `<?xml version="1.x" [encoding=...] [standalone=...]?>` at the very start (`<?xml?>`, for one);
 - `%VAR%` in the service's values;
-- a DTD or an entity in the XML.
+- a DTD or an entity in the XML, or a declared encoding other than UTF-8 or US-ASCII.
 
 A fragment that cannot be parsed, or that names a vmtype KeelHost blocks, is also left as it is.
 When the service is moved from `HostVM.exe` to `KeelHost.exe`, it keeps exactly the
-`--module-dir` arguments the scan relied on, quoted for `CommandLineToArgvW`. The final ImagePath
-is checked.
+`--module-dir` arguments the scan relied on, written as the old ImagePath wrote them, `%VAR%`
+included. The new command line goes to the service control manager through
+`installx.ServiceSetBinaryPath` (`ChangeServiceConfigW`), never through `ProcessExecute`, which
+would expand `%VAR%` in the installer's own environment. It is checked before it is written, and
+must read back exactly as written. Otherwise the old ImagePath is put back and setup fails, and the
+paused service runs the old command line again. The legacy `HostVM\HostVM.exe` stays until the
+service runs `KeelHost.exe`.

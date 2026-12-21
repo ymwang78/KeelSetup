@@ -20,6 +20,12 @@ local SYSTEM = "C:\\Windows\\System32"
 
 local installed, missing, args, files, fileText, dirFiles, dirSubdirs, registry, commands, logs, ui, unzipped, failed, errors, chosenPath, serviceStates
 local failServiceConfig, failWritePath, pyVmPaths
+-- procEnv: this installer's own environment, which ProcessExecute expands %VAR% in, in the whole
+-- command, as InstallXpress.cpp does with ExpandEnvironmentStringsW. setBinPath: what
+-- ServiceSetBinaryPath does instead of storing the command line as given ({error = code}, or a
+-- function(name, binPath) returning the text stored, or nil and an error). imagePathKind: the
+-- registry type RegQueryValue reports for an ImagePath (default "expand_sz").
+local procEnv, setBinPath, imagePathKind
 local freeBytes = 100 * 1024 * MB
 
 local failStartService, failStopService, failUnzip, serviceStateSeq
@@ -109,7 +115,7 @@ installx = {
         if v == nil then return nil, 2, "value" end
         if type(v) == "number" then return v, "dword" end
         if type(v) == "boolean" then return v and 1 or 0, "dword" end
-        return v, lower(name) == "imagepath" and "expand_sz" or "sz"
+        return v, lower(name) == "imagepath" and (imagePathKind or "expand_sz") or "sz"
     end,
     -- A directory is one the test lists, or an existing path without an extension.
     FilePathProbe = function(path)
@@ -124,7 +130,7 @@ installx = {
     ProcessCaptureOutput = function(command, waitSec)
         table.insert(commands, "capture " .. command)
         if command == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" version' then
-            return 0, "3.26.12.2\r\n"
+            return 0, "3.26.12.2\r\n", false, 0, false
         end
         return nil, 2
     end,
@@ -188,6 +194,7 @@ installx = {
     DuiProgress = function(name, percent) ui.percent = percent return true end,
     DuiMessage = function() return true end,
     ProcessExecute = function(command)
+        command = command:gsub("%%([^%%]+)%%", function(name) return procEnv and procEnv[name:upper()] end)
         table.insert(commands, "exec " .. command)
         local stopSvc = command:match('^net%.exe%s+stop%s+(%S+)')
             or command:match('^"[^"]+"%s+service%s+stop%s+(%S+)')
@@ -229,6 +236,20 @@ installx = {
                 end
             end
         end
+        return true
+    end,
+    -- ChangeServiceConfigW: the command line is stored as given, nothing expanded. With
+    -- failServiceConfig it is accepted but does not take effect (it reads back unchanged).
+    ServiceSetBinaryPath = function(name, binPath)
+        table.insert(commands, "setbinpath " .. name .. " " .. binPath)
+        local key = lower("SYSTEM\\CurrentControlSet\\Services\\" .. name)
+        if registry[key] == nil then return false, 1060 end
+        if type(setBinPath) == "table" then return false, setBinPath.error end
+        if failServiceConfig then return true end
+        local stored, err = binPath, nil
+        if type(setBinPath) == "function" then stored, err = setBinPath(name, binPath) end
+        if stored == nil then return false, err end
+        registry[key].imagepath = stored
         return true
     end,
     ProcessKill = function(name) table.insert(commands, "kill " .. name) return true end,
@@ -359,6 +380,7 @@ local function scenario(options)
     installed, missing, args, files, fileText, dirFiles, dirSubdirs = {}, {}, options.args or {}, {}, {}, {}, {}
     registry, commands, logs, unzipped, failed, errors = {}, {}, {}, nil, nil, {}
     failServiceConfig, failWritePath, pyVmPaths = options.failServiceConfig == true, options.failWritePath, {}
+    procEnv, setBinPath, imagePathKind = options.procEnv or {}, nil, nil
     failStartService, failStopService, failUnzip = options.failStartService, options.failStopService, options.failUnzip == true
     stopPendingService, queryErrors = options.stopPendingService, options.queryErrors or {}
     serviceStateSeq = {}
@@ -437,6 +459,13 @@ local function hasCommand(pattern)
         if command:find(pattern, 1, true) then return true end
     end
     return false
+end
+-- The index of the first command containing `pattern`, math.huge when there is none.
+local function firstIndex(pattern)
+    for index, command in ipairs(commands) do
+        if command:find(pattern, 1, true) then return index end
+    end
+    return math.huge
 end
 
 -- Fresh install: everything is selected, the page shows it, and the biggest archive goes first.
@@ -624,11 +653,14 @@ check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\200-custom.xml -> " .. 
 check(hasCommand("delete " .. ROOT .. "\\HostVM\\HostVM.exe")
       and hasCommand("delete " .. ROOT .. "\\HostVM\\hostctrl.exe"),
       "removed legacy HostVM executables")
-check(hasCommand('sc.exe config HostVM binPath= "\\"' .. ROOT .. '\\KeelHost\\KeelHost.exe\\" daemon HostVM"')
+check(hasCommand('setbinpath HostVM "' .. ROOT .. '\\KeelHost\\KeelHost.exe" daemon HostVM')
+      and not hasCommand("sc.exe config")
       and not hasCommand("service remove HostVM")
       and not hasCommand("service install HostVM")
       and hasCommand("KeelHost\\KeelHost.exe\" service start HostVM"),
-      "reconfigured HostVM service in place via sc.exe config and started it")
+      "reconfigured HostVM service in place via ServiceSetBinaryPath and started it")
+check(firstIndex('setbinpath HostVM') < firstIndex("delete " .. ROOT .. "\\HostVM\\HostVM.exe"),
+      "legacy HostVM.exe removed only once the service runs KeelHost.exe")
 check(registry[lower("SYSTEM\\CurrentControlSet\\Services\\HostVM")].imagepath
       == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" daemon HostVM',
       "HostVM ImagePath updated in place")
@@ -1035,8 +1067,11 @@ StartSetup()
 files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
 commands = {}
 check(PostSetup() == false and #errors > 0 and errors[#errors]:find("HostVM", 1, true) ~= nil,
-      "R1-06: sc.exe config read-back failure fails PostSetup closed")
-check(not hasCommand("service start HostVM"), "R1-06: does not start service after failed reconfigure")
+      "R1-06: ServiceSetBinaryPath read-back failure fails PostSetup closed")
+check(not hasCommand("KeelHost.exe\" service start HostVM"), "R1-06: does not start KeelHost.exe after failed reconfigure")
+check(hasCommand('"' .. ROOT .. '\\HostVM\\HostVM.exe" service start HostVM') and serviceStates["HostVM"] == "running"
+      and not hasCommand("delete " .. ROOT .. "\\HostVM\\HostVM.exe") and #PendingPausedServices() == 0,
+      "R1-06: the paused HostVM.exe service, still registered as it was, runs again")
 
 -- R1-06: Fresh service install failure (ImagePath missing on read-back) also fails PostSetup closed!
 scenario({
@@ -2572,7 +2607,7 @@ check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM", 
 files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
 files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
 commands, errors = {}, {}
-check(PostSetup() == false and hasCommand("sc.exe config HostVM") and serviceStates["HostVM"] == "stopped",
+check(PostSetup() == false and hasCommand("setbinpath HostVM") and serviceStates["HostVM"] == "stopped",
       "R6 #6: migrated HostVM does not start, PostSetup fails")
 check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 2
       and not hasCommand("HostVM\\HostVM.exe\" service start"), "R6 #6: started again from the migrated path only")
@@ -2667,7 +2702,7 @@ end
 local r7recorded
 r7recorded, r7ok = reregisteredHostVM(false)
 check(r7recorded and r7ok == true and hasCommand("KeelHost\\KeelHost.exe\" service install HostVM")
-      and not hasCommand("sc.exe config HostVM") and serviceStates["HostVM"] == "running",
+      and not hasCommand("setbinpath HostVM") and serviceStates["HostVM"] == "running",
       "R7 #3: HostVM registered again for KeelHost.exe and started, PostSetup succeeds")
 check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 1
       and not hasCommand("HostVM\\HostVM.exe\" service start") and #PendingPausedServices() == 0 and #errors == 0,
@@ -3041,8 +3076,8 @@ local keelhostExe = ROOT .. "\\KeelHost\\KeelHost.exe"
 -- Reviewer's case: HostVM.exe ... --module-dir "D:\Site Mods".
 setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')
 check(PostSetup() == true, "R2 P2 #5: upgrade with --module-dir succeeds: " .. table.concat(errors, " | "))
-check(hasCommand('exec sc.exe config HostVM binPath= "\\"' .. keelhostExe .. '\\" --module-dir \\"D:\\Site Mods\\" daemon HostVM"'),
-      "R2 P2 #5: sc.exe gets binPath with the --module-dir argument quoted")
+check(hasCommand('setbinpath HostVM "' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'),
+      "R2 P2 #5: the service control manager gets the --module-dir argument as written")
 check(registry[hostvmKey].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM',
       "R2 P2 #5: final ImagePath keeps --module-dir: " .. tostring(registry[hostvmKey].imagepath))
 check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")] == true
@@ -3054,18 +3089,19 @@ check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")]
 check(hasCommand('capture "' .. keelhostExe .. '" version'), "R2 P2 #5: host version read from the installed KeelHost.exe")
 
 -- A trailing backslash, a second directory in the --module-dir= form, an argument with a quote:
--- every value comes back unchanged and in order, and nothing more.
+-- every argument is carried over as written, every value comes back unchanged and in order, and
+-- nothing more.
 setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods\\\\" --module-dir=D:\\More '
                       .. '--module-dir "D:\\q\\"x" daemon HostVM',
                       {"D:\\More", 'D:\\q"x'}, nil, {["D:\\More"] = {}, ['D:\\q"x'] = {}})
 check(PostSetup() == true, "R2 P2 #5: upgrade with tricky --module-dir values succeeds: " .. table.concat(errors, " | "))
 do
     local image = registry[hostvmKey].imagepath
-    check(image == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods\\\\" --module-dir D:\\More --module-dir "D:\\q\\"x" daemon HostVM',
-          "R2 P2 #5: final ImagePath escapes a trailing backslash and a quote: " .. tostring(image))
+    check(image == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods\\\\" --module-dir=D:\\More --module-dir "D:\\q\\"x" daemon HostVM',
+          "R2 P2 #5: final ImagePath keeps a trailing backslash and a quote escaped: " .. tostring(image))
     local args = argv(image)
-    check(#args == 9 and args[3] == "D:\\Site Mods\\" and args[5] == "D:\\More" and args[7] == 'D:\\q"x'
-          and args[8] == "daemon" and args[9] == "HostVM", "R2 P2 #5: CommandLineToArgvW reads each value back")
+    check(#args == 8 and args[3] == "D:\\Site Mods\\" and args[4] == "--module-dir=D:\\More" and args[6] == 'D:\\q"x'
+          and args[7] == "daemon" and args[8] == "HostVM", "R2 P2 #5: CommandLineToArgvW reads each value back")
 end
 check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")] == true, "R2 P2 #5: Site fragment stays active")
 
@@ -3073,7 +3109,7 @@ check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")] == true, "R2 
 -- not rewritten (that could drop a site module directory): setup fails with the reason.
 setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods daemon HostVM')
 check(PostSetup() == false, "R2 P2 #5: unreadable --module-dir fails setup")
-check(not hasCommand("sc.exe config HostVM"), "R2 P2 #5: service left unchanged")
+check(not hasCommand("setbinpath HostVM"), "R2 P2 #5: service left unchanged")
 check(registry[hostvmKey].imagepath:find("HostVM.exe", 1, true) ~= nil, "R2 P2 #5: old ImagePath intact")
 check(#errors >= 1 and errors[#errors]:find("--module-dir", 1, true) ~= nil and errors[#errors]:find("HostVM", 1, true) ~= nil,
       "R2 P2 #5: reason shown: " .. tostring(errors[#errors]))
@@ -3081,27 +3117,136 @@ check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")] == tru
       and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")],
       "R2 P2 #5: incomplete scan disabled nothing")
 
--- sc.exe that drops the arguments: the final ImagePath is verified, not just the executable.
+-- A command line stored without the arguments: the final ImagePath is verified, not just the
+-- executable, and the one found is put back.
 do
-    setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')
-    local origExecute = installx.ProcessExecute
-    installx.ProcessExecute = function(command, ...)
-        local r = origExecute(command, ...)
-        if command:find("sc.exe config HostVM", 1, true) then
-            registry[hostvmKey].imagepath = '"' .. keelhostExe .. '" daemon HostVM'
-        end
-        return r
+    local legacy = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM'
+    setupModuleDirUpgrade(legacy)
+    setBinPath = function(_, binPath)
+        if binPath:find("KeelHost.exe", 1, true) then return '"' .. keelhostExe .. '" daemon HostVM' end
+        return binPath
     end
     local ok = PostSetup()
-    installx.ProcessExecute = origExecute
     check(ok == false and errors[#errors]:find("--module-dir", 1, true) ~= nil,
           "R2 P2 #5: ImagePath without the expected --module-dir fails setup: " .. tostring(errors[#errors]))
+    check(registry[hostvmKey].imagepath == legacy and serviceStates["HostVM"] == "running",
+          "R2 P2 #5: the old ImagePath is back and the service runs it again")
 end
 
 -- An already-upgraded KeelHost.exe service keeps its ImagePath untouched.
 setupModuleDirUpgrade('"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM')
-check(PostSetup() == true and not hasCommand("sc.exe config HostVM")
+check(PostSetup() == true and not hasCommand("setbinpath HostVM")
       and registry[hostvmKey].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM',
       "R2 P2 #5: service already on KeelHost.exe is not rewritten")
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 3 P1 #1: a legacy service started with --module-dir "%SITE%\Mods". This installer's
+-- own SITE ("D:\Private Dir", with a blank) is not the system's ("E:\Site Root"), which the service
+-- control manager expands the ImagePath with when it starts the service. ProcessExecute expands
+-- %VAR% in the whole command with the installer's environment (the mock does as InstallXpress.cpp
+-- does), so the command line must never go through it: it goes to the service control manager as
+-- written, and when it does not read back as written the old one is put back and the paused
+-- service runs it again.
+----------------------------------------------------------------------------------------------------
+local siteImage = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "%SITE%\\Mods" daemon HostVM'
+local siteKeelHost = '"' .. keelhostExe .. '" --module-dir "%SITE%\\Mods" daemon HostVM'
+local legacyHostExe = ROOT .. "\\HostVM\\HostVM.exe"
+local function setupSiteUpgrade(imagePath)
+    setupModuleDirUpgrade(imagePath or siteImage)
+    procEnv = {SITE = "D:\\Private Dir"}
+    registry[lower("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")] = {site = "E:\\Site Root"}
+end
+-- The old HostVM.exe service, as it was paused, runs again from its own ImagePath; KeelHost.exe is
+-- not started, and the legacy executables are kept for it.
+local function oldServiceRestored(imagePath)
+    return registry[hostvmKey].imagepath == imagePath and serviceStates["HostVM"] == "running"
+        and hasCommand('"' .. legacyHostExe .. '" service start HostVM')
+        and not hasCommand('"' .. keelhostExe .. '" service start HostVM')
+        and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe)
+        and #PendingPausedServices() == 0
+end
+
+-- The mock expands as ProcessExecute does: what an sc.exe command line would have written.
+setupSiteUpgrade()
+installx.ProcessExecute('sc.exe config HostVM binPath= "\\"' .. keelhostExe .. '\\" --module-dir \\"%SITE%\\Mods\\" daemon HostVM"')
+check(hasCommand('exec sc.exe config HostVM binPath= "\\"' .. keelhostExe .. '\\" --module-dir \\"D:\\Private Dir\\Mods\\" daemon HostVM"'),
+      "R3 P1 #1: ProcessExecute expands %SITE% with this installer's own value")
+
+setupSiteUpgrade()
+check(PostSetup() == true, "R3 P1 #1: upgrade with --module-dir \"%SITE%\\Mods\" succeeds: " .. table.concat(errors, " | "))
+check(registry[hostvmKey].imagepath == siteKeelHost,
+      "R3 P1 #1: %SITE% stays in the ImagePath for the service control manager: " .. tostring(registry[hostvmKey].imagepath))
+check(hasCommand("setbinpath HostVM " .. siteKeelHost) and not hasCommand("sc.exe config") and not hasCommand("Private"),
+      "R3 P1 #1: written through ServiceSetBinaryPath, never through ProcessExecute")
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")] == true
+      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")],
+      "R3 P1 #1: the scan cannot tell what %SITE% is for the service, so no fragment is disabled")
+check(serviceStates["HostVM"] == "running" and hasCommand('"' .. keelhostExe .. '" service start HostVM')
+      and hasCommand("delete " .. legacyHostExe) and #PendingPausedServices() == 0,
+      "R3 P1 #1: KeelHost.exe started, legacy executables removed after the switch")
+
+-- Written, but read back differently (here: expanded): the old ImagePath, %SITE% included, is put
+-- back, and the paused service runs it again.
+setupSiteUpgrade()
+setBinPath = function(_, binPath)
+    if binPath:find("KeelHost.exe", 1, true) then return (binPath:gsub("%%SITE%%", "D:\\Private Dir")) end
+    return binPath
+end
+check(PostSetup() == false, "R3 P1 #1: ImagePath read back differently fails setup")
+check(oldServiceRestored(siteImage), "R3 P1 #1: old ImagePath and running state restored after the failed read-back: "
+      .. tostring(registry[hostvmKey].imagepath) .. " / " .. tostring(serviceStates["HostVM"]))
+check(hasCommand("setbinpath HostVM " .. siteImage) and #errors >= 1
+      and errors[#errors]:find(siteKeelHost, 1, true) ~= nil,
+      "R3 P1 #1: put back through ServiceSetBinaryPath, failure reported with the expected command line: " .. tostring(errors[#errors]))
+
+-- Not written at all (the service control manager refuses): nothing to put back, the old service
+-- runs again.
+setupSiteUpgrade()
+setBinPath = {error = 5}
+check(PostSetup() == false and errors[#errors]:find("error 5", 1, true) ~= nil,
+      "R3 P1 #1: refused write fails setup with its error: " .. tostring(errors[#errors]))
+check(oldServiceRestored(siteImage) and not hasCommand("setbinpath HostVM " .. siteImage),
+      "R3 P1 #1: refused write leaves the old ImagePath and runs the old service again")
+
+-- Written differently and then the old one cannot be put back either: both are reported, and the
+-- service, whose ImagePath is no longer the one paused, is not started from it.
+setupSiteUpgrade()
+setBinPath = function(_, binPath)
+    if binPath:find("KeelHost.exe", 1, true) then return '"' .. keelhostExe .. '" daemon HostVM' end
+    return nil, 5
+end
+check(PostSetup() == false, "R3 P1 #1: failed rollback fails setup")
+check(errors[#errors]:find(siteImage, 1, true) ~= nil and errors[#errors]:find("error 5", 1, true) ~= nil
+      and #PendingPausedServices() == 1 and not hasCommand('"' .. legacyHostExe .. '" service start'),
+      "R3 P1 #1: failed rollback reported with the ImagePath to restore: " .. tostring(errors[#errors]))
+
+-- What cannot be written as it is meant is refused before anything is written: a control
+-- character, % in a REG_SZ ImagePath (it would be expanded once stored as REG_EXPAND_SZ), and an
+-- ImagePath changed since the module scan read it.
+setupSiteUpgrade('"' .. legacyHostExe .. '" --module-dir "D:\\Tab\there" daemon HostVM')
+check(PostSetup() == false and not hasCommand("setbinpath") and errors[#errors]:find("control character", 1, true) ~= nil,
+      "R3 P1 #1: control character refused before writing: " .. tostring(errors[#errors]))
+check(oldServiceRestored('"' .. legacyHostExe .. '" --module-dir "D:\\Tab\there" daemon HostVM'),
+      "R3 P1 #1: refused command line leaves the old service running")
+
+setupSiteUpgrade()
+imagePathKind = "sz"
+check(PostSetup() == false and not hasCommand("setbinpath") and errors[#errors]:find("REG_EXPAND_SZ", 1, true) ~= nil,
+      "R3 P1 #1: % in a REG_SZ ImagePath refused before writing: " .. tostring(errors[#errors]))
+check(oldServiceRestored(siteImage), "R3 P1 #1: REG_SZ ImagePath left as it was, service running again")
+
+setupSiteUpgrade('"' .. legacyHostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM')
+do
+    local removeStale = RemoveStaleHostFiles
+    RemoveStaleHostFiles = function(...)
+        registry[hostvmKey].imagepath = siteImage
+        return removeStale(...)
+    end
+    local ok = PostSetup()
+    RemoveStaleHostFiles = removeStale
+    check(ok == false and not hasCommand("setbinpath") and errors[#errors]:find("changed since the module scan", 1, true) ~= nil,
+          "R3 P1 #1: ImagePath changed after the scan refused: " .. tostring(errors[#errors]))
+    check(oldServiceRestored(siteImage), "R3 P1 #1: changed ImagePath left as it is, service running again")
+end
 
 print("Component selection: " .. count .. " cases passed")
