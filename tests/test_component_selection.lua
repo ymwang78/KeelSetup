@@ -22,7 +22,7 @@ local installed, missing, args, files, fileText, dirFiles, dirSubdirs, registry,
 local failServiceConfig, failWritePath, pyVmPaths
 local freeBytes = 100 * 1024 * MB
 
-local failStartService, failUnzip
+local failStartService, failStopService, failUnzip, serviceStateSeq
 local function lower(path) return tostring(path or ""):lower() end
 local function startsWith(text, prefix)
     return text:sub(1, #prefix):lower() == prefix:lower()
@@ -79,7 +79,15 @@ installx = {
     SysACP = function() return 936 end,
     SysGetArg = function(name) return args[name] end,
     SetupFailed = function(reason) failed = reason return true end,
-    ServiceState = function(name) return serviceStates[name] end,
+    ServiceState = function(name)
+        local seq = serviceStateSeq and serviceStateSeq[name]
+        if seq and #seq > 0 then
+            local nextState = table.remove(seq, 1)
+            serviceStates[name] = nextState
+            return nextState
+        end
+        return serviceStates[name]
+    end,
     RunAsAdmin = function() return true end,
     DiskFreeSpace = function() return freeBytes end,
     DuiVisible = function(name, visible)
@@ -109,15 +117,22 @@ installx = {
     ProcessExecute = function(command)
         table.insert(commands, "exec " .. command)
         local stopSvc = command:match('^net%.exe%s+stop%s+(%S+)')
+            or command:match('^"[^"]+"%s+service%s+stop%s+(%S+)')
         if stopSvc then
+            if failStopService and lower(failStopService) == lower(stopSvc) then
+                return false
+            end
             serviceStates[stopSvc] = "stopped"
         end
         local startSvc = command:match('^net%.exe%s+start%s+(%S+)')
+            or command:match('^"[^"]+"%s+service%s+start%s+(%S+)')
         if startSvc then
             if failStartService and lower(failStartService) == lower(startSvc) then
                 return false
             end
-            serviceStates[startSvc] = "running"
+            if not (serviceStateSeq and serviceStateSeq[startSvc] and #serviceStateSeq[startSvc] > 0) then
+                serviceStates[startSvc] = "running"
+            end
         end
         if not failServiceConfig then
             local exe, svc = command:match('^"([^"]+)"%s+service%s+install%s+(%S+)')
@@ -241,6 +256,8 @@ local function registerService(name, state, imagePath)
         registry[key].imagepath = "\"" .. ROOT .. "\\KeelHost\\KeelHost.exe\" daemon KeelHost"
     elseif name == "HostVM" then
         registry[key].imagepath = "\"" .. ROOT .. "\\HostVM\\HostVM.exe\" daemon HostVM"
+    elseif name == "TaiJiDataCollector" then
+        registry[key].imagepath = "\"" .. ROOT .. "\\TaiJiDataClient\\bin\\nssm.exe\""
     end
     serviceStates[name] = state
 end
@@ -251,7 +268,13 @@ local function scenario(options)
     installed, missing, args, files, fileText, dirFiles, dirSubdirs = {}, {}, options.args or {}, {}, {}, {}, {}
     registry, commands, unzipped, failed, errors = {}, {}, nil, nil, {}
     failServiceConfig, failWritePath, pyVmPaths = options.failServiceConfig == true, options.failWritePath, {}
-    failStartService, failUnzip = options.failStartService, options.failUnzip == true
+    failStartService, failStopService, failUnzip = options.failStartService, options.failStopService, options.failUnzip == true
+    serviceStateSeq = {}
+    for name, seq in pairs(options.serviceStateSeq or {}) do
+        local copy = {}
+        for _, st in ipairs(seq) do table.insert(copy, st) end
+        serviceStateSeq[name] = copy
+    end
     ui = {visible = {}, text = {}, selected = {}, enabled = {}, attributes = {}, colors = {}, tab = 0}
     freeBytes = 100 * 1024 * MB
     for _, key in ipairs(options.installed or {}) do installed[key] = true end
@@ -1599,6 +1622,152 @@ do
     local showW = tonumber(xmlEn:match('<Option%s+name="showtxbtn"%s+width="(%d+)"'))
     check(bootW ~= nil and bootW >= 115, "EN bootstartbtn width >= 115: " .. tostring(bootW))
     check(showW ~= nil and showW >= 135, "EN showtxbtn width >= 135: " .. tostring(showW))
+end
+
+-- Round 2 P1 #1: Lua exception raised inside RunPostSetupBody (e.g. InstallHostConfig throws)
+-- MUST still restore paused services, log/report error, and return false.
+do
+    local origInstallHostConfig = InstallHostConfig
+    scenario({
+        installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "DataService.Client"},
+        serviceSpecs = {
+            HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+            TaiJiDataCollector = {"running", "\"" .. ROOT .. "\\TaiJiDataClient\\bin\\nssm.exe\""},
+        },
+        files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+        args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
+    })
+    StartSetup()
+    check(serviceStates["HostVM5"] == "stopped" and serviceStates["TaiJiDataCollector"] == "stopped",
+          "P1 #1: both HostVM5 and TaiJiDataCollector paused before PostSetup")
+    InstallHostConfig = function() error("simulated InstallHostConfig crash") end
+    commands = {}
+    local ok = PostSetup()
+    InstallHostConfig = origInstallHostConfig
+    check(ok == false, "P1 #1: PostSetup returns false when InstallHostConfig throws Lua error")
+    check(serviceStates["HostVM5"] == "running" and serviceStates["TaiJiDataCollector"] == "running",
+          "P1 #1: PostSetup exception still restores all paused services")
+    check(#PendingPausedServices() == 0, "P1 #1: restored services removed from pending list")
+    check(#errors > 0 and errors[#errors]:find("simulated InstallHostConfig crash", 1, true) ~= nil,
+          "P1 #1: Lua exception message reported via ErrorHint")
+end
+
+-- Round 2 P1 #2a: Persistent start_pending timeout MUST NOT be treated as restored, and failed
+-- service MUST stay in PendingPausedServices().
+do
+    local pendingSeq = {}
+    for _ = 1, 30 do table.insert(pendingSeq, "start_pending") end
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313"},
+        serviceSpecs = {
+            HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+        },
+        files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+        args = {components = "Common.WinPy313"},
+    })
+    StartSetup()
+    serviceStateSeq["HostVM5"] = pendingSeq
+    commands = {}
+    check(PostSetup() == false, "P1 #2a: persistent start_pending fails PostSetup")
+    check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM5",
+          "P1 #2a: timed-out start_pending service remains in PendingPausedServices")
+    check(#errors > 0 and errors[#errors]:find("HostVM5", 1, true) ~= nil,
+          "P1 #2a: reports error for timed-out start_pending")
+end
+
+-- Round 2 P1 #2b: Service transitioning start_pending -> stopped MUST fail and remain pending.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+serviceStateSeq["HostVM5"] = {"stopped", "start_pending", "start_pending", "stopped"}
+commands = {}
+check(PostSetup() == false, "P1 #2b: start_pending -> stopped fails PostSetup")
+check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM5",
+      "P1 #2b: start_pending -> stopped service remains in PendingPausedServices")
+
+-- Round 2 P1 #2c: Service transitioning start_pending -> running reaches terminal running state.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+serviceStateSeq["HostVM5"] = {"stopped", "start_pending", "start_pending", "running"}
+commands = {}
+check(PostSetup() == true, "P1 #2c: start_pending -> running succeeds")
+check(#PendingPausedServices() == 0, "P1 #2c: confirmed running service removed from PendingPausedServices")
+
+-- Round 2 P1 #2d: TaiJiDataCollector ImagePath tampered after pause -> refuses to start, reports
+-- error, keeps entry in PendingPausedServices, and fails PostSetup.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {
+        TaiJiDataCollector = {"running", "\"" .. ROOT .. "\\TaiJiDataClient\\bin\\nssm.exe\""},
+    },
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(serviceStates["TaiJiDataCollector"] == "stopped", "P1 #2d: TaiJiDataCollector paused")
+registry[lower("SYSTEM\\CurrentControlSet\\Services\\TaiJiDataCollector")].imagepath = "\"C:\\Temp\\evil.exe\""
+commands = {}
+check(PostSetup() == false, "P1 #2d: tampered TaiJiDataCollector fails PostSetup")
+check(not hasCommand("net.exe start TaiJiDataCollector"),
+      "P1 #2d: refuses to start TaiJiDataCollector with tampered ImagePath")
+check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "TaiJiDataCollector",
+      "P1 #2d: tampered TaiJiDataCollector kept in PendingPausedServices")
+check(#errors > 0 and errors[#errors]:find("TaiJiDataCollector", 1, true) ~= nil,
+      "P1 #2d: reports identity error for TaiJiDataCollector")
+
+-- Round 2 P1 #2e: Failure to stop a paused service reports error, excludes it from pending list,
+-- and restores any earlier service that was already paused.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+        TaiJiDataCollector = {"running", "\"" .. ROOT .. "\\TaiJiDataClient\\bin\\nssm.exe\""},
+    },
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    failStopService = "TaiJiDataCollector",
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(unzipped == nil and #errors > 0 and errors[#errors]:find("TaiJiDataCollector", 1, true) ~= nil,
+      "P1 #2e: stop failure aborts PrepareInstall and reports TaiJiDataCollector")
+check(serviceStates["HostVM5"] == "running" and #PendingPausedServices() == 0,
+      "P1 #2e: earlier paused HostVM5 restored after TaiJiDataCollector failed to stop")
+
+-- Round 2 P2 #1: Sync fallback (when RunAsyncPrepare is nil) wraps PrepareInstall in xpcall,
+-- restores paused services on Lua exception, calls SetupFailed, and re-enables closebtn.
+do
+    local origRunAsync = installx.RunAsyncPrepare
+    local origFilePathUnzip = installx.FilePathUnzip
+    installx.RunAsyncPrepare = nil
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313"},
+        serviceSpecs = {
+            HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+        },
+        files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+        args = {components = "Common.WinPy313"},
+    })
+    installx.FilePathUnzip = function() error("simulated prepare boom") end
+    StartSetup()
+    installx.FilePathUnzip = origFilePathUnzip
+    installx.RunAsyncPrepare = origRunAsync
+    check(failed ~= nil and failed:find("simulated prepare boom", 1, true) ~= nil,
+          "P2 #1: sync fallback without RunAsyncPrepare reports Lua exception via SetupFailed")
+    check(serviceStates["HostVM5"] == "running",
+          "P2 #1: sync fallback exception restores paused HostVM5")
+    check(ui.enabled["closebtn"] == true, "P2 #1: sync fallback exception re-enables closebtn")
 end
 
 print("Component selection: " .. count .. " cases passed")

@@ -7,6 +7,10 @@
 #include <vector>
 #include <Utility/DirUtility.h>
 #include <Utility/ResourceHandler.h>
+#include "AsyncInstallState.h"
+
+#define WM_INSTALLPROGRES_MSG (WM_USER+2000)
+
 class InstallLua;
 struct InstallXpress_Init_t;
 
@@ -57,6 +61,8 @@ public:
 	bool IsOnUiThread() const;
 	void InvokeOnUiThread(const std::function<void()>& fn);
 	bool RequestAsyncPrepare(const std::string& luaFuncName);
+	void EnqueueUnzipProgress(int nNotifyID, unsigned int totalFileNum, unsigned int currentFileIndex,
+	                          unsigned long long totalSize, unsigned long long currentSize);
 	
 public:
 	static	unsigned int _stdcall InstallThread(void* param);
@@ -71,6 +77,9 @@ private:
 	void StartAsyncPrepareThread(const std::string& luaFuncName);
 	void StartAsyncPostSetup();
 	void StartAsyncAbortCleanup(const char* stage, bool markFailed);
+	void DrainCoalescedProgress();
+	void DrainCompletedWorkers();
+	void UpdateWorkerPollTimer();
 	void MaybeCompletePendingClose();
 	void InitLocalizedStrings();
 
@@ -94,10 +103,14 @@ private:
 	std::atomic<bool> m_bUnzipRunning;
 	std::atomic<bool> m_bWindowDestroyed;
 	bool m_bClosePending;
+	bool m_bWorkerPollTimerActive;
 	std::string m_pendingPrepareFunc;
 	std::mutex m_pendingUnzipMutex;
 	std::vector<InstallXpress_UnzipJob> m_pendingUnzipJobs;
 	bool m_hasPendingUnzip;
+
+	installxpress::CoalescedProgressQueue m_progressQueue;
+	installxpress::AsyncStageState m_asyncState;
 
 	HANDLE m_hPrepareThread;
 	HANDLE m_hUnzipThread;

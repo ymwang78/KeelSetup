@@ -24,9 +24,9 @@
 #define  WMPROGRESSFINISH_TIMER WM_USER+1001
 #define  WMEXPROCESS_TIMER WM_USER+1002
 #define  WMBKCHANGE_TIMER	WM_USER+1003
+#define  WMWORKER_POLL_TIMER (WM_USER+1004)
 
 #define  MOVESIZE 20
-#define  WM_INSTALLPROGRES_MSG WM_USER+2000
 #define  WM_INSTALLSITEPROGRES_MSG WM_USER+2001
 #define  WM_UI_INVOKE_MSG WM_USER+2002
 #define  WM_PREPARE_DONE_MSG WM_USER+2003
@@ -48,6 +48,7 @@ CMainFrame::CMainFrame(InstallXpress_Init_t* init_t)
     , m_bUnzipRunning(false)
     , m_bWindowDestroyed(false)
     , m_bClosePending(false)
+    , m_bWorkerPollTimerActive(false)
     , m_hasPendingUnzip(false)
     , m_hPrepareThread(NULL)
     , m_hUnzipThread(NULL)
@@ -135,20 +136,41 @@ void CMainFrame::Notify(TNotifyUI& msg)
 
 LRESULT CMainFrame::HandleMessage(UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
-	if (uMsg == WM_CLOSE)
+	if (uMsg == WM_SYSCOMMAND && (wParam & 0xFFF0) == SC_CLOSE)
 	{
 		if (HasActiveWorker()) {
 			m_bClosePending = true;
+			UpdateWorkerPollTimer();
+			return 0;
+		}
+	}
+	else if (uMsg == WM_CLOSE)
+	{
+		if (HasActiveWorker()) {
+			m_bClosePending = true;
+			UpdateWorkerPollTimer();
 			return 0;
 		}
 	}
 	else if (uMsg == WM_DESTROY)
 	{
 		m_bWindowDestroyed.store(true);
+		if (m_bWorkerPollTimerActive) {
+			::KillTimer(this->GetHWND(), WMWORKER_POLL_TIMER);
+			m_bWorkerPollTimerActive = false;
+		}
 	}
 	else if (uMsg == WM_TIMER)
 	{
-		if (wParam == WMPROGRESS_TIMER)
+		if (wParam == WMWORKER_POLL_TIMER)
+		{
+			DrainCoalescedProgress();
+			DrainCompletedWorkers();
+			MaybeCompletePendingClose();
+			UpdateWorkerPollTimer();
+			return 0;
+		}
+		else if (wParam == WMPROGRESS_TIMER)
 		{
 			if (NULL == m_pProgress)
 			{
@@ -211,12 +233,9 @@ void CMainFrame::OnInstallFailed(const char* stage)
         if (m_pProgress) m_pProgress->SetText(m_strInstallFailedText.c_str());
         if (m_pCloseBtn) m_pCloseBtn->SetEnabled(true);
         if (m_pInit->bSilentInstall) {
-            if (HasActiveWorker()) {
-                m_bClosePending = true;
-            }
-            else {
-                PostMessage(WM_CLOSE, 0, 0);
-            }
+            m_bClosePending = true;
+            UpdateWorkerPollTimer();
+            MaybeCompletePendingClose();
         }
     });
 }
@@ -257,10 +276,53 @@ void CMainFrame::JoinAndCloseThread(HANDLE& hThread)
     }
 }
 
+void CMainFrame::UpdateWorkerPollTimer()
+{
+    if (m_bWindowDestroyed.load()) return;
+    HWND hWnd = this->GetHWND();
+    if (!::IsWindow(hWnd)) return;
+    if (HasActiveWorker() || m_bClosePending) {
+        if (!m_bWorkerPollTimerActive) {
+            if (::SetTimer(hWnd, WMWORKER_POLL_TIMER, 100, NULL) != 0) {
+                m_bWorkerPollTimerActive = true;
+            }
+        }
+    } else if (m_bWorkerPollTimerActive) {
+        ::KillTimer(hWnd, WMWORKER_POLL_TIMER);
+        m_bWorkerPollTimerActive = false;
+    }
+}
+
 void CMainFrame::MaybeCompletePendingClose()
 {
     if (m_bClosePending && !HasActiveWorker() && !m_bWindowDestroyed.load() && ::IsWindow(this->GetHWND())) {
-        PostMessage(WM_CLOSE, 0, 0);
+        if (!::PostMessage(this->GetHWND(), WM_CLOSE, 0, 0)) {
+            UpdateWorkerPollTimer();
+        }
+    }
+}
+
+void CMainFrame::EnqueueUnzipProgress(int nNotifyID, unsigned int totalFileNum,
+                                      unsigned int currentFileIndex,
+                                      unsigned long long totalSize,
+                                      unsigned long long currentSize)
+{
+    HWND hWnd = this->GetHWND();
+    m_progressQueue.Enqueue(nNotifyID, totalFileNum, currentFileIndex, totalSize, currentSize,
+        [hWnd]() {
+            return ::PostMessage(hWnd, WM_INSTALLPROGRES_MSG, 0, (LPARAM)-3) != FALSE;
+        });
+}
+
+void CMainFrame::DrainCoalescedProgress()
+{
+    if (m_bWindowDestroyed.load() || m_bLuaBusyOnWorker.load() || m_luaPtr == nullptr) {
+        return;
+    }
+    installxpress::CoalescedProgressSnapshot snap;
+    if (m_progressQueue.Drain(snap)) {
+        m_luaPtr->OnUnzipProgress(snap.notifyId, (int)snap.totalFileNum, (int)snap.currentFileIndex,
+                                  (long long)snap.totalSize, (long long)snap.accumulatedBytes);
     }
 }
 
@@ -308,6 +370,7 @@ void CMainFrame::StartAsyncPrepareThread(const std::string& luaFuncName)
         OnInstallFailed("starting PrepareInstall");
         return;
     }
+    m_asyncState.Reset();
     {
         std::lock_guard<std::mutex> lock(m_pendingUnzipMutex);
         m_pendingUnzipJobs.clear();
@@ -326,7 +389,10 @@ void CMainFrame::StartAsyncPrepareThread(const std::string& luaFuncName)
         if (SUCCEEDED(hr)) {
             ::CoUninitialize();
         }
-        ::PostMessage(c->hWnd, WM_PREPARE_DONE_MSG, ok ? 1 : 0, 0);
+        HWND hWnd = c->hWnd;
+        c->frame->m_asyncState.PublishPrepareDone(ok, [hWnd]() {
+            return ::PostMessage(hWnd, WM_PREPARE_DONE_MSG, 0, 0) != FALSE;
+        });
         delete c;
         return 0u;
     }, ctx, 0, NULL);
@@ -337,12 +403,14 @@ void CMainFrame::StartAsyncPrepareThread(const std::string& luaFuncName)
         return;
     }
     m_hPrepareThread = h;
+    UpdateWorkerPollTimer();
 }
 
 void CMainFrame::StartAsyncPostSetup()
 {
     if (m_luaPtr == nullptr) {
-        ::PostMessage(this->GetHWND(), WM_POSTSETUP_DONE_MSG, 0, 0);
+        m_asyncState.PublishPostSetupDone(false, nullptr);
+        DrainCompletedWorkers();
         return;
     }
     m_bLuaBusyOnWorker.store(true);
@@ -358,7 +426,10 @@ void CMainFrame::StartAsyncPostSetup()
         if (SUCCEEDED(hr)) {
             ::CoUninitialize();
         }
-        ::PostMessage(c->hWnd, WM_POSTSETUP_DONE_MSG, ok ? 1 : 0, 0);
+        HWND hWnd = c->hWnd;
+        c->frame->m_asyncState.PublishPostSetupDone(ok, [hWnd]() {
+            return ::PostMessage(hWnd, WM_POSTSETUP_DONE_MSG, 0, 0) != FALSE;
+        });
         delete c;
         return 0u;
     }, ctx, 0, NULL);
@@ -366,30 +437,29 @@ void CMainFrame::StartAsyncPostSetup()
         delete ctx;
         m_bLuaBusyOnWorker.store(false);
         bool ok = m_luaPtr->PostSetup();
-        ::PostMessage(this->GetHWND(), WM_POSTSETUP_DONE_MSG, ok ? 1 : 0, 0);
+        m_asyncState.PublishPostSetupDone(ok, nullptr);
+        DrainCompletedWorkers();
         return;
     }
     m_hPostSetupThread = h;
+    UpdateWorkerPollTimer();
 }
 
 void CMainFrame::StartAsyncAbortCleanup(const char* stage, bool markFailed)
 {
-    struct AbortResult {
-        std::string stage;
-        bool markFailed;
-    };
+    installxpress::AbortResult res{ stage ? stage : "aborted", markFailed };
     if (m_luaPtr == nullptr) {
-        if (markFailed) OnInstallFailed(stage);
+        if (res.markFailed) OnInstallFailed(res.stage.c_str());
         MaybeCompletePendingClose();
+        UpdateWorkerPollTimer();
         return;
     }
     m_bLuaBusyOnWorker.store(true);
     struct AbortCtx {
         CMainFrame* frame;
         HWND hWnd;
-        AbortResult* result;
+        installxpress::AbortResult result;
     };
-    auto* res = new AbortResult{ stage ? stage : "aborted", markFailed };
     auto* ctx = new AbortCtx{ this, this->GetHWND(), res };
     HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
         auto* c = static_cast<AbortCtx*>(p);
@@ -398,7 +468,10 @@ void CMainFrame::StartAsyncAbortCleanup(const char* stage, bool markFailed)
         if (SUCCEEDED(hr)) {
             ::CoUninitialize();
         }
-        ::PostMessage(c->hWnd, WM_ABORT_DONE_MSG, 0, reinterpret_cast<LPARAM>(c->result));
+        HWND hWnd = c->hWnd;
+        c->frame->m_asyncState.PublishAbortDone(c->result, [hWnd]() {
+            return ::PostMessage(hWnd, WM_ABORT_DONE_MSG, 0, 0) != FALSE;
+        });
         delete c;
         return 0u;
     }, ctx, 0, NULL);
@@ -406,12 +479,98 @@ void CMainFrame::StartAsyncAbortCleanup(const char* stage, bool markFailed)
         delete ctx;
         m_bLuaBusyOnWorker.store(false);
         m_luaPtr->CallVoidIfExists("OnInstallAborted");
-        if (markFailed) OnInstallFailed(res->stage.c_str());
-        delete res;
+        if (res.markFailed) OnInstallFailed(res.stage.c_str());
         MaybeCompletePendingClose();
+        UpdateWorkerPollTimer();
         return;
     }
     m_hAbortThread = h;
+    UpdateWorkerPollTimer();
+}
+
+void CMainFrame::DrainCompletedWorkers()
+{
+    bool progress = true;
+    while (progress) {
+        progress = false;
+
+        bool prepOk = false;
+        if (m_asyncState.ConsumePrepareDone(prepOk)) {
+            progress = true;
+            JoinAndCloseThread(m_hPrepareThread);
+            m_bLuaBusyOnWorker.store(false);
+            std::vector<InstallXpress_UnzipJob> pendingJobs;
+            bool hasPending = false;
+            {
+                std::lock_guard<std::mutex> lock(m_pendingUnzipMutex);
+                hasPending = m_hasPendingUnzip;
+                if (hasPending) {
+                    pendingJobs.swap(m_pendingUnzipJobs);
+                    m_hasPendingUnzip = false;
+                }
+            }
+            auto decision = installxpress::DecideAfterPrepare(
+                prepOk, hasPending && !pendingJobs.empty(), m_bClosePending);
+            if (decision.action == installxpress::PrepareNextAction::StartUnzip) {
+                if (UnzipFileAsync(pendingJobs) < 0) {
+                    StartAsyncAbortCleanup("starting extraction", true);
+                }
+            } else {
+                if (prepOk && !m_bClosePending && (!hasPending || pendingJobs.empty())) {
+                    APPLOG(Log::LOG_ERROR)("PrepareInstall returned true without queuing unzip jobs\n");
+                }
+                StartAsyncAbortCleanup(decision.abortStage.c_str(), decision.markFailed);
+            }
+        }
+
+        bool unzipOk = false;
+        int unzipNotifyId = 0;
+        if (m_asyncState.ConsumeUnzipDone(unzipOk, unzipNotifyId)) {
+            progress = true;
+            JoinAndCloseThread(m_hUnzipThread);
+            m_bUnzipRunning.store(false);
+            DrainCoalescedProgress();
+            if (unzipOk && m_luaPtr != nullptr && !m_bWindowDestroyed.load()) {
+                m_luaPtr->OnUnzipProgress(unzipNotifyId, -1, -1, -1, -1);
+            }
+            auto decision = installxpress::DecideAfterUnzip(unzipOk, m_bClosePending);
+            if (decision.action == installxpress::UnzipNextAction::StartPostSetup) {
+                StartAsyncPostSetup();
+            } else {
+                StartAsyncAbortCleanup(decision.abortStage.c_str(), decision.markFailed);
+            }
+        }
+
+        bool postOk = false;
+        if (m_asyncState.ConsumePostSetupDone(postOk)) {
+            progress = true;
+            JoinAndCloseThread(m_hPostSetupThread);
+            m_bLuaBusyOnWorker.store(false);
+            if (!postOk) {
+                OnInstallFailed("in PostSetup");
+                MaybeCompletePendingClose();
+            } else if (m_pInit->bSilentInstall || m_bClosePending) {
+                APPLOG(Log::LOG_TRACE)("Install completed; closing installer\n");
+                m_bClosePending = true;
+                MaybeCompletePendingClose();
+            } else {
+                // Start finish animation regardless of whether extraction was sequential or parallel
+                SetTimer(this->GetHWND(), WMPROGRESSFINISH_TIMER, PORGRESSHIDESEPLEN, 0);
+            }
+        }
+
+        installxpress::AbortResult abortRes;
+        if (m_asyncState.ConsumeAbortDone(abortRes)) {
+            progress = true;
+            JoinAndCloseThread(m_hAbortThread);
+            m_bLuaBusyOnWorker.store(false);
+            if (abortRes.markFailed) {
+                OnInstallFailed(abortRes.stage.c_str());
+            }
+            MaybeCompletePendingClose();
+        }
+    }
+    UpdateWorkerPollTimer();
 }
 
 LRESULT CMainFrame::HandleCustomMessage(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled)
@@ -426,99 +585,27 @@ LRESULT CMainFrame::HandleCustomMessage(UINT uMsg, WPARAM wParam, LPARAM lParam,
         bHandled = TRUE;
         return 0L;
     }
-    if (WM_PREPARE_DONE_MSG == uMsg) {
-        JoinAndCloseThread(m_hPrepareThread);
-        m_bLuaBusyOnWorker.store(false);
-        bool ok = (wParam != 0);
-        std::vector<InstallXpress_UnzipJob> pendingJobs;
-        bool hasPending = false;
-        {
-            std::lock_guard<std::mutex> lock(m_pendingUnzipMutex);
-            hasPending = m_hasPendingUnzip;
-            if (hasPending) {
-                pendingJobs.swap(m_pendingUnzipJobs);
-                m_hasPendingUnzip = false;
-            }
-        }
-        if (m_bClosePending) {
-            StartAsyncAbortCleanup("cancelled during PrepareInstall", !ok);
-        }
-        else if (!ok) {
-            StartAsyncAbortCleanup("in PrepareInstall", true);
-        }
-        else if (!hasPending || pendingJobs.empty()) {
-            APPLOG(Log::LOG_ERROR)("PrepareInstall returned true without queuing unzip jobs\n");
-            StartAsyncAbortCleanup("PrepareInstall queued no unzip jobs", true);
-        }
-        else if (UnzipFileAsync(pendingJobs) < 0) {
-            StartAsyncAbortCleanup("starting extraction", true);
-        }
-        bHandled = TRUE;
-        return 0L;
-    }
-    if (WM_POSTSETUP_DONE_MSG == uMsg) {
-        JoinAndCloseThread(m_hPostSetupThread);
-        m_bLuaBusyOnWorker.store(false);
-        bool ok = (wParam != 0);
-        if (!ok) {
-            OnInstallFailed("in PostSetup");
-            MaybeCompletePendingClose();
-        }
-        else if (m_pInit->bSilentInstall || m_bClosePending) {
-            APPLOG(Log::LOG_TRACE)("Install completed; closing installer\n");
-            PostMessage(WM_CLOSE, 0, 0);
-        }
-        else {
-            // Start finish animation regardless of whether extraction was sequential or parallel
-            SetTimer(this->GetHWND(), WMPROGRESSFINISH_TIMER, PORGRESSHIDESEPLEN, 0);
-        }
-        bHandled = TRUE;
-        return 0L;
-    }
-    if (WM_ABORT_DONE_MSG == uMsg) {
-        JoinAndCloseThread(m_hAbortThread);
-        m_bLuaBusyOnWorker.store(false);
-        struct AbortResult {
-            std::string stage;
-            bool markFailed;
-        };
-        auto* res = reinterpret_cast<AbortResult*>(lParam);
-        if (res) {
-            if (res->markFailed) {
-                OnInstallFailed(res->stage.c_str());
-            }
-            delete res;
-        }
-        MaybeCompletePendingClose();
+    if (WM_PREPARE_DONE_MSG == uMsg || WM_POSTSETUP_DONE_MSG == uMsg || WM_ABORT_DONE_MSG == uMsg) {
+        DrainCompletedWorkers();
         bHandled = TRUE;
         return 0L;
     }
 	if (WM_INSTALLPROGRES_MSG == uMsg) {
-        int nNotifyID = (int)wParam;
-        if (lParam == (LPARAM)-2) {
-            // Extraction finished with error: join unzip thread, restore any paused coexisting services.
-            JoinAndCloseThread(m_hUnzipThread);
-            m_bUnzipRunning.store(false);
-            StartAsyncAbortCleanup("during extraction", true);
+        if (lParam == (LPARAM)-3) {
+            DrainCoalescedProgress();
             bHandled = TRUE;
         }
-        else if (lParam != (LPARAM)-1) {
-            notify_msg_t* pNotifyMsg = (notify_msg_t*)lParam;
-            if (!m_bWindowDestroyed.load() && !m_bLuaBusyOnWorker.load()) {
-                m_luaPtr->OnUnzipProgress(pNotifyMsg->nNotifyID, pNotifyMsg->totalFileNum, pNotifyMsg->currentFileIndex, pNotifyMsg->totalSize, pNotifyMsg->currentSize);
-            }
-            delete pNotifyMsg;
+        else if (lParam == (LPARAM)-2 || lParam == (LPARAM)-1) {
+            DrainCompletedWorkers();
             bHandled = TRUE;
         }
         else {
-            JoinAndCloseThread(m_hUnzipThread);
-            m_bUnzipRunning.store(false);
-            m_luaPtr->OnUnzipProgress(nNotifyID, -1, -1, -1, -1);
-            if (m_bClosePending) {
-                StartAsyncAbortCleanup("cancelled after extraction", false);
-            }
-            else {
-                StartAsyncPostSetup();
+            notify_msg_t* pNotifyMsg = (notify_msg_t*)lParam;
+            if (pNotifyMsg) {
+                if (!m_bWindowDestroyed.load() && !m_bLuaBusyOnWorker.load() && m_luaPtr != nullptr) {
+                    m_luaPtr->OnUnzipProgress(pNotifyMsg->nNotifyID, pNotifyMsg->totalFileNum, pNotifyMsg->currentFileIndex, pNotifyMsg->totalSize, pNotifyMsg->currentSize);
+                }
+                delete pNotifyMsg;
             }
             bHandled = TRUE;
         }
@@ -637,6 +724,7 @@ int  CMainFrame::UnzipFileAsync(unsigned resourceId, const std::wstring& strUnzi
 	ctx->strUnzipDir = strUnzipDir;
 	ctx->nNotifyID = nNotifyID;
 
+	m_progressQueue.Reset();
 	m_bUnzipRunning.store(true);
 	HANDLE h = (HANDLE)_beginthreadex(NULL, 0, &CMainFrame::InstallThread, ctx, 0, NULL);
 	if (h == NULL) {
@@ -645,6 +733,7 @@ int  CMainFrame::UnzipFileAsync(unsigned resourceId, const std::wstring& strUnzi
 		return -1;
 	}
 	m_hUnzipThread = h;
+	UpdateWorkerPollTimer();
 	return 0;
 }
 
@@ -657,6 +746,7 @@ int CMainFrame::UnzipFileAsync(const std::wstring& strZipFile, const std::wstrin
     ctx->strUnzipDir = strUnzipDir;
     ctx->nNotifyID = nNotifyID;
 
+    m_progressQueue.Reset();
     m_bUnzipRunning.store(true);
     HANDLE h = (HANDLE)_beginthreadex(NULL, 0, &CMainFrame::InstallThread, ctx, 0, NULL);
     if (h == NULL) {
@@ -665,6 +755,7 @@ int CMainFrame::UnzipFileAsync(const std::wstring& strZipFile, const std::wstrin
         return -1;
     }
     m_hUnzipThread = h;
+    UpdateWorkerPollTimer();
 	return 0;
 }
 
@@ -719,6 +810,7 @@ int CMainFrame::UnzipFileAsync(const std::vector<InstallXpress_UnzipJob>& jobs)
     };
     auto* coord = new CoordCtx{ this, resources, jobs };
 
+    m_progressQueue.Reset();
     m_bUnzipRunning.store(true);
     HANDLE h = (HANDLE)_beginthreadex(NULL, 0, [](void* p) -> unsigned {
         auto* c = static_cast<CoordCtx*>(p);
@@ -732,6 +824,7 @@ int CMainFrame::UnzipFileAsync(const std::vector<InstallXpress_UnzipJob>& jobs)
         return -1;
     }
     m_hUnzipThread = h;
+    UpdateWorkerPollTimer();
     return 0;
 }
 
@@ -753,12 +846,11 @@ void CMainFrame::InstallZip(const std::vector<UINT>& resourceIDs, const std::wst
             break;
         }
     }
-    if (bInstallFinish) {
-        int lastNotifyID = resourceIDs.empty() ? 0 : (int)resourceIDs.back();
-        ::PostMessage(this->GetHWND(), WM_INSTALLPROGRES_MSG, lastNotifyID, -1);
-    } else {
-        ::PostMessage(this->GetHWND(), WM_INSTALLPROGRES_MSG, 0, -2);
-    }
+    int lastNotifyID = resourceIDs.empty() ? 0 : (int)resourceIDs.back();
+    HWND hWnd = this->GetHWND();
+    m_asyncState.PublishUnzipDone(bInstallFinish, lastNotifyID, [hWnd, bInstallFinish, lastNotifyID]() {
+        return ::PostMessage(hWnd, WM_INSTALLPROGRES_MSG, bInstallFinish ? (WPARAM)lastNotifyID : 0, bInstallFinish ? (LPARAM)-1 : (LPARAM)-2) != FALSE;
+    });
 }
 
 void CMainFrame::InstallZip(UINT nResourceID, const std::wstring& strUnzipDir, int nNotifyID)
@@ -783,12 +875,10 @@ void CMainFrame::InstallZip(UINT nResourceID, const std::wstring& strUnzipDir, i
 		bInstallFinish = false;
 		break;
 	}
-	if(bInstallFinish) {
-        ::PostMessage(this->GetHWND(), WM_INSTALLPROGRES_MSG, nNotifyID, -1);
-	}
-	else {
-        ::PostMessage(this->GetHWND(), WM_INSTALLPROGRES_MSG, 0, -2);
-	}
+	HWND hWnd = this->GetHWND();
+	m_asyncState.PublishUnzipDone(bInstallFinish, nNotifyID, [hWnd, bInstallFinish, nNotifyID]() {
+		return ::PostMessage(hWnd, WM_INSTALLPROGRES_MSG, bInstallFinish ? (WPARAM)nNotifyID : 0, bInstallFinish ? (LPARAM)-1 : (LPARAM)-2) != FALSE;
+	});
 }
 
 void CMainFrame::InstallSetup()
@@ -837,11 +927,6 @@ void CMainFrame::InstallZipParallel(
 {
     if (resources.empty()) return;
     if (resources.size() != jobs.size()) return;
-
-    // WaitForMultipleObjects supports at most MAXIMUM_WAIT_OBJECTS (64) handles.
-    // In practice installers use 2-3 packages; assert to catch misuse.
-    static_assert(true, ""); // placeholder — add ASSERT(resources.size() <= 64) if needed
-    _ASSERT(resources.size() <= MAXIMUM_WAIT_OBJECTS);
 
     // Always use the last resource ID from the original list as the completion notifyID
     // so Lua's OnUnzipProgress receives a deterministic value regardless of thread ordering.
@@ -909,17 +994,21 @@ void CMainFrame::InstallZipParallel(
     }
 
     if (!threads.empty()) {
-        WaitForMultipleObjects((DWORD)threads.size(), threads.data(), TRUE, INFINITE);
+        if (!installxpress::WaitAllHandles(threads)) {
+            APPLOG(Log::LOG_ERROR)("InstallZipParallel: WaitAllHandles failed\n");
+            anyFailed.store(true);
+        }
         for (HANDLE h : threads) CloseHandle(h);
     }
     if (slots) CloseHandle(slots);
 
-    // Post completion ONLY after every worker thread has exited and been closed, so the UI thread
-    // joining m_hUnzipThread guarantees zero lingering extraction threads.
-    if (!anyFailed.load())
-        ::PostMessage(this->GetHWND(), WM_INSTALLPROGRES_MSG, (WPARAM)completionNotifyID, -1);
-    else
-        ::PostMessage(this->GetHWND(), WM_INSTALLPROGRES_MSG, 0, -2);
+    // Publish completion ONLY after every worker thread has exited and been closed, so the UI
+    // thread joining m_hUnzipThread guarantees zero lingering extraction threads.
+    bool ok = !anyFailed.load();
+    HWND hWnd = this->GetHWND();
+    m_asyncState.PublishUnzipDone(ok, (int)completionNotifyID, [hWnd, ok, completionNotifyID]() {
+        return ::PostMessage(hWnd, WM_INSTALLPROGRES_MSG, ok ? (WPARAM)completionNotifyID : 0, ok ? (LPARAM)-1 : (LPARAM)-2) != FALSE;
+    });
 }
 
 void CMainFrame::SplitStringW(const WCHAR *pSrc, WCHAR chMark, std::vector<std::wstring> &vecStrings, BOOL bOnce)

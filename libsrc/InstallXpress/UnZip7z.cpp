@@ -1,5 +1,6 @@
 ﻿#include "stdafx.h"
 #include "UnZip7z.h"
+#include "MainFrame.h"
 #include <Shlwapi.h>
 #include "Utility/TypeConvertUtil.h"
 #include "Utility/log.h"
@@ -474,6 +475,29 @@ bool CUnZip7z::get_package_info(ResourceHandler* resHandler, unsigned long long&
 
 //////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // 
+static void DispatchUnzipProgress(HWND callback, UINT msg, UINT nNotifyID,
+                                  unsigned int totalFileNum, unsigned int currentFileIndex,
+                                  unsigned long long totalSize, unsigned long long currentSize,
+                                  bool isDir, const std::wstring& archivePath)
+{
+	CMainFrame* frame = CMainFrame::GetInstance();
+	if (frame != nullptr && frame->GetHWND() == callback && msg == WM_INSTALLPROGRES_MSG) {
+		frame->EnqueueUnzipProgress((int)nNotifyID, totalFileNum, currentFileIndex, totalSize, currentSize);
+		return;
+	}
+	notify_msg_t* pNotifyMsg = new notify_msg_t{};
+	pNotifyMsg->nNotifyID = (int)nNotifyID;
+	pNotifyMsg->totalFileNum = totalFileNum;
+	pNotifyMsg->currentFileIndex = currentFileIndex;
+	pNotifyMsg->totalSize = totalSize;
+	pNotifyMsg->currentSize = currentSize;
+	pNotifyMsg->isDir = isDir ? 1 : 0;
+	wcsncpy_s(pNotifyMsg->szFileName, _countof(pNotifyMsg->szFileName), archivePath.c_str(), _TRUNCATE);
+	if (!::PostMessage(callback, msg, nNotifyID, (LPARAM)pNotifyMsg)) {
+		delete pNotifyMsg;
+	}
+}
+
 int CUnZip7z::unzip_7z_file(ResourceHandler* resHandler, const std::wstring &mUnPackPath, HWND callback, UINT Msg, UINT nNotifyID, const std::vector<std::wstring>& skipPrefixes)
 {
 	LPCTSTR lpszOutputPath = mUnPackPath.c_str();
@@ -515,36 +539,30 @@ int CUnZip7z::unzip_7z_file(ResourceHandler* resHandler, const std::wstring &mUn
 	size_t outBufferSize = 0;       // it can have any value before first call (if outBuffer = 0)   
 
 	for (unsigned int i = 0; i < db.NumFiles; ++i) {
-		notify_msg_t* pNotifyMsg = new notify_msg_t{};
-		pNotifyMsg->nNotifyID = nNotifyID;
-		pNotifyMsg->totalFileNum = db.NumFiles;
-		pNotifyMsg->currentFileIndex = i;
-		pNotifyMsg->totalSize = totalSize;
-
 		size_t offset = 0;
 		size_t outSizeProcessed = 0;
-		pNotifyMsg->isDir = SzArEx_IsDir(&db, i);
+		unsigned long long currentSize = 0;
+		bool isDir = SzArEx_IsDir(&db, i) != 0;
         size_t fileNameLen = SzArEx_GetFileNameUtf16(&db, i, NULL);
         std::vector<UInt16> fileNameBuffer(fileNameLen == 0 ? 1 : fileNameLen, 0);
         SzArEx_GetFileNameUtf16(&db, i, fileNameBuffer.data());
         std::wstring archivePath(reinterpret_cast<wchar_t*>(fileNameBuffer.data()));
-        wcsncpy_s(pNotifyMsg->szFileName, _countof(pNotifyMsg->szFileName), archivePath.c_str(), _TRUNCATE);
 
         if (ShouldSkipArchivePath(archivePath, skipPrefixes)) {
-            PostMessage(callback, Msg, nNotifyID, (LPARAM)pNotifyMsg);
+            DispatchUnzipProgress(callback, Msg, nNotifyID, db.NumFiles, i, totalSize, currentSize, isDir, archivePath);
             continue;
         }
 
-		if (!pNotifyMsg->isDir) {
+		if (!isDir) {
 			res = SzArEx_Extract(&db, &lookIn.vtbl, i, &blockIndex, &outBuffer, &outBufferSize,
 				&offset, &outSizeProcessed, &allocImp, &allocTempImp);
 			if (res != SZ_OK) {
                 APPLOG(Log::LOG_ERROR)(
                     "\n---unzip_7z_file: SzArEx_Extract error,error code : %d: %s ---\n", res,
-                    pNotifyMsg->szFileName);
+                    WtoS(archivePath).c_str());
 				break;
 			}
-			pNotifyMsg->currentSize += outSizeProcessed;
+			currentSize += outSizeProcessed;
 		}
 
         std::wstring outputPath = NormalizeSeparators(lpszOutputPath);
@@ -556,14 +574,13 @@ int CUnZip7z::unzip_7z_file(ResourceHandler* resHandler, const std::wstring &mUn
 
 		CSzFile outFile;
 		size_t processedSize;
-		if (pNotifyMsg->isDir) {
+		if (isDir) {
             if (!EnsureDirectoryTree(fullPath)) {
                 res = SZ_ERROR_FAIL;
                 APPLOG(Log::LOG_ERROR)("\n---unzip_7z_file: CreateDirectory error, dirname : %s ,last error:%lu---\n", WtoS(fullPath).c_str(), GetLastError());
-                delete pNotifyMsg;
                 break;
             }
-			PostMessage(callback, Msg, nNotifyID, (LPARAM)pNotifyMsg);
+			DispatchUnzipProgress(callback, Msg, nNotifyID, db.NumFiles, i, totalSize, currentSize, isDir, archivePath);
 			continue;
 		}
 		else {
@@ -571,7 +588,6 @@ int CUnZip7z::unzip_7z_file(ResourceHandler* resHandler, const std::wstring &mUn
             if (!parentDirectory.empty() && !EnsureDirectoryTree(parentDirectory)) {
                 res = SZ_ERROR_FAIL;
                 APPLOG(Log::LOG_ERROR)("\n---unzip_7z_file: CreateDirectory error, dirname : %s ,last error:%lu---\n", WtoS(parentDirectory).c_str(), GetLastError());
-                delete pNotifyMsg;
                 break;
             }
 			bool forcedOverwrite = false;
@@ -642,7 +658,7 @@ int CUnZip7z::unzip_7z_file(ResourceHandler* resHandler, const std::wstring &mUn
 		if (SzBitWithVals_Check(&db.Attribs, i))
 			SetFileAttributesW(longFullPath.c_str(), db.Attribs.Vals[i]);
 #endif
-		PostMessage(callback, Msg, nNotifyID, (LPARAM)pNotifyMsg);
+		DispatchUnzipProgress(callback, Msg, nNotifyID, db.NumFiles, i, totalSize, currentSize, isDir, archivePath);
 	}
 
 	IAlloc_Free(&allocImp, outBuffer);

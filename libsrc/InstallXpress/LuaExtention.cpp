@@ -2207,7 +2207,7 @@ public:
     {
         lua_rawgeti(m_vm, LUA_REGISTRYINDEX, m_func);
         if (!call(0, 1)) {
-            return true;  // already logged by call(); a Lua error has never failed the installation
+            return false;  // already logged by call(); a Lua error must fail the installation
         }
         bool explicit_false = lua_isboolean(m_vm, -1) && !lua_toboolean(m_vm, -1);
         lua_pop(m_vm, 1);
