@@ -54,12 +54,19 @@ local _strResourceCN = {
 	SERVICE_CONFIG_FAILED = "Windows 服务 %s 配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
 	WINPY_NEEDS_PYKEELHOST = "当前 WinPy313 缺少 pykeelhost，安装/升级 KeelHost 必须同时升级 WinPy313",
 	MIGRATION_NOTICE_PYHOSTVM = "已迁移脚本仍导入旧版 pyhostvm，请尽快改为 pykeelhost：%s",
+	MIGRATION_NOTICE_PYHOSTVM_SHORT = "%d 个迁移脚本仍导入 pyhostvm(请改为 pykeelhost)",
 	MIGRATION_NOTICE_PYHOSTVM_AND_KEPT = "提示：迁移脚本 %s 仍导入旧版 pyhostvm，已保留兼容模块，请尽快改为 pykeelhost",
+	MIGRATION_NOTICE_PYHOSTVM_AND_KEPT_SHORT = "%d 个迁移脚本仍导入 pyhostvm(已保留兼容，请改为 pykeelhost)",
 	MIGRATION_NOTICE_MISSING_SCRIPT = "迁移配置引用了缺失的 Python 脚本：%s",
+	MIGRATION_NOTICE_MISSING_SCRIPT_SHORT = "%d 个迁移配置引用了缺失脚本",
 	MIGRATION_NOTICE_DISABLED_FRAGMENTS = "已禁用缺少模块的旧配置（.disabled）：%s",
+	MIGRATION_NOTICE_DISABLED_FRAGMENTS_SHORT = "已禁用 %d 个缺模块旧配置(.disabled)",
 	MIGRATION_NOTICE_KEPT_PYHOSTVM = "已保留共享 WinPy313 中的旧版 pyhostvm（%s）",
+	MIGRATION_NOTICE_KEPT_PYHOSTVM_SHORT = "已保留旧版 pyhostvm(%s)",
 	MIGRATION_NOTICE_KEPT_HOSTVM5 = "兼容共存的 HostVM5",
 	MIGRATION_NOTICE_KEPT_SCRIPT = "兼容脚本：%s",
+	MIGRATION_NOTICE_KEPT_SCRIPT_SHORT = "兼容旧脚本",
+	MIGRATION_NOTICE_SEE_DETAILS = "详见悬停提示/日志",
 	RELATIVE_PATH_MIGRATE_FAILED = "迁移老配置失败：%s 的相对路径 %s 依赖原 HostVM 目录基准且无法自动改写，请先修正配置后重试",
 	ICU_FAILED = "无法部署 ICU 运行库: ",
 	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 KeelHost 无法启动。请重启计算机后以管理员身份运行 %s",
@@ -108,12 +115,19 @@ local _strResourceEN = {
 	SERVICE_CONFIG_FAILED = "Windows service %s configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
 	WINPY_NEEDS_PYKEELHOST = "The installed WinPy313 lacks pykeelhost; upgrading KeelHost requires upgrading WinPy313 together",
 	MIGRATION_NOTICE_PYHOSTVM = "Migrated scripts still import legacy pyhostvm (update to pykeelhost): %s",
+	MIGRATION_NOTICE_PYHOSTVM_SHORT = "%d script(s) import pyhostvm (update to pykeelhost)",
 	MIGRATION_NOTICE_PYHOSTVM_AND_KEPT = "Notice: Migrated script(s) %s still import pyhostvm (compatibility kept); please update to pykeelhost",
+	MIGRATION_NOTICE_PYHOSTVM_AND_KEPT_SHORT = "%d script(s) import pyhostvm (compat kept; use pykeelhost)",
 	MIGRATION_NOTICE_MISSING_SCRIPT = "Migrated config references missing Python scripts: %s",
+	MIGRATION_NOTICE_MISSING_SCRIPT_SHORT = "%d missing Python script(s)",
 	MIGRATION_NOTICE_DISABLED_FRAGMENTS = "Disabled legacy config(s) for uninstalled modules (.disabled): %s",
+	MIGRATION_NOTICE_DISABLED_FRAGMENTS_SHORT = "Disabled %d legacy config(s) (.disabled)",
 	MIGRATION_NOTICE_KEPT_PYHOSTVM = "Kept legacy pyhostvm in shared WinPy313 (%s)",
+	MIGRATION_NOTICE_KEPT_PYHOSTVM_SHORT = "Kept legacy pyhostvm (%s)",
 	MIGRATION_NOTICE_KEPT_HOSTVM5 = "coexisting HostVM5 compatibility",
 	MIGRATION_NOTICE_KEPT_SCRIPT = "script: %s",
+	MIGRATION_NOTICE_KEPT_SCRIPT_SHORT = "legacy script",
+	MIGRATION_NOTICE_SEE_DETAILS = "see tooltip/log",
 	RELATIVE_PATH_MIGRATE_FAILED = "Failed to migrate legacy config: %s has relative path %s tied to the old HostVM directory and could not be rewritten automatically",
 	ICU_FAILED = "Failed to deploy the ICU runtime: ",
 	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and KeelHost need %s or newer to start. Restart the computer and run %s as administrator",
@@ -141,6 +155,8 @@ local LEGACY_HOSTVM_SERVICE = "HostVM"
 local PYKEELHOST_MARKER = "WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py"
 local PYHOSTVM_DIR = "WinPy313\\python\\Lib\\site-packages\\pyhostvm"
 _migrationNotices = {}
+local _disabledFragmentNames = {}
+local _missingPyScripts = {}
 local _pyhostvmMigratedScripts = {}
 local _keptPyHostVMInfo = nil
 local _pendingPlan = nil
@@ -2398,6 +2414,16 @@ function MigratePyScriptsForXml(xmlPath, isFragment)
                 end
             end
             if #missingScripts > 0 then
+                for _, ms in ipairs(missingScripts) do
+                    local low = ms:lower()
+                    local dup = false
+                    for _, existing in ipairs(_missingPyScripts) do
+                        if existing:lower() == low then dup = true break end
+                    end
+                    if not dup then
+                        table.insert(_missingPyScripts, ms)
+                    end
+                end
                 AddMigrationNotice(string.format(_strResource.MIGRATION_NOTICE_MISSING_SCRIPT,
                                                  table.concat(missingScripts, ", ")))
             end
@@ -2546,48 +2572,341 @@ function InstallHostConfig()
     return true
 end
 
--- Strips a leading UTF-8 BOM and XML comments so commented-out tags never match.
-local function StripXmlCommentsAndBom(xml)
-    if type(xml) ~= "string" then return "" end
-    local text = xml:gsub("^\239\187\191", "")
-    return (text:gsub("<!%-%-.-%-%->", " "))
+-- Encodes a Unicode code point as UTF-8 bytes without requiring Lua 5.3's utf8 library.
+local function EncodeUtf8Codepoint(cp)
+    if type(cp) ~= "number" or cp < 1 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) then
+        return nil
+    end
+    if cp < 0x80 then
+        return string.char(cp)
+    elseif cp < 0x800 then
+        return string.char(0xC0 + math.floor(cp / 0x40),
+                           0x80 + (cp % 0x40))
+    elseif cp < 0x10000 then
+        return string.char(0xE0 + math.floor(cp / 0x1000),
+                           0x80 + (math.floor(cp / 0x40) % 0x40),
+                           0x80 + (cp % 0x40))
+    else
+        return string.char(0xF0 + math.floor(cp / 0x40000),
+                           0x80 + (math.floor(cp / 0x1000) % 0x40),
+                           0x80 + (math.floor(cp / 0x40) % 0x40),
+                           0x80 + (cp % 0x40))
+    end
 end
 
-local function ExtractXmlAttr(attrs, attrName)
-    if type(attrs) ~= "string" then return nil end
-    local val = attrs:match('%f[%w_]' .. attrName .. '%s*=%s*"([^"]*)"')
-    if val == nil then
-        val = attrs:match("%f[%w_]" .. attrName .. "%s*=%s*'([^']*)'")
+-- Decodes XML predefined entities and numeric character references in a single pass so
+-- double-encoded sequences such as "&amp;gt;" decode to "&gt;" rather than ">".
+local XML_NAMED_ENTITIES = {
+    amp = "&",
+    lt = "<",
+    gt = ">",
+    quot = '"',
+    apos = "'",
+}
+
+local function DecodeXmlEntities(raw)
+    if type(raw) ~= "string" or not raw:find("&", 1, true) then
+        return raw
     end
-    return val
+    return (raw:gsub("&([^;&%s]+);", function(entity)
+        local named = XML_NAMED_ENTITIES[entity]
+        if named ~= nil then
+            return named
+        end
+        local hex = entity:match("^#[xX](%x+)$")
+        if hex then
+            return EncodeUtf8Codepoint(tonumber(hex, 16)) or ("&" .. entity .. ";")
+        end
+        local dec = entity:match("^#(%d+)$")
+        if dec then
+            return EncodeUtf8Codepoint(tonumber(dec, 10)) or ("&" .. entity .. ";")
+        end
+        return "&" .. entity .. ";"
+    end))
+end
+
+local function IsXmlSpaceByte(b)
+    return b == 32 or b == 9 or b == 10 or b == 13
+end
+
+local function IsXmlNameStartByte(b)
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 58 or b >= 128
+end
+
+local function IsXmlNameCharByte(b)
+    return IsXmlNameStartByte(b) or (b >= 48 and b <= 57) or b == 45 or b == 46
+end
+
+-- Character-by-character lexical XML element scanner. Strips an optional leading UTF-8 BOM, skips
+-- comments (<!-- ... -->), CDATA (<![CDATA[ ... ]]>), processing instructions (<? ... ?>), and
+-- declarations (<!DOCTYPE ...>), tracks element nesting depth and matching close tags, and parses
+-- single- and double-quoted attribute values without truncating at '>' inside quotes or matching
+-- substrings inside another attribute's value.
+-- Returns (elements, nil) where each entry is {tag = name, depth = 0-based, attrs = {k = v}},
+-- or (nil, errorReason) on malformed XML.
+function ParseXmlElements(xml)
+    if type(xml) ~= "string" then
+        return nil, "xml input is not a string"
+    end
+    local text = xml:gsub("^\239\187\191", "")
+    local n = #text
+    local i = 1
+    local stack = {}
+    local elements = {}
+    local sawRoot = false
+
+    local function skipSpaces()
+        local skipped = false
+        while i <= n and IsXmlSpaceByte(text:byte(i)) do
+            skipped = true
+            i = i + 1
+        end
+        return skipped
+    end
+
+    local function readName()
+        if i > n or not IsXmlNameStartByte(text:byte(i)) then
+            return nil
+        end
+        local startPos = i
+        i = i + 1
+        while i <= n and IsXmlNameCharByte(text:byte(i)) do
+            i = i + 1
+        end
+        return text:sub(startPos, i - 1)
+    end
+
+    while i <= n do
+        local lt = text:find("<", i, true)
+        if not lt then
+            break
+        end
+        i = lt
+        if text:sub(i, i + 3) == "<!--" then
+            local closePos = text:find("-->", i + 4, true)
+            if not closePos then
+                return nil, "unterminated XML comment"
+            end
+            i = closePos + 3
+        elseif text:sub(i, i + 8) == "<![CDATA[" then
+            local closePos = text:find("]]>", i + 9, true)
+            if not closePos then
+                return nil, "unterminated CDATA section"
+            end
+            i = closePos + 3
+        elseif text:sub(i, i + 1) == "<?" then
+            local closePos = text:find("?>", i + 2, true)
+            if not closePos then
+                return nil, "unterminated processing instruction"
+            end
+            i = closePos + 2
+        elseif text:sub(i, i + 1) == "<!" then
+            -- Skip declaration such as <!DOCTYPE ... [ ... ]> respecting quotes and brackets.
+            i = i + 2
+            local bracketDepth = 0
+            local quote = nil
+            local closed = false
+            while i <= n do
+                local ch = text:sub(i, i)
+                if quote then
+                    if ch == quote then quote = nil end
+                elseif ch == '"' or ch == "'" then
+                    quote = ch
+                elseif ch == "[" then
+                    bracketDepth = bracketDepth + 1
+                elseif ch == "]" and bracketDepth > 0 then
+                    bracketDepth = bracketDepth - 1
+                elseif ch == ">" and bracketDepth == 0 then
+                    i = i + 1
+                    closed = true
+                    break
+                end
+                i = i + 1
+            end
+            if not closed then
+                return nil, "unterminated XML declaration"
+            end
+        elseif text:sub(i, i + 1) == "</" then
+            i = i + 2
+            local closeTag = readName()
+            if not closeTag then
+                return nil, "invalid closing tag name"
+            end
+            skipSpaces()
+            if i > n or text:sub(i, i) ~= ">" then
+                return nil, "unterminated closing tag </" .. closeTag .. ">"
+            end
+            i = i + 1
+            local openTag = table.remove(stack)
+            if openTag ~= closeTag then
+                return nil, "mismatched closing tag </" .. closeTag .. "> (expected </" .. tostring(openTag) .. ">)"
+            end
+        else
+            i = i + 1
+            local tagName = readName()
+            if not tagName then
+                return nil, "invalid opening tag name"
+            end
+            local attrs = {}
+            local selfClosing = false
+            local closed = false
+            while i <= n do
+                local hadSpace = skipSpaces()
+                if i > n then
+                    break
+                end
+                local ch = text:sub(i, i)
+                if ch == ">" then
+                    i = i + 1
+                    closed = true
+                    break
+                elseif ch == "/" and text:sub(i, i + 1) == "/>" then
+                    i = i + 2
+                    selfClosing = true
+                    closed = true
+                    break
+                end
+                if not hadSpace then
+                    return nil, "missing whitespace before attribute in <" .. tagName .. ">"
+                end
+                local attrName = readName()
+                if not attrName then
+                    return nil, "invalid attribute name in <" .. tagName .. ">"
+                end
+                skipSpaces()
+                if i > n or text:sub(i, i) ~= "=" then
+                    return nil, "expected '=' after attribute " .. attrName .. " in <" .. tagName .. ">"
+                end
+                i = i + 1
+                skipSpaces()
+                if i > n then
+                    return nil, "unterminated attribute value for " .. attrName .. " in <" .. tagName .. ">"
+                end
+                local quote = text:sub(i, i)
+                if quote ~= '"' and quote ~= "'" then
+                    return nil, "unquoted attribute value for " .. attrName .. " in <" .. tagName .. ">"
+                end
+                i = i + 1
+                local valStart = i
+                local foundQuote = false
+                while i <= n do
+                    local vc = text:sub(i, i)
+                    if vc == quote then
+                        foundQuote = true
+                        break
+                    elseif vc == "<" then
+                        return nil, "illegal '<' inside attribute " .. attrName .. " in <" .. tagName .. ">"
+                    end
+                    i = i + 1
+                end
+                if not foundQuote then
+                    return nil, "unterminated quoted attribute " .. attrName .. " in <" .. tagName .. ">"
+                end
+                if attrs[attrName] ~= nil then
+                    return nil, "duplicate attribute " .. attrName .. " in <" .. tagName .. ">"
+                end
+                attrs[attrName] = DecodeXmlEntities(text:sub(valStart, i - 1))
+                i = i + 1
+            end
+            if not closed then
+                return nil, "unterminated start tag <" .. tagName .. ">"
+            end
+            local depth = #stack
+            if depth == 0 then
+                if sawRoot then
+                    return nil, "multiple root elements"
+                end
+                sawRoot = true
+            end
+            table.insert(elements, {tag = tagName, depth = depth, attrs = attrs})
+            if not selfClosing then
+                table.insert(stack, tagName)
+            end
+        end
+    end
+
+    if #stack > 0 then
+        return nil, "unclosed element <" .. stack[#stack] .. ">"
+    end
+    if not sawRoot then
+        return nil, "missing root element"
+    end
+    return elements, nil
+end
+
+-- Parses a KeelHost module.xml manifest: root <module name="..."> with direct child
+-- <vmtype name="..."/> declarations (matching hostvm/module_registry.cpp).
+-- Returns ({name = string, vmtypes = {string, ...}}, nil) or (nil, errorReason).
+function ParseModuleManifest(xml)
+    local elements, err = ParseXmlElements(xml)
+    if not elements then
+        return nil, err
+    end
+    local root = elements[1]
+    if not root or root.tag ~= "module" then
+        return nil, "root element is <" .. tostring(root and root.tag) .. ">, not <module>"
+    end
+    local modName = root.attrs.name
+    if type(modName) ~= "string" or modName == "" then
+        return nil, "<module> has no name"
+    end
+    local vmtypes, seen = {}, {}
+    for idx = 2, #elements do
+        local el = elements[idx]
+        if el.depth == 1 and el.tag == "vmtype" then
+            local vt = el.attrs.name
+            if type(vt) == "string" and vt ~= "" and not seen[vt] then
+                seen[vt] = true
+                table.insert(vmtypes, vt)
+            end
+        end
+    end
+    return {name = modName, vmtypes = vmtypes}, nil
 end
 
 -- Extracts all active <vmtype name="..." /> names from a KeelHost module.xml manifest.
 function ExtractModuleManifestVmTypes(xml)
+    local elements = ParseXmlElements(xml)
+    if not elements or not elements[1] or elements[1].tag ~= "module" then
+        return {}
+    end
     local out, seen = {}, {}
-    local clean = StripXmlCommentsAndBom(xml)
-    for attrs in clean:gmatch("<vmtype%s([^>]-)>") do
-        local name = ExtractXmlAttr(attrs, "name")
-        if name and name ~= "" and not seen[name] then
-            seen[name] = true
-            table.insert(out, name)
+    for idx = 2, #elements do
+        local el = elements[idx]
+        if el.depth == 1 and el.tag == "vmtype" then
+            local name = el.attrs.name
+            if type(name) == "string" and name ~= "" and not seen[name] then
+                seen[name] = true
+                table.insert(out, name)
+            end
         end
     end
     return out
 end
 
--- Extracts all active <subvm_info ... vmtype="..." ...> values from a fragment XML.
+-- Extracts all active direct-child <subvm_info ... vmtype="..." ...> values from a fragment XML
+-- (or main config XML). Returns (vmtypesList, nil) on valid XML, or (nil, errorReason) on malformed XML.
 function ExtractFragmentVmTypes(xml)
+    local elements, err = ParseXmlElements(xml)
+    if not elements then
+        return nil, err
+    end
+    local root = elements[1]
+    if not root or (root.tag ~= "hostvm_fragment" and root.tag ~= "hostvm_server" and root.tag ~= "hostvm") then
+        return nil, "unexpected root element <" .. tostring(root and root.tag) .. ">"
+    end
     local out, seen = {}, {}
-    local clean = StripXmlCommentsAndBom(xml)
-    for attrs in clean:gmatch("<subvm_info%s([^>]-)>") do
-        local vt = ExtractXmlAttr(attrs, "vmtype")
-        if vt and vt ~= "" and not seen[vt] then
-            seen[vt] = true
-            table.insert(out, vt)
+    for idx = 2, #elements do
+        local el = elements[idx]
+        if el.depth == 1 and el.tag == "subvm_info" then
+            local vt = el.attrs.vmtype
+            if type(vt) == "string" and vt ~= "" and not seen[vt] then
+                seen[vt] = true
+                table.insert(out, vt)
+            end
         end
     end
-    return out
+    return out, nil
 end
 
 local function ResolveUnderHostDir(hostDir, rawPath)
@@ -2601,75 +2920,452 @@ local function ResolveUnderHostDir(hostDir, rawPath)
     return CollapsePath(p)
 end
 
--- Scans installed KeelHost module manifests (KeelHost\modules\*\module.xml, plus any custom
--- module_dir or <module_info path="..."> declared in KeelHost\keelhost.xml) and built-in "lua".
--- Returns (vmtypesSet, hasModuleManifests). When hasModuleManifests is false (e.g. modules\ was
--- not present or could not be scanned), callers fail safe and avoid disabling fragments.
-function CollectInstalledHostVmTypes(keelhostDir)
-    local vmtypes = {lua = true}
-    local hasManifests = false
-    if not installx.FileReadText then
-        return vmtypes, false
+-- Expands Windows %VAR% references via os.getenv. Returns (expanded, true) when every %VAR%
+-- expanded cleanly, or (raw, false, unexpandedVarName) when any placeholder cannot be resolved.
+local function ExpandWindowsEnvVars(raw)
+    if type(raw) ~= "string" or not raw:find("%", 1, true) then
+        return raw, true
     end
-    local function scanManifest(manifestPath)
-        if not manifestPath or not installx.FilePathExists(manifestPath) then return end
-        local xml = installx.FileReadText(manifestPath)
-        if type(xml) ~= "string" then return end
-        hasManifests = true
-        for _, vt in ipairs(ExtractModuleManifestVmTypes(xml)) do
-            vmtypes[vt] = true
+    local missingVar = nil
+    local expanded = raw:gsub("%%([^%%]+)%%", function(varName)
+        local val = os and os.getenv and os.getenv(varName) or nil
+        if val == nil then
+            if not missingVar then missingVar = varName end
+            return "%" .. varName .. "%"
         end
+        return val
+    end)
+    if missingVar then
+        return expanded, false, missingVar
     end
-    local function scanModulesRoot(dir)
-        if not dir or not installx.FilePathListDirs or not installx.FilePathExists(dir) then return end
-        local subdirs = installx.FilePathListDirs(dir)
-        if type(subdirs) ~= "table" then return end
-        table.sort(subdirs)
-        for _, sub in ipairs(subdirs) do
-            scanManifest(dir .. "\\" .. sub .. "\\module.xml")
+    return expanded, true
+end
+
+-- Tokenizes a Windows command line (following CommandLineToArgvW quote and backslash rules).
+-- Returns (argv, nil) or (nil, errorReason) on an unterminated quote.
+local function SplitWindowsCommandLine(cmdLine)
+    if type(cmdLine) ~= "string" then
+        return nil, "command line is not a string"
+    end
+    local args = {}
+    local i, n = 1, #cmdLine
+    while i <= n do
+        while i <= n and (cmdLine:sub(i, i) == " " or cmdLine:sub(i, i) == "\t") do
+            i = i + 1
         end
-    end
-
-    scanModulesRoot(keelhostDir .. "\\modules")
-
-    local siteConfig = keelhostDir .. "\\keelhost.xml"
-    if installx.FilePathExists(siteConfig) then
-        if installx.HostVMInfoAttribute then
-            local customDir = installx.HostVMInfoAttribute(siteConfig, "module_dir")
-            local resolved = ResolveUnderHostDir(keelhostDir, customDir)
-            if resolved then
-                scanModulesRoot(resolved)
+        if i > n then break end
+        local buf = {}
+        local inQuote = false
+        while i <= n do
+            local ch = cmdLine:sub(i, i)
+            if not inQuote and (ch == " " or ch == "\t") then
+                break
+            elseif ch == "\\" then
+                local bsCount = 0
+                while i <= n and cmdLine:sub(i, i) == "\\" do
+                    bsCount = bsCount + 1
+                    i = i + 1
+                end
+                if i <= n and cmdLine:sub(i, i) == '"' then
+                    if bsCount >= 2 then
+                        table.insert(buf, string.rep("\\", math.floor(bsCount / 2)))
+                    end
+                    if bsCount % 2 == 1 then
+                        table.insert(buf, '"')
+                    else
+                        inQuote = not inQuote
+                    end
+                    i = i + 1
+                else
+                    table.insert(buf, string.rep("\\", bsCount))
+                end
+            elseif ch == '"' then
+                if inQuote and i < n and cmdLine:sub(i + 1, i + 1) == '"' then
+                    table.insert(buf, '"')
+                    i = i + 2
+                else
+                    inQuote = not inQuote
+                    i = i + 1
+                end
+            else
+                table.insert(buf, ch)
+                i = i + 1
             end
         end
-        local siteXml = installx.FileReadText(siteConfig)
-        if type(siteXml) == "string" then
-            local clean = StripXmlCommentsAndBom(siteXml)
-            for attrs in clean:gmatch("<module_info%s([^>]-)>") do
-                local enable = ExtractXmlAttr(attrs, "enable")
-                local modPath = ExtractXmlAttr(attrs, "path")
-                if enable ~= "0" and modPath and modPath ~= "" then
-                    local resolved = ResolveUnderHostDir(keelhostDir, modPath)
-                    if resolved then
-                        scanManifest(resolved .. "\\module.xml")
+        if inQuote then
+            return nil, "unterminated quote in command line"
+        end
+        table.insert(args, table.concat(buf))
+    end
+    return args, nil
+end
+
+-- Extracts --module-dir arguments from a Windows service ImagePath in the exact prepend order
+-- used by KeelHost hostvm/hostvm_service.cpp (takeModuleDirArguments): each subsequent
+-- `--module-dir <dir>` or `--module-dir=<dir>` is placed in front of earlier ones.
+-- Returns (dirsList, nil) or (nil, errorReason).
+local function ExtractServiceModuleDirs(imagePath)
+    if type(imagePath) ~= "string" or imagePath:match("^%s*$") then
+        return nil, "empty service ImagePath"
+    end
+    local trimmed = imagePath:match("^%s*(.-)%s*$")
+    local argTokens, err
+    local startIndex = 2
+    if trimmed:sub(1, 1) == '"' then
+        argTokens, err = SplitWindowsCommandLine(trimmed)
+        if not argTokens then return nil, err end
+    else
+        local exe, rest = trimmed:match("^(.-%.[eE][xX][eE])(%s+.*)$")
+        if exe and rest then
+            argTokens, err = SplitWindowsCommandLine(rest)
+            if not argTokens then return nil, err end
+            startIndex = 1
+        else
+            argTokens, err = SplitWindowsCommandLine(trimmed)
+            if not argTokens then return nil, err end
+        end
+    end
+
+    local dirs = {}
+    local idx = startIndex
+    while idx <= #argTokens do
+        local tok = argTokens[idx]
+        if tok == "--module-dir" then
+            if idx + 1 > #argTokens then
+                return nil, "dangling --module-dir without value in service ImagePath"
+            end
+            local rawDir = argTokens[idx + 1]
+            if rawDir ~= "" then
+                table.insert(dirs, 1, rawDir)
+            end
+            idx = idx + 2
+        elseif tok:sub(1, 13) == "--module-dir=" then
+            local rawDir = tok:sub(14)
+            if rawDir ~= "" then
+                table.insert(dirs, 1, rawDir)
+            end
+            idx = idx + 1
+        else
+            idx = idx + 1
+        end
+    end
+    return dirs, nil
+end
+
+local function AppendPathEntries(out, rawList)
+    if type(rawList) ~= "string" or rawList == "" then return end
+    for entry in (rawList .. ";"):gmatch("([^;]*);") do
+        local cleaned = entry:match("^%s*(.-)%s*$")
+        if cleaned ~= "" then
+            table.insert(out, cleaned)
+        end
+    end
+end
+
+-- Scans installed KeelHost modules following hostvm/hostvm_service.cpp (takeModuleDirArguments +
+-- loadModuleRegistry) and hostvm/module_registry.cpp (moduleSearchPath + applyOverrides + scan):
+--   1. Built-in "lua" module.
+--   2. <module_info name="..." enable="..." path="..."/> overrides from KeelHost\keelhost.xml in
+--      document order (enable="0" disables the module and removes any built-in/pinned vmtypes;
+--      path="..." pins the module identity so lower-priority copies of the same module name cannot
+--      leak older vmtypes).
+--   3. Module search directories in exact KeelHost precedence:
+--        service ImagePath --module-dir -> KEELHOST_MODULE_PATH (system registry & process env) ->
+--        <hostvm_info module_dir="..."> -> KeelHost\modules.
+-- Returns (vmtypesSet, scanComplete, scanStatus, scanErrors):
+--   - scanStatus == "complete" (scanComplete == true) ONLY when every configured search scope,
+--     keelhost.xml (if present), directory listing, and module.xml read/parse succeeded with zero
+--     errors AND at least one module manifest was inspected.
+--   - scanStatus == "partial_failure" (scanComplete == false) when any service ImagePath, env var,
+--     custom search directory, directory enumeration, or manifest read/parse failed.
+--   - scanStatus == "unavailable" (scanComplete == false) when no manifests exist or APIs lack support.
+-- Callers fail safe and keep fragments untouched whenever scanComplete is false.
+function CollectInstalledHostVmTypes(keelhostDir)
+    local modules = {
+        lua = {name = "lua", builtin = true, vmtypes = {"lua"}},
+    }
+    local vmtypeProvider = {lua = "lua"}
+    local disabled = {}
+    local pinned = {}
+    local blocked = {}
+    local scanErrors = {}
+    local manifestsSeen = 0
+
+    local function recordError(msg)
+        table.insert(scanErrors, msg)
+    end
+
+    if not installx.FileReadText or not installx.FilePathListDirs then
+        return {lua = true}, false, "unavailable", scanErrors
+    end
+
+    local function registerPlugin(manifest, expectedName, sourceDir)
+        local modName = manifest.name
+        if expectedName ~= nil and expectedName ~= "" then
+            if modName ~= expectedName then
+                blocked[expectedName] = true
+                installx.LogPrint("WARNING: <module_info name=\"" .. expectedName .. "\"> in "
+                                  .. sourceDir .. " holds module " .. modName .. "; module left out")
+                return false
+            end
+        else
+            if disabled[modName] or pinned[modName] or blocked[modName] then
+                return false
+            end
+        end
+
+        local existing = modules[modName]
+        if existing and not existing.builtin then
+            return false
+        end
+        for _, vt in ipairs(manifest.vmtypes) do
+            local owner = vmtypeProvider[vt]
+            if owner ~= nil and owner ~= modName then
+                return false
+            end
+        end
+        if existing and existing.builtin then
+            for _, vt in ipairs(existing.vmtypes) do
+                vmtypeProvider[vt] = nil
+            end
+            modules[modName] = nil
+        end
+        modules[modName] = {name = modName, builtin = false, vmtypes = manifest.vmtypes, dir = sourceDir}
+        for _, vt in ipairs(manifest.vmtypes) do
+            vmtypeProvider[vt] = modName
+        end
+        return true
+    end
+
+    -- Step 1: Parse KeelHost\keelhost.xml (when present) for <hostvm_info module_dir> and
+    -- <module_info> overrides, and apply overrides before directory scanning.
+    local siteConfig = keelhostDir .. "\\keelhost.xml"
+    local configModuleDir = nil
+    local moduleOverrides = {}
+    if installx.FilePathExists(siteConfig) then
+        local siteXml, readErr = installx.FileReadText(siteConfig)
+        if type(siteXml) ~= "string" then
+            recordError("cannot read " .. siteConfig .. " (error " .. tostring(readErr) .. ")")
+        else
+            local elements, parseErr = ParseXmlElements(siteXml)
+            if not elements then
+                recordError("cannot parse " .. siteConfig .. ": " .. tostring(parseErr))
+            else
+                local root = elements[1]
+                if not root or (root.tag ~= "hostvm_server" and root.tag ~= "hostvm") then
+                    recordError("unexpected root element in " .. siteConfig .. ": <" .. tostring(root and root.tag) .. ">")
+                else
+                    for idx = 2, #elements do
+                        local el = elements[idx]
+                        if el.depth == 1 then
+                            if el.tag == "hostvm_info" and configModuleDir == nil then
+                                local md = el.attrs.module_dir
+                                if type(md) == "string" and md ~= "" then
+                                    configModuleDir = md
+                                end
+                            elseif el.tag == "module_info" then
+                                table.insert(moduleOverrides, {
+                                    name = el.attrs.name,
+                                    enable = el.attrs.enable,
+                                    path = el.attrs.path,
+                                })
+                            end
+                        end
                     end
                 end
             end
         end
     end
-    return vmtypes, hasManifests
+
+    for _, ov in ipairs(moduleOverrides) do
+        local name = ov.name
+        if type(name) == "string" and name ~= "" then
+            local enableVal = ov.enable
+            local isDisabled = (enableVal ~= nil and enableVal ~= "" and tonumber(enableVal) == 0)
+            if isDisabled then
+                local existing = modules[name]
+                if existing then
+                    for _, vt in ipairs(existing.vmtypes) do
+                        vmtypeProvider[vt] = nil
+                    end
+                    modules[name] = nil
+                end
+                pinned[name] = nil
+                blocked[name] = nil
+                disabled[name] = true
+            elseif not disabled[name] and type(ov.path) == "string" and ov.path ~= "" then
+                local expanded, expOk, missingVar = ExpandWindowsEnvVars(ov.path)
+                if not expOk then
+                    recordError("unexpanded env %" .. tostring(missingVar) .. "% in <module_info name=\""
+                                .. name .. "\" path=\"" .. ov.path .. "\">")
+                else
+                    local resolved = ResolveUnderHostDir(keelhostDir, expanded)
+                    if not resolved then
+                        recordError("unresolvable <module_info path=\"" .. ov.path .. "\"> for module " .. name)
+                    else
+                        local manifestPath = resolved .. "\\module.xml"
+                        if not installx.FilePathExists(manifestPath) then
+                            recordError("missing pinned manifest " .. manifestPath .. " for module " .. name)
+                        else
+                            local xml, readErr = installx.FileReadText(manifestPath)
+                            if type(xml) ~= "string" then
+                                recordError("cannot read pinned manifest " .. manifestPath .. " (error " .. tostring(readErr) .. ")")
+                            else
+                                local manifest, parseErr = ParseModuleManifest(xml)
+                                if not manifest then
+                                    recordError("cannot parse pinned manifest " .. manifestPath .. ": " .. tostring(parseErr))
+                                else
+                                    manifestsSeen = manifestsSeen + 1
+                                    if registerPlugin(manifest, name, resolved) then
+                                        pinned[name] = true
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- Step 2: Assemble module search path in exact KeelHost precedence:
+    --   service ImagePath --module-dir -> KEELHOST_MODULE_PATH -> <hostvm_info module_dir> -> KeelHost\modules
+    local rawSearchDirs = {}
+    if installx.RegGetValue and HRootKey then
+        local svcName = _hostServiceName or ActiveHostServiceName()
+        if ServiceExists(svcName) then
+            local svcKey = "SYSTEM\\CurrentControlSet\\Services\\" .. svcName
+            local imagePath = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, svcKey, "ImagePath")
+            if type(imagePath) ~= "string" or imagePath:match("^%s*$") then
+                recordError("cannot read ImagePath for service " .. svcName)
+            else
+                local svcDirs, parseErr = ExtractServiceModuleDirs(imagePath)
+                if not svcDirs then
+                    recordError("cannot parse --module-dir from service " .. svcName .. " ImagePath: " .. tostring(parseErr))
+                else
+                    for _, entry in ipairs(svcDirs) do
+                        AppendPathEntries(rawSearchDirs, entry)
+                    end
+                end
+            end
+        end
+
+        local sysEnvPath = installx.RegGetValue(
+            HRootKey.HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
+            "KEELHOST_MODULE_PATH")
+        if type(sysEnvPath) == "string" and sysEnvPath ~= "" then
+            AppendPathEntries(rawSearchDirs, sysEnvPath)
+        end
+    end
+    local procEnvPath = os and os.getenv and os.getenv("KEELHOST_MODULE_PATH") or nil
+    if type(procEnvPath) == "string" and procEnvPath ~= "" then
+        AppendPathEntries(rawSearchDirs, procEnvPath)
+    end
+    if type(configModuleDir) == "string" and configModuleDir ~= "" then
+        table.insert(rawSearchDirs, configModuleDir)
+    end
+
+    local orderedDirs = {}
+    local seenDirs = {}
+    local function addSearchDir(rawEntry, explicit)
+        local expanded, expOk, missingVar = ExpandWindowsEnvVars(rawEntry)
+        if not expOk then
+            recordError("unexpanded env %" .. tostring(missingVar) .. "% in module search path: " .. rawEntry)
+            return
+        end
+        local expandedParts = {}
+        AppendPathEntries(expandedParts, expanded)
+        if #expandedParts == 0 then
+            return
+        end
+        for _, part in ipairs(expandedParts) do
+            local resolved = ResolveUnderHostDir(keelhostDir, part)
+            if not resolved then
+                recordError("unresolvable module search path: " .. part)
+            else
+                local key = resolved:lower()
+                if not seenDirs[key] then
+                    seenDirs[key] = true
+                    table.insert(orderedDirs, {path = resolved, explicit = explicit})
+                end
+            end
+        end
+    end
+
+    for _, rawEntry in ipairs(rawSearchDirs) do
+        addSearchDir(rawEntry, true)
+    end
+    addSearchDir(keelhostDir .. "\\modules", false)
+
+    -- Step 3: Scan every directory in precedence order; any directory access/enumeration error or
+    -- manifest read/parse error marks the scan incomplete so callers fail safe.
+    for _, entry in ipairs(orderedDirs) do
+        local dir = entry.path
+        if not installx.FilePathExists(dir) then
+            if entry.explicit then
+                recordError("inaccessible module search directory: " .. dir)
+            end
+        else
+            local subdirs, listErr = installx.FilePathListDirs(dir)
+            if type(subdirs) ~= "table" then
+                recordError("cannot enumerate module directory " .. dir .. " (error " .. tostring(listErr) .. ")")
+            else
+                table.sort(subdirs)
+                for _, sub in ipairs(subdirs) do
+                    local subDir = dir .. "\\" .. sub
+                    local manifestPath = subDir .. "\\module.xml"
+                    if installx.FilePathExists(manifestPath) then
+                        local xml, readErr = installx.FileReadText(manifestPath)
+                        if type(xml) ~= "string" then
+                            recordError("cannot read module manifest " .. manifestPath .. " (error " .. tostring(readErr) .. ")")
+                        else
+                            local manifest, parseErr = ParseModuleManifest(xml)
+                            if not manifest then
+                                recordError("cannot parse module manifest " .. manifestPath .. ": " .. tostring(parseErr))
+                            else
+                                manifestsSeen = manifestsSeen + 1
+                                registerPlugin(manifest, nil, subDir)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local vmtypes = {}
+    for vt in pairs(vmtypeProvider) do
+        vmtypes[vt] = true
+    end
+    if #scanErrors > 0 then
+        return vmtypes, false, "partial_failure", scanErrors
+    end
+    if manifestsSeen == 0 then
+        return vmtypes, false, "unavailable", scanErrors
+    end
+    return vmtypes, true, "complete", scanErrors
 end
 
 -- Returns an ordered list of vmtypes declared in `xmlPath` that are absent from `installedVmTypes`.
-local function FindMissingFragmentVmTypes(xmlPath, installedVmTypes, hasManifests)
-    if not hasManifests or not installx.FileReadText then
+local function FindMissingFragmentVmTypes(xmlPath, installedVmTypes, scanComplete)
+    if not scanComplete or not installx.FileReadText then
         return {}
     end
-    local xml = installx.FileReadText(xmlPath)
+    local xml, readErr = installx.FileReadText(xmlPath)
     if type(xml) ~= "string" then
+        installx.LogPrint("WARNING: cannot read fragment " .. xmlPath .. " (error " .. tostring(readErr)
+                          .. "); leaving fragment untouched")
+        return {}
+    end
+    local declared, parseErr = ExtractFragmentVmTypes(xml)
+    if declared == nil then
+        installx.LogPrint("WARNING: cannot parse fragment " .. xmlPath .. ": " .. tostring(parseErr)
+                          .. "; leaving fragment untouched")
         return {}
     end
     local missing = {}
-    for _, vt in ipairs(ExtractFragmentVmTypes(xml)) do
+    for _, vt in ipairs(declared) do
         if not installedVmTypes[vt] then
             table.insert(missing, vt)
         end
@@ -2795,13 +3491,28 @@ function InstallHostFragments()
         return failed(legacyPending)
     end
 
-    local installedVmTypes, hasModuleManifests = CollectInstalledHostVmTypes(keelhostDir)
+    local installedVmTypes, hasModuleManifests, scanStatus, scanErrors = CollectInstalledHostVmTypes(keelhostDir)
+    if not hasModuleManifests and scanErrors and #scanErrors > 0 then
+        installx.LogPrint("WARNING: KeelHost module scan incomplete (" .. tostring(scanStatus)
+                          .. "); keeping existing/migrated fragments untouched to avoid disabling working extensions. Details: "
+                          .. table.concat(scanErrors, "; "))
+    end
     local disabledNames = {}
+    local noticeEmitted = false
     local function emitDisabledNotice()
+        if noticeEmitted then return end
+        noticeEmitted = true
         if #disabledNames > 0 then
+            for _, name in ipairs(disabledNames) do
+                RecordUniqueName(_disabledFragmentNames, name)
+            end
             AddMigrationNotice(string.format(_strResource.MIGRATION_NOTICE_DISABLED_FRAGMENTS,
                                              table.concat(disabledNames, ", ")))
         end
+    end
+    local function finishSuccess()
+        emitDisabledNotice()
+        return true
     end
 
     -- Migrate and back up any stray KeelHost\hostvm.d\ (KeelHost.exe refuses to start with it).
@@ -2838,13 +3549,16 @@ function InstallHostFragments()
             local legacyFragmentNames = {}
             for _, legacyDir in ipairs({_dirCompany .. "\\HostVM\\keelhost.d", _dirCompany .. "\\HostVM\\hostvm.d"}) do
                 if installx.FilePathExists(legacyDir) then
-                    local srcFiles = installx.FilePathListFiles(legacyDir)
+                    local srcFiles, listErr = installx.FilePathListFiles(legacyDir)
                     if type(srcFiles) == "table" then
                         for _, lname in ipairs(srcFiles) do
                             if lname:lower():match("%.xml$") then
                                 legacyFragmentNames[lname:lower()] = true
                             end
                         end
+                    else
+                        installx.LogPrint("WARNING: cannot enumerate legacy fragments in " .. legacyDir
+                                          .. " (error " .. tostring(listErr) .. "); preserving existing fragments")
                     end
                 end
             end
@@ -2872,8 +3586,7 @@ function InstallHostFragments()
                 end
             end
         end
-        emitDisabledNotice()
-        return true
+        return finishSuccess()
     end
 
     -- Collect legacy fragments to migrate (HostVM\keelhost.d\ wins over HostVM\hostvm.d\).
@@ -2952,11 +3665,10 @@ function InstallHostFragments()
         if not installx.FilePathDelete(migrationPending) then
             return failed(migrationPending)
         end
-        emitDisabledNotice()
         if #legacySources > 0 or hasExistingXml then
             installx.LogPrint("Completed legacy fragment migration into " .. directory .. " (" .. migrated
                               .. " copied, " .. disabled .. " disabled)")
-            return true
+            return finishSuccess()
         end
     end
 
@@ -2991,7 +3703,7 @@ function InstallHostFragments()
         end
     end
     if templateCount == 0 then return failed(directory) end
-    if #selected == 0 then return true end
+    if #selected == 0 then return finishSuccess() end
     if not installx.FilePathCreateDirectory(pending) then return failed(pending) end
     local created = {}
     for _, name in ipairs(selected) do
@@ -3028,7 +3740,7 @@ function InstallHostFragments()
         table.insert(created, destination)
     end
     if not installx.FilePathDelete(pending) then return failed(pending) end
-    return true
+    return finishSuccess()
 end
 
 -- Qt6Core.dll imports icuuc.dll, and the TaiJiMPC6\icuuc.dll in the package forwards every export to
@@ -3443,6 +4155,209 @@ function WritePythonEnv()
     SetBothViews("TaijiControl\\PythonEnv", "Version", "3.13")
 end
 
+-- Approximates rendered horizontal width in ASCII display columns (ASCII = 1 unit, multi-byte
+-- UTF-8 CJK/fullwidth = 2 units) so completion-page banners stay strictly within errortiplab (540x46).
+local MAX_COMPLETION_BANNER_UNITS = 152
+
+function DisplayWidthUnits(text)
+    if type(text) ~= "string" then return 0 end
+    local units = 0
+    local i, n = 1, #text
+    while i <= n do
+        local b = text:byte(i)
+        if b < 0x80 then
+            units = units + 1
+            i = i + 1
+        elseif b >= 0xC0 and b < 0xE0 then
+            units = units + 2
+            i = i + 2
+        elseif b >= 0xE0 and b < 0xF0 then
+            units = units + 2
+            i = i + 3
+        elseif b >= 0xF0 then
+            units = units + 2
+            i = i + 4
+        else
+            units = units + 1
+            i = i + 1
+        end
+    end
+    return units
+end
+
+local function TruncateDisplayWidth(text, maxUnits)
+    if DisplayWidthUnits(text) <= maxUnits then
+        return text
+    end
+    local limit = math.max(0, maxUnits - 3)
+    local out = {}
+    local units = 0
+    local i, n = 1, #text
+    while i <= n do
+        local b = text:byte(i)
+        local step, w = 1, 1
+        if b >= 0xC0 and b < 0xE0 then
+            step, w = 2, 2
+        elseif b >= 0xE0 and b < 0xF0 then
+            step, w = 3, 2
+        elseif b >= 0xF0 then
+            step, w = 4, 2
+        end
+        if units + w > limit then
+            break
+        end
+        table.insert(out, text:sub(i, math.min(n, i + step - 1)))
+        units = units + w
+        i = i + step
+    end
+    return table.concat(out) .. "..."
+end
+
+-- Formats the completion-page migration notice: keeps the visible errortiplab (540x46) strictly
+-- bounded using per-category counts/concise summaries so nothing is clipped in Chinese or English,
+-- while preserving complete filename lists and technical detail in the tooltip and install log.
+local function BuildCompletionMigrationNotice()
+    local tooltipDetails = {}
+    local pyPrefix = _strResource.MIGRATION_NOTICE_PYHOSTVM:match("^(.-)%%s") or ""
+    local disabledPrefix = _strResource.MIGRATION_NOTICE_DISABLED_FRAGMENTS:match("^(.-)%%s") or ""
+    local missingPrefix = _strResource.MIGRATION_NOTICE_MISSING_SCRIPT:match("^(.-)%%s") or ""
+
+    if #_pyhostvmMigratedScripts > 0 and _keptPyHostVMInfo ~= nil then
+        local scriptsList = table.concat(_pyhostvmMigratedScripts, ", ")
+        local merged = string.format(_strResource.MIGRATION_NOTICE_PYHOSTVM_AND_KEPT, scriptsList)
+        local replaced = false
+        for idx, existing in ipairs(_migrationNotices) do
+            if pyPrefix ~= "" and existing:sub(1, #pyPrefix) == pyPrefix then
+                _migrationNotices[idx] = merged
+                replaced = true
+                break
+            end
+        end
+        if not replaced then
+            AddMigrationNotice(merged)
+        end
+        for _, existing in ipairs(_migrationNotices) do
+            if existing == merged then
+                table.insert(tooltipDetails, merged .. " [" .. tostring(_keptPyHostVMInfo.logReason) .. "]")
+            else
+                table.insert(tooltipDetails, existing)
+            end
+        end
+    elseif #_pyhostvmMigratedScripts == 0 and _keptPyHostVMInfo ~= nil then
+        for _, existing in ipairs(_migrationNotices) do
+            table.insert(tooltipDetails, existing)
+        end
+        local localizedReason
+        if _keptPyHostVMInfo.kind == "hostvm5" then
+            localizedReason = _strResource.MIGRATION_NOTICE_KEPT_HOSTVM5
+        elseif _keptPyHostVMInfo.detail then
+            localizedReason = string.format(_strResource.MIGRATION_NOTICE_KEPT_SCRIPT, tostring(_keptPyHostVMInfo.detail))
+        else
+            localizedReason = _strResource.MIGRATION_NOTICE_KEPT_HOSTVM5
+        end
+        local msg = string.format(_strResource.MIGRATION_NOTICE_KEPT_PYHOSTVM, localizedReason)
+        AddMigrationNotice(msg)
+        table.insert(tooltipDetails, msg .. " [" .. tostring(_keptPyHostVMInfo.logReason) .. "]")
+    else
+        for _, existing in ipairs(_migrationNotices) do
+            table.insert(tooltipDetails, existing)
+        end
+    end
+
+    if #_migrationNotices == 0 and #_disabledFragmentNames == 0 and #_missingPyScripts == 0 then
+        return nil, nil
+    end
+
+    local hasDisabled = #_disabledFragmentNames > 0
+    local hasPyOrKept = (#_pyhostvmMigratedScripts > 0) or (_keptPyHostVMInfo ~= nil)
+    local hasMissing = #_missingPyScripts > 0
+    local categoryCount = (hasDisabled and 1 or 0) + (hasPyOrKept and 1 or 0) + (hasMissing and 1 or 0)
+    local multiCategory = categoryCount > 1
+
+    local bannerParts = {}
+    local summarized = false
+
+    if hasDisabled then
+        table.insert(bannerParts, string.format(_strResource.MIGRATION_NOTICE_DISABLED_FRAGMENTS_SHORT,
+                                                #_disabledFragmentNames))
+        summarized = true
+    end
+
+    if #_pyhostvmMigratedScripts > 0 then
+        if not multiCategory and #_pyhostvmMigratedScripts == 1
+           and DisplayWidthUnits(_pyhostvmMigratedScripts[1]) <= 24 then
+            if _keptPyHostVMInfo ~= nil then
+                table.insert(bannerParts, string.format(_strResource.MIGRATION_NOTICE_PYHOSTVM_AND_KEPT,
+                                                        _pyhostvmMigratedScripts[1]))
+            else
+                table.insert(bannerParts, string.format(_strResource.MIGRATION_NOTICE_PYHOSTVM,
+                                                        _pyhostvmMigratedScripts[1]))
+            end
+        else
+            if _keptPyHostVMInfo ~= nil then
+                table.insert(bannerParts, string.format(_strResource.MIGRATION_NOTICE_PYHOSTVM_AND_KEPT_SHORT,
+                                                        #_pyhostvmMigratedScripts))
+            else
+                table.insert(bannerParts, string.format(_strResource.MIGRATION_NOTICE_PYHOSTVM_SHORT,
+                                                        #_pyhostvmMigratedScripts))
+            end
+            summarized = true
+        end
+    elseif _keptPyHostVMInfo ~= nil then
+        if not multiCategory and (_keptPyHostVMInfo.kind == "hostvm5"
+           or (_keptPyHostVMInfo.detail and DisplayWidthUnits(tostring(_keptPyHostVMInfo.detail)) <= 24)) then
+            local localizedReason
+            if _keptPyHostVMInfo.kind == "hostvm5" then
+                localizedReason = _strResource.MIGRATION_NOTICE_KEPT_HOSTVM5
+            else
+                localizedReason = string.format(_strResource.MIGRATION_NOTICE_KEPT_SCRIPT,
+                                                tostring(_keptPyHostVMInfo.detail))
+            end
+            table.insert(bannerParts, string.format(_strResource.MIGRATION_NOTICE_KEPT_PYHOSTVM, localizedReason))
+        else
+            local shortReason = (_keptPyHostVMInfo.kind == "hostvm5")
+                and _strResource.MIGRATION_NOTICE_KEPT_HOSTVM5
+                or _strResource.MIGRATION_NOTICE_KEPT_SCRIPT_SHORT
+            table.insert(bannerParts, string.format(_strResource.MIGRATION_NOTICE_KEPT_PYHOSTVM_SHORT, shortReason))
+            summarized = true
+        end
+    end
+
+    if hasMissing then
+        table.insert(bannerParts, string.format(_strResource.MIGRATION_NOTICE_MISSING_SCRIPT_SHORT,
+                                                #_missingPyScripts))
+        summarized = true
+    end
+
+    -- Preserve any unstructured notice not belonging to the three structured categories above.
+    local pyAndKeptPrefix = _strResource.MIGRATION_NOTICE_PYHOSTVM_AND_KEPT:match("^(.-)%%s") or ""
+    local keptPrefix = _strResource.MIGRATION_NOTICE_KEPT_PYHOSTVM:match("^(.-)%%s") or ""
+    for _, existing in ipairs(_migrationNotices) do
+        local isStructured =
+            (hasDisabled and disabledPrefix ~= "" and existing:sub(1, #disabledPrefix) == disabledPrefix)
+            or (hasMissing and missingPrefix ~= "" and existing:sub(1, #missingPrefix) == missingPrefix)
+            or (hasPyOrKept and ((pyPrefix ~= "" and existing:sub(1, #pyPrefix) == pyPrefix)
+                                 or (pyAndKeptPrefix ~= "" and existing:sub(1, #pyAndKeptPrefix) == pyAndKeptPrefix)
+                                 or (keptPrefix ~= "" and existing:sub(1, #keptPrefix) == keptPrefix)))
+        if not isStructured then
+            table.insert(bannerParts, existing)
+        end
+    end
+
+    local banner = table.concat(bannerParts, _strResource.HINT_SEP)
+    if summarized and _strResource.MIGRATION_NOTICE_SEE_DETAILS then
+        local withHint = banner .. _strResource.HINT_SEP .. _strResource.MIGRATION_NOTICE_SEE_DETAILS
+        if DisplayWidthUnits(withHint) <= MAX_COMPLETION_BANNER_UNITS then
+            banner = withHint
+        end
+    end
+    banner = TruncateDisplayWidth(banner, MAX_COMPLETION_BANNER_UNITS)
+
+    local fullTooltip = #tooltipDetails > 0 and table.concat(tooltipDetails, "\n")
+        or table.concat(_migrationNotices, "\n")
+    return banner, fullTooltip
+end
+
 -- Returning false tells the installer that setup did not complete: it shows the failure and
 -- enables the close button instead of moving on to the finish page. Every step belongs to a
 -- selected component; nothing of a component that was not selected is touched. Any paused
@@ -3450,6 +4365,8 @@ end
 local function RunPostSetupBody()
 
     _migrationNotices = {}
+    _disabledFragmentNames = {}
+    _missingPyScripts = {}
     _pyhostvmMigratedScripts = {}
     _keptPyHostVMInfo = nil
 
@@ -3625,59 +4542,15 @@ local function RunPostSetupBody()
         installx.DuiVisible("pyenvbtn", false)
     end
 
-    -- Build concise, fully-localized non-fatal migration warnings for the completion screen while
-    -- recording complete technical detail in the install log and control tooltip.
-    local tooltipDetails = {}
-    if #_pyhostvmMigratedScripts > 0 and _keptPyHostVMInfo ~= nil then
-        local scriptsList = table.concat(_pyhostvmMigratedScripts, ", ")
-        local merged = string.format(_strResource.MIGRATION_NOTICE_PYHOSTVM_AND_KEPT, scriptsList)
-        local prefix = _strResource.MIGRATION_NOTICE_PYHOSTVM:match("^(.-)%%s") or ""
-        local replaced = false
-        for idx, existing in ipairs(_migrationNotices) do
-            if prefix ~= "" and existing:sub(1, #prefix) == prefix then
-                _migrationNotices[idx] = merged
-                replaced = true
-                break
-            end
-        end
-        if not replaced then
-            AddMigrationNotice(merged)
-        end
-        for _, existing in ipairs(_migrationNotices) do
-            if existing == merged then
-                table.insert(tooltipDetails, merged .. " [" .. tostring(_keptPyHostVMInfo.logReason) .. "]")
-            else
-                table.insert(tooltipDetails, existing)
-            end
-        end
-    elseif #_pyhostvmMigratedScripts == 0 and _keptPyHostVMInfo ~= nil then
-        for _, existing in ipairs(_migrationNotices) do
-            table.insert(tooltipDetails, existing)
-        end
-        local localizedReason
-        if _keptPyHostVMInfo.kind == "hostvm5" then
-            localizedReason = _strResource.MIGRATION_NOTICE_KEPT_HOSTVM5
-        elseif _keptPyHostVMInfo.detail then
-            localizedReason = string.format(_strResource.MIGRATION_NOTICE_KEPT_SCRIPT, tostring(_keptPyHostVMInfo.detail))
-        else
-            localizedReason = _strResource.MIGRATION_NOTICE_KEPT_HOSTVM5
-        end
-        local msg = string.format(_strResource.MIGRATION_NOTICE_KEPT_PYHOSTVM, localizedReason)
-        AddMigrationNotice(msg)
-        table.insert(tooltipDetails, msg .. " [" .. tostring(_keptPyHostVMInfo.logReason) .. "]")
-    else
-        for _, existing in ipairs(_migrationNotices) do
-            table.insert(tooltipDetails, existing)
-        end
-    end
-
-    if #_migrationNotices > 0 then
-        local banner = table.concat(_migrationNotices, _strResource.HINT_SEP)
-        local fullTooltip = #tooltipDetails > 0 and table.concat(tooltipDetails, "\n") or banner
-        installx.LogPrint("MIGRATION NOTICE: " .. banner .. (fullTooltip ~= banner and (" | " .. fullTooltip) or ""))
+    -- Build concise, bounded, fully-localized non-fatal migration warnings for the completion
+    -- screen (540x46 errortiplab) while recording complete filename lists and technical detail
+    -- in the install log and control tooltip.
+    local banner, fullTooltip = BuildCompletionMigrationNotice()
+    if banner and banner ~= "" then
+        installx.LogPrint("MIGRATION NOTICE: " .. banner .. (fullTooltip and fullTooltip ~= banner and (" | " .. fullTooltip) or ""))
         installx.DuiTextColor("errortiplab", 0xFFD97706)
         installx.DuiText("errortiplab", banner)
-        SetAttribute("errortiplab", "tooltip", fullTooltip)
+        SetAttribute("errortiplab", "tooltip", fullTooltip or banner)
         installx.DuiVisible("errortiplab", true)
     end
 

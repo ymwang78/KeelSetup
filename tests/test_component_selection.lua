@@ -18,7 +18,7 @@ local MARKERS = {
 }
 local SYSTEM = "C:\\Windows\\System32"
 
-local installed, missing, args, files, fileText, dirFiles, dirSubdirs, registry, commands, ui, unzipped, failed, errors, chosenPath, serviceStates
+local installed, missing, args, files, fileText, dirFiles, dirSubdirs, registry, commands, logs, ui, unzipped, failed, errors, chosenPath, serviceStates
 local failServiceConfig, failWritePath, pyVmPaths
 local freeBytes = 100 * 1024 * MB
 
@@ -78,7 +78,9 @@ installx = {
     end,
     RegDeleteKey = function() return true end,
     RegGetDefaultValue = function() return nil end,
-    LogPrint = function() end,
+    LogPrint = function(...)
+        if logs then table.insert(logs, table.concat({...})) end
+    end,
     SysACP = function() return 936 end,
     SysGetArg = function(name) return args[name] end,
     SetupFailed = function(reason) failed = reason return true end,
@@ -249,10 +251,18 @@ installx = {
     end,
     HostVMSubvmNames = function(path, isFragment)
         local body = fileText[lower(path)]
-        if type(body) == "string" and not isFragment then
-            -- Mirror XmlLite validation for tests that supply XML text: reject truncated/malformed XML.
-            local closed = body:match("</hostvm_server>") or body:match("</hostvm>")
-            if not closed then return nil end
+        if type(body) == "string" then
+            if not isFragment then
+                -- Mirror XmlLite validation for tests that supply XML text: reject truncated/malformed XML.
+                local closed = body:match("</hostvm_server>") or body:match("</hostvm>")
+                if not closed then return nil end
+            else
+                local names = {}
+                for vmname in body:gmatch('vmname="([^"]+)"') do
+                    table.insert(names, vmname)
+                end
+                return names
+            end
         end
         return {}
     end,
@@ -281,7 +291,7 @@ end
 local function scenario(options)
     options = options or {}
     installed, missing, args, files, fileText, dirFiles, dirSubdirs = {}, {}, options.args or {}, {}, {}, {}, {}
-    registry, commands, unzipped, failed, errors = {}, {}, nil, nil, {}
+    registry, commands, logs, unzipped, failed, errors = {}, {}, {}, nil, nil, {}
     failServiceConfig, failWritePath, pyVmPaths = options.failServiceConfig == true, options.failWritePath, {}
     failStartService, failStopService, failUnzip = options.failStartService, options.failStopService, options.failUnzip == true
     stopPendingService, queryErrors = options.stopPendingService, options.queryErrors or {}
@@ -987,6 +997,7 @@ scenario({
         ROOT .. "\\HostVM\\HostVM.exe",
         ROOT .. "\\HostVM\\projects\\subvm.db",
         ROOT .. "\\KeelHost\\hostvm.xml",
+        ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template",
         ROOT .. "\\KeelHost\\hostvm.d",
         ROOT .. "\\KeelHost\\HostVM.exe",
         ROOT .. "\\KeelHost\\hostctrl.exe",
@@ -2630,6 +2641,8 @@ local function setupMissingFragmentScenario(extra)
             ROOT .. "\\KeelHost\\modules\\KeelTask\\module.xml",
         },
         fileText = {
+            [ROOT .. "\\HostVM\\hostvm.xml"] =
+                '<hostvm_server><hostvm_info/></hostvm_server>',
             [ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml"] =
                 '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident" vmpath="_ident"/></hostvm_fragment>',
             [ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml"] =
@@ -2671,11 +2684,14 @@ check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")]
       and files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")] == true,
       "missing-module 200-frontsensor.xml disabled as .disabled")
 check(ui.visible["errortiplab"] == true
-      and tostring(ui.text["errortiplab"]):find("已禁用缺少模块的旧配置", 1, true) ~= nil
-      and tostring(ui.text["errortiplab"]):find("200-frontsensor.xml", 1, true) ~= nil,
-      "CN finish banner shows concise disabled-fragment notice: " .. tostring(ui.text["errortiplab"]))
+      and tostring(ui.text["errortiplab"]):find("已禁用 1 个缺模块旧配置", 1, true) ~= nil
+      and DisplayWidthUnits(tostring(ui.text["errortiplab"])) <= 152,
+      "CN finish banner shows bounded count summary: " .. tostring(ui.text["errortiplab"]))
+check(tostring(ui.attributes["errortiplab.tooltip"]):find("200-frontsensor.xml", 1, true) ~= nil,
+      "CN tooltip preserves full disabled filename: " .. tostring(ui.attributes["errortiplab.tooltip"]))
 
--- English locale: same upgrade displays concise English banner on the finish screen.
+-- English locale: same upgrade displays bounded English summary on the finish screen and full
+-- filename in tooltip & install log.
 do
     local origDuiText = installx.DuiText
     local skinTexts = {
@@ -2694,9 +2710,211 @@ do
     commands = {}
     check(PostSetup() == true, "missing-module fragment migration succeeds (EN)")
     check(ui.visible["errortiplab"] == true
-          and tostring(ui.text["errortiplab"]):find("Disabled legacy config(s) for uninstalled modules (.disabled): 200-frontsensor.xml", 1, true) ~= nil,
-          "EN finish banner shows concise disabled-fragment notice: " .. tostring(ui.text["errortiplab"]))
+          and tostring(ui.text["errortiplab"]):find("Disabled 1 legacy config(s) (.disabled)", 1, true) ~= nil
+          and DisplayWidthUnits(tostring(ui.text["errortiplab"])) <= 152,
+          "EN finish banner shows bounded count summary: " .. tostring(ui.text["errortiplab"]))
+    check(tostring(ui.attributes["errortiplab.tooltip"]):find("200-frontsensor.xml", 1, true) ~= nil,
+          "EN tooltip preserves full disabled filename: " .. tostring(ui.attributes["errortiplab.tooltip"]))
     installx.DuiText = origDuiText
 end
+
+-- P2 #6: Bilingual (CN + EN) multi-category completion banner length boundary regression test:
+-- simultaneously triggers multiple long-named disabled fragments AND multiple long-named pyhostvm
+-- scripts (with kept pyhostvm). Visible errortiplab (540x46) MUST stay <= 152 display units (<= 2
+-- lines in both CN and EN), while tooltip and install logs preserve EVERY full filename.
+do
+    local longFrags = {
+        "200-plant-unit01-frontsensor-softsensor-realtime-config.xml",
+        "210-plant-unit02-keelbase-historian-bridge-production.xml",
+        "220-plant-unit03-rto-optimizer-nonlinear-production.xml",
+        "230-plant-unit04-custom-analytics-inference-daemon.xml",
+    }
+    local longScripts = {
+        "start_plant_unit01_legacy_controller_wrapper.py",
+        "start_plant_unit02_legacy_data_monitor_daemon.py",
+        "start_plant_unit03_legacy_alarm_notifier_worker.py",
+    }
+    local function runCombinedLongNoticeTest(langLabel, englishSkin)
+        local origDuiText = installx.DuiText
+        if englishSkin then
+            local skinTexts = {
+                installprogress = "Loading",
+                titletext = "Taiji MPC Installation Program",
+                lookprotbtn = "License Agreement",
+            }
+            installx.DuiText = function(name, val)
+                if val == nil then return skinTexts[name] or "" end
+                ui.text[name] = val
+                return true
+            end
+        end
+        local sitePkgs = ROOT .. "\\WinPy313\\python\\Lib\\site-packages"
+        local scenarioFiles = {
+            ROOT .. "\\HostVM",
+            ROOT .. "\\HostVM\\HostVM.exe",
+            ROOT .. "\\HostVM\\hostvm.xml",
+            ROOT .. "\\HostVM\\hostvm.d",
+            ROOT .. "\\KeelHost\\modules",
+            ROOT .. "\\KeelHost\\modules\\ident",
+            ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+            ROOT .. "\\KeelHost\\modules\\py",
+            ROOT .. "\\KeelHost\\modules\\py\\module.xml",
+            sitePkgs .. "\\pyhostvm",
+        }
+        local scenarioText = {
+            [ROOT .. "\\HostVM\\hostvm.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+            [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+                '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+            [ROOT .. "\\KeelHost\\modules\\py\\module.xml"] =
+                '<module name="py" version="3.26.12.2"><library windows="kh_py.dll"/><vmtype name="py"/></module>',
+        }
+        for _, f in ipairs(longFrags) do
+            table.insert(scenarioFiles, ROOT .. "\\HostVM\\hostvm.d\\" .. f)
+            scenarioText[ROOT .. "\\HostVM\\hostvm.d\\" .. f] =
+                '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="fs"/></hostvm_fragment>'
+        end
+        for _, s in ipairs(longScripts) do
+            table.insert(scenarioFiles, ROOT .. "\\HostVM\\" .. s)
+            scenarioText[ROOT .. "\\HostVM\\" .. s] = "from pyhostvm import tj010_start\n"
+        end
+        scenario({
+            installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+            keelhostXml = false,
+            services = {"HostVM"},
+            files = scenarioFiles,
+            fileText = scenarioText,
+            dirFiles = {
+                [ROOT .. "\\HostVM"] = longScripts,
+                [ROOT .. "\\HostVM\\hostvm.d"] = longFrags,
+                [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+            },
+            dirSubdirs = {
+                [ROOT .. "\\KeelHost\\modules"] = {"ident", "py"},
+                [sitePkgs] = {"pyhostvm", "pykeelhost"},
+            },
+            args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
+        })
+        StartSetup()
+        files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+        commands = {}
+        check(PostSetup() == true, "P2 #6 (" .. langLabel .. "): PostSetup succeeds")
+        local banner = tostring(ui.text["errortiplab"] or "")
+        local tip = tostring(ui.attributes["errortiplab.tooltip"] or "")
+        local joinedLogs = table.concat(logs, "\n")
+        local units = DisplayWidthUnits(banner)
+        check(ui.visible["errortiplab"] == true, "P2 #6 (" .. langLabel .. "): errortiplab visible")
+        check(units <= 152,
+              "P2 #6 (" .. langLabel .. "): banner display width " .. units .. " <= 152 for 540x46: " .. banner)
+        check(banner:find("4", 1, true) ~= nil and banner:find("3", 1, true) ~= nil,
+              "P2 #6 (" .. langLabel .. "): banner shows counts for both categories (4 frags, 3 scripts): " .. banner)
+        for _, f in ipairs(longFrags) do
+            check(tip:find(f, 1, true) ~= nil, "P2 #6 (" .. langLabel .. "): tooltip keeps full fragment " .. f)
+            check(joinedLogs:find(f, 1, true) ~= nil, "P2 #6 (" .. langLabel .. "): log keeps full fragment " .. f)
+        end
+        for _, s in ipairs(longScripts) do
+            check(tip:find(s, 1, true) ~= nil, "P2 #6 (" .. langLabel .. "): tooltip keeps full script " .. s)
+            check(joinedLogs:find(s, 1, true) ~= nil, "P2 #6 (" .. langLabel .. "): log keeps full script " .. s)
+        end
+        installx.DuiText = origDuiText
+    end
+    runCombinedLongNoticeTest("CN", false)
+    runCombinedLongNoticeTest("EN", true)
+end
+
+-- P2 #5 end-to-end: stray KeelHost\hostvm.d\ ONLY (no active XML, no legacy HostVM\ sources)
+-- containing a missing-module fragment still displays completion notice on errortiplab!
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = true,
+    services = {"KeelHost"},
+    files = {
+        ROOT .. "\\KeelHost\\keelhost.xml",
+        ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template",
+        ROOT .. "\\KeelHost\\hostvm.d",
+        ROOT .. "\\KeelHost\\hostvm.d\\200-frontsensor.xml",
+        ROOT .. "\\KeelHost\\modules",
+        ROOT .. "\\KeelHost\\modules\\ident",
+        ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+    },
+    fileText = {
+        [ROOT .. "\\KeelHost\\keelhost.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+        [ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template"] =
+            '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident"/></hostvm_fragment>',
+        [ROOT .. "\\KeelHost\\hostvm.d\\200-frontsensor.xml"] =
+            '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="fs"/></hostvm_fragment>',
+        [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+            '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+    },
+    dirFiles = {
+        [ROOT .. "\\KeelHost\\hostvm.d"] = {"200-frontsensor.xml"},
+        [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+    },
+    dirSubdirs = {
+        [ROOT .. "\\KeelHost\\modules"] = {"ident"},
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "P2 #5 e2e: stray-only hostvm.d upgrade succeeds")
+check(ui.visible["errortiplab"] == true
+      and tostring(ui.text["errortiplab"]):find("已禁用 1 个缺模块旧配置", 1, true) ~= nil
+      and tostring(ui.attributes["errortiplab.tooltip"]):find("200-frontsensor.xml", 1, true) ~= nil,
+      "P2 #5 e2e: stray-only missing-module fragment surfaces notice on finish page: "
+      .. tostring(ui.text["errortiplab"]))
+
+-- P1 #1 end-to-end: re-install of already-upgraded machine where SiteMod is provided ONLY via
+-- service ImagePath `--module-dir` while legacy HostVM\hostvm.d\ still holds 200-sitemod.xml.
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "TaijiMPC.KeelHost"},
+    keelhostXml = true,
+    serviceSpecs = {
+        HostVM = {"running", '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" --module-dir D:\\SiteMods daemon HostVM'},
+    },
+    files = {
+        ROOT .. "\\KeelHost\\KeelHost.exe",
+        ROOT .. "\\KeelHost\\keelhost.xml",
+        ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml",
+        ROOT .. "\\HostVM\\hostvm.d",
+        ROOT .. "\\HostVM\\hostvm.d\\200-sitemod.xml",
+        ROOT .. "\\KeelHost\\modules",
+        ROOT .. "\\KeelHost\\modules\\ident",
+        ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+        "D:\\SiteMods",
+        "D:\\SiteMods\\SiteMod",
+        "D:\\SiteMods\\SiteMod\\module.xml",
+    },
+    fileText = {
+        [ROOT .. "\\KeelHost\\keelhost.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+        [ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template"] =
+            '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident"/></hostvm_fragment>',
+        [ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml"] =
+            '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="s1"/></hostvm_fragment>',
+        [ROOT .. "\\HostVM\\hostvm.d\\200-sitemod.xml"] =
+            '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="s1"/></hostvm_fragment>',
+        [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+            '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+        ["D:\\SiteMods\\SiteMod\\module.xml"] =
+            '<module name="SiteMod" version="1.0"><library windows="kh_site.dll"/><vmtype name="SiteMod"/></module>',
+    },
+    dirFiles = {
+        [ROOT .. "\\HostVM\\hostvm.d"] = {"200-sitemod.xml"},
+        [ROOT .. "\\KeelHost\\keelhost.d"] = {"200-sitemod.xml"},
+    },
+    dirSubdirs = {
+        [ROOT .. "\\KeelHost\\modules"] = {"ident"},
+        ["D:\\SiteMods"] = {"SiteMod"},
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+commands = {}
+check(PostSetup() == true, "P1 #1 e2e: re-install with service --module-dir extension succeeds")
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml")] == true
+      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml.disabled")],
+      "P1 #1 e2e: active SiteMod fragment kept active during same-name re-install")
+check(ui.visible["errortiplab"] ~= true,
+      "P1 #1 e2e: no false disabled notice on finish page: " .. tostring(ui.text["errortiplab"]))
 
 print("Component selection: " .. count .. " cases passed")

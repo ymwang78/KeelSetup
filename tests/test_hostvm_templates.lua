@@ -3,7 +3,8 @@
 -- HostVM\keelhost.d\ migration with .keelhost-migration.pending retry safety, relative vmtype="py"
 -- script migration (with pyhostvm import warnings and traversal rejection), stray KeelHost\hostvm.d\
 -- backup move, and atomic rollback on copy errors.
-local fs, fileText, names, pyVmPaths, copied, moved, logs, failCopy, failDelete, failMove, partial, copyError, listError, markerFailure
+local fs, fileText, names, pyVmPaths, copied, moved, logs, registry
+local failCopy, failDelete, failMove, failRead, failListDir, partial, copyError, listError, markerFailure
 local ROOT = "C:\\Test path\\中文"
 local directory = ROOT .. "\\KeelHost\\keelhost.d"
 local pending = directory .. "\\.keelhost-fragments.pending"
@@ -13,9 +14,16 @@ local legacyHostvmD = ROOT .. "\\HostVM\\hostvm.d"
 local legacyKeelhostD = ROOT .. "\\HostVM\\keelhost.d"
 local strayHostvmD = ROOT .. "\\KeelHost\\hostvm.d"
 local backupHostvmD = ROOT .. "\\KeelHost\\legacy-backup-hostvm.d"
+HRootKey = {HKEY_LOCAL_MACHINE = 2}
 
 installx = {
     FilePathExists = function(path) return fs[path] ~= nil end,
+    RegGetValue = function(root, path, name)
+        local values = registry and registry[tostring(path):lower()]
+        if values == nil then return nil end
+        if name == "" then return true end
+        return values[tostring(name):lower()]
+    end,
     FilePathListFiles = function(dir)
         if listError then return nil, 5 end
         local result = {}
@@ -31,6 +39,9 @@ installx = {
         return result
     end,
     FilePathListDirs = function(dir)
+        if failListDir and dir:lower():find(failListDir:lower(), 1, true) then
+            return nil, 5
+        end
         local result = {}
         local prefix = dir .. "\\"
         for path, kind in pairs(fs) do
@@ -54,6 +65,9 @@ installx = {
         return pyVmPaths[path] or {}
     end,
     FileReadText = function(path)
+        if failRead and path:lower():find(failRead:lower(), 1, true) then
+            return nil, 5
+        end
         if fileText[path] ~= nil then return fileText[path], 0 end
         return nil, 2
     end,
@@ -113,12 +127,13 @@ ErrorHint = function() end
 assert(loadfile("projects/TaijiMPC6/Install/Install.lua"))()
 ResetInstallPath(ROOT)
 local function reset()
-    fs, fileText, pyVmPaths, copied, moved, logs = {}, {}, {}, {}, {}, {}
+    fs, fileText, pyVmPaths, copied, moved, logs, registry = {}, {}, {}, {}, {}, {}, {}
     names = {site = {}, ["100-ident.xml.template"] = {"ident"}, ["120-hostpy.xml.template"] = {"hostpy"}}
     for _, name in ipairs({"100-ident.xml.template", "120-hostpy.xml.template"}) do
         fs[directory .. "\\" .. name] = "file"
     end
-    failCopy, failDelete, failMove, partial, copyError, listError, markerFailure = nil, nil, nil, nil, nil, nil, nil
+    failCopy, failDelete, failMove, failRead, failListDir, partial, copyError, listError, markerFailure =
+        nil, nil, nil, nil, nil, nil, nil, nil, nil
 end
 local function logged(text)
     for _, line in ipairs(logs) do
@@ -438,5 +453,353 @@ copied = {}
 check(true, 1)
 assert(not fs[migrationPending] and fs[directory .. "\\200-frontsensor.xml.disabled"] == "file",
        "retry completes disabled fragment backup and clears pending marker")
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 1 review fixes (P1 #1, P1 #2, P2 #3, P2 #4, P2 #5)
+----------------------------------------------------------------------------------------------------
+
+-- P1 #1a: Re-install where vmtype "SiteMod" is provided ONLY via service ImagePath `--module-dir`
+-- (and legacy HostVM\hostvm.d\ also has a same-named 200-sitemod.xml) MUST preserve active XML!
+reset()
+_migrationNotices = {}
+installDefaultModules()
+local svcModDir = "D:\\Site Extensions\\Mods"
+fs[svcModDir] = "dir"
+fs[svcModDir .. "\\SiteMod"] = "dir"
+fs[svcModDir .. "\\SiteMod\\module.xml"] = "file"
+fileText[svcModDir .. "\\SiteMod\\module.xml"] =
+    '<module name="SiteMod" version="1.0"><library windows="kh_site.dll"/><vmtype name="SiteMod"/></module>'
+registry["system\\currentcontrolset\\services\\hostvm"] = {
+    imagepath = '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" --module-dir "' .. svcModDir .. '" daemon HostVM',
+}
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-sitemod.xml"] = "file"
+fs[directory .. "\\200-sitemod.xml"] = "file"
+fileText[directory .. "\\200-sitemod.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="site1"/></hostvm_fragment>'
+check(true, 0)
+assert(fs[directory .. "\\200-sitemod.xml"] == "file" and not fs[directory .. "\\200-sitemod.xml.disabled"],
+       "P1 #1: re-install keeps active fragment whose vmtype comes only from service --module-dir")
+assert(#_migrationNotices == 0, "P1 #1: no disabled notice when service --module-dir provides vmtype")
+
+-- P1 #1b: Same-name re-install where vmtype is provided ONLY via system KEELHOST_MODULE_PATH
+-- (registry) OR process KEELHOST_MODULE_PATH (os.getenv), plus `--module-dir=<dir>` syntax.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+local envModDir = "D:\\EnvMods"
+fs[envModDir] = "dir"
+fs[envModDir .. "\\EnvMod"] = "dir"
+fs[envModDir .. "\\EnvMod\\module.xml"] = "file"
+fileText[envModDir .. "\\EnvMod\\module.xml"] =
+    '<module name="EnvMod" version="1.0"><library windows="kh_env.dll"/><vmtype name="EnvMod"/></module>'
+registry["system\\currentcontrolset\\control\\session manager\\environment"] = {
+    keelhost_module_path = envModDir,
+}
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-envmod.xml"] = "file"
+fs[directory .. "\\200-envmod.xml"] = "file"
+fileText[directory .. "\\200-envmod.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="EnvMod" vmname="e1"/></hostvm_fragment>'
+check(true, 0)
+assert(fs[directory .. "\\200-envmod.xml"] == "file" and not fs[directory .. "\\200-envmod.xml.disabled"],
+       "P1 #1: system registry KEELHOST_MODULE_PATH vmtype preserved on same-name re-install")
+
+do
+    local origGetenv = os.getenv
+    os.getenv = function(k)
+        if k == "KEELHOST_MODULE_PATH" then return "D:\\ProcEnvMods" end
+        return origGetenv(k)
+    end
+    reset()
+    _migrationNotices = {}
+    installDefaultModules()
+    fs["D:\\ProcEnvMods"] = "dir"
+    fs["D:\\ProcEnvMods\\ProcMod"] = "dir"
+    fs["D:\\ProcEnvMods\\ProcMod\\module.xml"] = "file"
+    fileText["D:\\ProcEnvMods\\ProcMod\\module.xml"] =
+        '<module name="ProcMod" version="1.0"><library windows="kh_proc.dll"/><vmtype name="ProcMod"/></module>'
+    fs[legacyHostvmD] = "dir"
+    fs[legacyHostvmD .. "\\200-procmod.xml"] = "file"
+    fs[directory .. "\\200-procmod.xml"] = "file"
+    fileText[directory .. "\\200-procmod.xml"] =
+        '<hostvm_fragment><subvm_info vmtype="ProcMod" vmname="p1"/></hostvm_fragment>'
+    check(true, 0)
+    os.getenv = origGetenv
+    assert(fs[directory .. "\\200-procmod.xml"] == "file" and not fs[directory .. "\\200-procmod.xml.disabled"],
+           "P1 #1: process env KEELHOST_MODULE_PATH vmtype preserved on same-name re-install")
+end
+
+-- P1 #1c: Fail-safe when service exists but ImagePath is unreadable, OR when --module-dir points
+-- to an inaccessible directory: existing keelhost.d fragments MUST be conservatively preserved!
+reset()
+_migrationNotices = {}
+installDefaultModules()
+registry["system\\currentcontrolset\\services\\hostvm"] = {}  -- key exists, ImagePath unreadable
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-sitemod.xml"] = "file"
+fs[directory .. "\\200-sitemod.xml"] = "file"
+fileText[directory .. "\\200-sitemod.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="site1"/></hostvm_fragment>'
+check(true, 0)
+assert(fs[directory .. "\\200-sitemod.xml"] == "file" and not fs[directory .. "\\200-sitemod.xml.disabled"],
+       "P1 #1: unreadable service ImagePath fails safe and preserves existing fragment")
+assert(logged("ImagePath"), "P1 #1: unreadable service ImagePath logged as warning")
+
+reset()
+_migrationNotices = {}
+installDefaultModules()
+registry["system\\currentcontrolset\\services\\hostvm"] = {
+    imagepath = '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" --module-dir=Z:\\OfflineModules daemon HostVM',
+}
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-sitemod.xml"] = "file"
+fs[directory .. "\\200-sitemod.xml"] = "file"
+fileText[directory .. "\\200-sitemod.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="site1"/></hostvm_fragment>'
+check(true, 0)
+assert(fs[directory .. "\\200-sitemod.xml"] == "file" and not fs[directory .. "\\200-sitemod.xml.disabled"],
+       "P1 #1: inaccessible --module-dir directory fails safe and preserves existing fragment")
+assert(logged("Z:\\OfflineModules"), "P1 #1: inaccessible --module-dir path logged as warning")
+
+-- P1 #2a: Explicit <module_info name="SoftSensor" enable="0"/> disables default module even when
+-- KeelHost\modules\SoftSensor\module.xml exists on disk; built-in lua can also be disabled.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[modulesDir .. "\\SoftSensor"] = "dir"
+fs[modulesDir .. "\\SoftSensor\\module.xml"] = "file"
+fileText[modulesDir .. "\\SoftSensor\\module.xml"] =
+    '<module name="SoftSensor" version="1.0"><library windows="kh_ss.dll"/><vmtype name="SoftSensor"/></module>'
+fs[ROOT .. "\\KeelHost\\keelhost.xml"] = "file"
+fileText[ROOT .. "\\KeelHost\\keelhost.xml"] =
+    '<hostvm_server><module_info name="SoftSensor" enable="0"/><module_info name="lua" enable="0"/></hostvm_server>'
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-frontsensor.xml"] = "file"
+fileText[legacyHostvmD .. "\\200-frontsensor.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="fs1"/></hostvm_fragment>'
+fs[legacyHostvmD .. "\\201-lua.xml"] = "file"
+fileText[legacyHostvmD .. "\\201-lua.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="lua" vmname="l1"/></hostvm_fragment>'
+fs[legacyHostvmD .. "\\100-ident.xml"] = "file"
+fileText[legacyHostvmD .. "\\100-ident.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="ident" vmname="id1"/></hostvm_fragment>'
+check(true, 3)
+assert(not fs[directory .. "\\200-frontsensor.xml"] and fs[directory .. "\\200-frontsensor.xml.disabled"] == "file",
+       "P1 #2: explicitly disabled default module vmtype is excluded and fragment disabled")
+assert(not fs[directory .. "\\201-lua.xml"] and fs[directory .. "\\201-lua.xml.disabled"] == "file",
+       "P1 #2: explicitly disabled built-in lua is excluded and fragment disabled")
+assert(fs[directory .. "\\100-ident.xml"] == "file", "P1 #2: non-disabled ident module stays active")
+
+-- P1 #2b: Pinned <module_info name="ExtMod" path="../PinnedExtMod"/> overrides same-named default
+-- module in KeelHost\modules\ExtMod\; vmtypes unique to the shadowed default module MUST NOT leak!
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[modulesDir .. "\\ExtMod"] = "dir"
+fs[modulesDir .. "\\ExtMod\\module.xml"] = "file"
+fileText[modulesDir .. "\\ExtMod\\module.xml"] =
+    '<module name="ExtMod" version="1.0"><library windows="kh_ext.dll"/><vmtype name="ExtNew"/><vmtype name="ExtLegacy"/></module>'
+fs[ROOT .. "\\PinnedExtMod"] = "dir"
+fs[ROOT .. "\\PinnedExtMod\\module.xml"] = "file"
+fileText[ROOT .. "\\PinnedExtMod\\module.xml"] =
+    '<module name="ExtMod" version="2.0"><library windows="kh_ext2.dll"/><vmtype name="ExtNew"/></module>'
+fs[ROOT .. "\\KeelHost\\keelhost.xml"] = "file"
+fileText[ROOT .. "\\KeelHost\\keelhost.xml"] =
+    '<hostvm_server><module_info name="ExtMod" path="../PinnedExtMod"/></hostvm_server>'
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\210-extnew.xml"] = "file"
+fileText[legacyHostvmD .. "\\210-extnew.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="ExtNew" vmname="n1"/></hostvm_fragment>'
+fs[legacyHostvmD .. "\\211-extlegacy.xml"] = "file"
+fileText[legacyHostvmD .. "\\211-extlegacy.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="ExtLegacy" vmname="o1"/></hostvm_fragment>'
+check(true, 2)
+assert(fs[directory .. "\\210-extnew.xml"] == "file",
+       "P1 #2: pinned module vmtype ExtNew remains active")
+assert(not fs[directory .. "\\211-extlegacy.xml"] and fs[directory .. "\\211-extlegacy.xml.disabled"] == "file",
+       "P1 #2: old vmtype ExtLegacy unique to shadowed default module is NOT retained")
+
+-- P1 #2c: Higher-priority --module-dir (prepend order: second --module-dir beats first, both beat
+-- default modules\) shadows same-named module without leaking shadowed vmtypes.
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[modulesDir .. "\\ExtMod"] = "dir"
+fs[modulesDir .. "\\ExtMod\\module.xml"] = "file"
+fileText[modulesDir .. "\\ExtMod\\module.xml"] =
+    '<module name="ExtMod" version="1.0"><library windows="kh_ext.dll"/><vmtype name="ExtV1"/></module>'
+fs["D:\\ModDir1"] = "dir"
+fs["D:\\ModDir1\\ExtMod"] = "dir"
+fs["D:\\ModDir1\\ExtMod\\module.xml"] = "file"
+fileText["D:\\ModDir1\\ExtMod\\module.xml"] =
+    '<module name="ExtMod" version="2.0"><library windows="kh_ext2.dll"/><vmtype name="ExtV2"/></module>'
+fs["D:\\ModDir2"] = "dir"
+fs["D:\\ModDir2\\ExtMod"] = "dir"
+fs["D:\\ModDir2\\ExtMod\\module.xml"] = "file"
+fileText["D:\\ModDir2\\ExtMod\\module.xml"] =
+    '<module name="ExtMod" version="3.0"><library windows="kh_ext3.dll"/><vmtype name="ExtV3"/></module>'
+registry["system\\currentcontrolset\\services\\hostvm"] = {
+    imagepath = '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" --module-dir D:\\ModDir1 --module-dir=D:\\ModDir2 daemon HostVM',
+}
+local vtSet, scanOk, scanStatus = CollectInstalledHostVmTypes(ROOT .. "\\KeelHost")
+assert(scanOk == true and scanStatus == "complete", "P1 #2c: prepend-order scan complete")
+assert(vtSet["ExtV3"] == true and not vtSet["ExtV2"] and not vtSet["ExtV1"],
+       "P1 #2c: last --module-dir prepended first wins over earlier --module-dir and default modules\\")
+
+-- P2 #3: Rigorous lexical XML parser tests: '>' inside quoted attribute, single-quoted attribute
+-- containing vmtype="...", entities, multi-line tags, CDATA, comments, multi-vmtype manifests,
+-- attribute name boundaries, and empty/missing vmtype attributes.
+do
+    -- Exact reviewer counterexample 1: '>' inside vmname must NOT truncate tag before vmtype!
+    local vts1 = ExtractFragmentVmTypes('<hostvm_fragment><subvm_info vmname="a>b" vmtype="SoftSensor"/></hostvm_fragment>')
+    assert(#vts1 == 1 and vts1[1] == "SoftSensor", "P2 #3: attribute containing '>' parsed accurately")
+
+    -- Exact reviewer counterexample 2: single-quoted vmpath containing vmtype="SoftSensor" must NOT fool parser!
+    local vts2 = ExtractFragmentVmTypes([[<hostvm_fragment><subvm_info vmpath='vmtype="SoftSensor"' vmtype='lua'/></hostvm_fragment>]])
+    assert(#vts2 == 1 and vts2[1] == "lua", "P2 #3: single-quoted attribute containing vmtype=\"...\" ignored")
+
+    -- Double-quoted attribute containing single-quoted vmtype='...'
+    local vts3 = ExtractFragmentVmTypes([[<hostvm_fragment><subvm_info vmpath="vmtype='SoftSensor'" vmtype="ident"/></hostvm_fragment>]])
+    assert(#vts3 == 1 and vts3[1] == "ident", "P2 #3: double-quoted attribute containing vmtype='...' ignored")
+
+    -- XML entities (named, decimal, hex, and non-double-unescaping &amp;gt;)
+    local vts4 = ExtractFragmentVmTypes(
+        '<hostvm_fragment>'
+        .. '<subvm_info vmname="a&gt;b" vmtype="Soft&amp;Sensor"/>'
+        .. '<subvm_info vmname="n2" vmtype="&#83;oft&#x32;"/>'
+        .. '<subvm_info vmname="n3" vmtype="Keep&amp;gt;Lit"/>'
+        .. '</hostvm_fragment>')
+    assert(#vts4 == 3 and vts4[1] == "Soft&Sensor" and vts4[2] == "Soft2" and vts4[3] == "Keep&gt;Lit",
+           "P2 #3: XML entity decoding (named/dec/hex/single-pass): " .. table.concat(vts4, ","))
+
+    -- Multi-line tag, whitespace around '=', comments, CDATA, attribute name boundaries, empty/missing vmtype
+    local vts5 = ExtractFragmentVmTypes(
+        '\239\187\191<?xml version="1.0" encoding="utf-8"?>\n'
+        .. '<hostvm_fragment>\n'
+        .. '  <!-- <subvm_info vmtype="CommentedBad"/> -->\n'
+        .. '  <![CDATA[<subvm_info vmtype="CdataBad"/>]]>\n'
+        .. '  <subvm_info\n'
+        .. '      my_vmtype="WrongPrefix"\n'
+        .. '      vmname = "line1 > line2"\n'
+        .. '      vmtype = "MultiLineType"\n'
+        .. '  />\n'
+        .. '  <subvm_info vmname="empty_vt" vmtype=""/>\n'
+        .. '  <subvm_info vmname="missing_vt"/>\n'
+        .. '</hostvm_fragment>\n')
+    assert(#vts5 == 1 and vts5[1] == "MultiLineType",
+           "P2 #3: multi-line, CDATA, comments, attr boundary, empty/missing vmtype")
+
+    -- Multi-vmtype manifest with entities, single quotes, '>' in attr, CDATA, and multi-line tags
+    local manifest, merr = ParseModuleManifest(
+        '<module\n  name="MultiMod"\n  desc="a>b"\n  version=\'1.0\'>\n'
+        .. '  <!-- <vmtype name="IgnoredComment"/> -->\n'
+        .. '  <![CDATA[<vmtype name="IgnoredCdata"/>]]>\n'
+        .. '  <library windows="kh_multi.dll"/>\n'
+        .. '  <vmtype desc=\'name="Fake"\' name=\'TypeA\'/>\n'
+        .. '  <vmtype name="Type&amp;B"/>\n'
+        .. '  <vmtype name=""/>\n'
+        .. '  <vmtype/>\n'
+        .. '</module>')
+    assert(manifest ~= nil and merr == nil and manifest.name == "MultiMod", "P2 #3: multi-vmtype manifest parsed")
+    assert(#manifest.vmtypes == 2 and manifest.vmtypes[1] == "TypeA" and manifest.vmtypes[2] == "Type&B",
+           "P2 #3: multi-vmtype manifest extracted exact active types")
+
+    -- End-to-end fragment guard with both exact reviewer counterexamples
+    reset()
+    _migrationNotices = {}
+    installDefaultModules()
+    fs[legacyHostvmD] = "dir"
+    fs[legacyHostvmD .. "\\200-gt-attr.xml"] = "file"
+    fileText[legacyHostvmD .. "\\200-gt-attr.xml"] =
+        '<hostvm_fragment><subvm_info vmname="a>b" vmtype="SoftSensor"/></hostvm_fragment>'
+    fs[legacyHostvmD .. "\\201-quoted-trap.xml"] = "file"
+    fileText[legacyHostvmD .. "\\201-quoted-trap.xml"] =
+        [[<hostvm_fragment><subvm_info vmpath='vmtype="SoftSensor"' vmtype='lua'/></hostvm_fragment>]]
+    check(true, 2)
+    assert(not fs[directory .. "\\200-gt-attr.xml"] and fs[directory .. "\\200-gt-attr.xml.disabled"] == "file",
+           "P2 #3 e2e: vmname='a>b' with missing SoftSensor properly disabled")
+    assert(fs[directory .. "\\201-quoted-trap.xml"] == "file" and not fs[directory .. "\\201-quoted-trap.xml.disabled"],
+           "P2 #3 e2e: vmpath='vmtype=\"SoftSensor\"' with vmtype='lua' kept active")
+end
+
+-- P2 #4a: Partial manifest read failure (ident readable, SoftSensor\module.xml unreadable) MUST
+-- be treated as partial_failure (NOT missing module) and conservatively preserve fragments!
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[modulesDir .. "\\SoftSensor"] = "dir"
+fs[modulesDir .. "\\SoftSensor\\module.xml"] = "file"
+fileText[modulesDir .. "\\SoftSensor\\module.xml"] =
+    '<module name="SoftSensor"><library windows="kh_ss.dll"/><vmtype name="SoftSensor"/></module>'
+failRead = "SoftSensor\\module.xml"
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-frontsensor.xml"] = "file"
+fs[directory .. "\\200-frontsensor.xml"] = "file"
+fileText[directory .. "\\200-frontsensor.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="fs1"/></hostvm_fragment>'
+local _, p4aOk, p4aStatus, p4aErrs = CollectInstalledHostVmTypes(ROOT .. "\\KeelHost")
+assert(p4aOk == false and p4aStatus == "partial_failure" and #p4aErrs == 1
+       and p4aErrs[1]:find("SoftSensor\\module.xml", 1, true),
+       "P2 #4a: partial manifest read failure reports partial_failure with path")
+check(true, 0)
+assert(fs[directory .. "\\200-frontsensor.xml"] == "file" and not fs[directory .. "\\200-frontsensor.xml.disabled"],
+       "P2 #4a: partial manifest read failure preserves existing active fragment")
+assert(logged("SoftSensor\\module.xml"), "P2 #4a: logs unreadable manifest path")
+
+-- P2 #4b: Custom module_dir enumeration failure while default modules\ succeeds MUST be treated
+-- as partial_failure and conservatively preserve fragments!
+reset()
+_migrationNotices = {}
+installDefaultModules()
+local customDir = "D:\\CustomMods"
+fs[customDir] = "dir"
+fs[ROOT .. "\\KeelHost\\keelhost.xml"] = "file"
+fileText[ROOT .. "\\KeelHost\\keelhost.xml"] =
+    '<hostvm_server><hostvm_info module_dir="' .. customDir .. '"/></hostvm_server>'
+failListDir = customDir
+fs[legacyHostvmD] = "dir"
+fs[legacyHostvmD .. "\\200-custom.xml"] = "file"
+fs[directory .. "\\200-custom.xml"] = "file"
+fileText[directory .. "\\200-custom.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="CustomOnly" vmname="c1"/></hostvm_fragment>'
+local _, p4bOk, p4bStatus, p4bErrs = CollectInstalledHostVmTypes(ROOT .. "\\KeelHost")
+assert(p4bOk == false and p4bStatus == "partial_failure" and #p4bErrs == 1
+       and p4bErrs[1]:find(customDir, 1, true),
+       "P2 #4b: directory enumeration failure reports partial_failure with path")
+check(true, 0)
+assert(fs[directory .. "\\200-custom.xml"] == "file" and not fs[directory .. "\\200-custom.xml.disabled"],
+       "P2 #4b: directory enumeration failure preserves existing active fragment")
+assert(logged(customDir), "P2 #4b: logs failed module directory path")
+
+-- P2 #5: Stray KeelHost\hostvm.d\ ONLY (no existing active XML in keelhost.d\, no legacy HostVM\
+-- sources, no pending marker) containing a missing-module fragment falls through to template init
+-- AND MUST still emit the disabled-fragment notice on both #selected > 0 and #selected == 0 exits!
+reset()
+_migrationNotices = {}
+installDefaultModules()
+fs[strayHostvmD] = "dir"
+fs[strayHostvmD .. "\\200-frontsensor.xml"] = "file"
+fileText[strayHostvmD .. "\\200-frontsensor.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="FrontSensor" vmname="frontsensor"/></hostvm_fragment>'
+check(true, 3)  -- 1 .disabled from stray + 2 template copies (100-ident.xml, 120-hostpy.xml)
+assert(not fs[directory .. "\\200-frontsensor.xml"] and fs[directory .. "\\200-frontsensor.xml.disabled"] == "file",
+       "P2 #5a: stray-only missing-module fragment backed up as .disabled")
+assert(fs[directory .. "\\100-ident.xml"] == "file" and fs[directory .. "\\120-hostpy.xml"] == "file",
+       "P2 #5a: default templates still initialized cleanly")
+assert(#_migrationNotices == 1 and _migrationNotices[1]:find("200-frontsensor.xml", 1, true),
+       "P2 #5a: notice emitted on template-copy exit path: " .. tostring(_migrationNotices[1]))
+
+reset()
+_migrationNotices = {}
+installDefaultModules()
+names.site = {"ident", "hostpy"}  -- #selected == 0 exit path!
+fs[strayHostvmD] = "dir"
+fs[strayHostvmD .. "\\200-frontsensor.xml"] = "file"
+fileText[strayHostvmD .. "\\200-frontsensor.xml"] =
+    '<hostvm_fragment><subvm_info vmtype="FrontSensor" vmname="frontsensor"/></hostvm_fragment>'
+check(true, 1)  -- 1 .disabled from stray, 0 templates selected
+assert(#_migrationNotices == 1 and _migrationNotices[1]:find("200-frontsensor.xml", 1, true),
+       "P2 #5b: notice emitted on #selected == 0 exit path: " .. tostring(_migrationNotices[1]))
 
 print("KeelHost template installer: " .. count .. " cases passed")
