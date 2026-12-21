@@ -12,11 +12,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
 	_In_ LPWSTR    lpCmdLine,
 	_In_ int       nCmdShow)
 {
-    TCHAR szSkinXML[16] = { 0 };
-    _stprintf_s(szSkinXML, sizeof(szSkinXML) / sizeof(TCHAR) - 1, _T("%d"), IDR_MAIN_XML);
+    LANGID uiLang = GetUserDefaultUILanguage();
+    if (PRIMARYLANGID(uiLang) == LANG_NEUTRAL) {
+        uiLang = GetSystemDefaultUILanguage();
+    }
+    const bool useChinese = (PRIMARYLANGID(uiLang) == LANG_CHINESE);
+    const int skinXmlId = useChinese ? IDR_MAIN_XML : IDR_MAIN_XML_EN;
 
-    LCID systemLCID = GetSystemDefaultLCID();
-    SetThreadLocale(systemLCID);
+    TCHAR szSkinXML[16] = { 0 };
+    _stprintf_s(szSkinXML, sizeof(szSkinXML) / sizeof(TCHAR) - 1, _T("%d"), skinXmlId);
 
     InstallXpress_Init_t init_t{
         hInstance,

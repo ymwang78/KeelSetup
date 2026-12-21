@@ -95,7 +95,7 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 | `FilePathChoose(title, default)` | Browse folder dialog |
 | `FilePathCreateShortCut(lnk, target, workdir, desc)` | Create shell shortcut |
 | `FilePathGetSpecialLocation(csidl)` | Get special folder path |
-| `FilePathUnzip(resIDs, dir, skipPrefixes)` | Async parallel extraction, at most 3 archives at a time in list order |
+| `FilePathUnzip(resIDs, dir, skipPrefixes)` | Async parallel extraction, at most 3 archives at a time in list order; also `FilePathUnzip(resID, dir[, notifyID])` for one archive. Called from the `RunAsyncPrepare` function, either form is queued and starts once that function returns. `FilePathUnzip(path, dir)` (an archive file) is not implemented and returns false |
 | `PackageInfo(resID)` | `{size, entries}` of an embedded INSTALLSOFT 7z (unpacked bytes, from the header), nil if absent |
 | `DiskFreeSpace(path)` | Free bytes on drive |
 
@@ -106,7 +106,7 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 | `ProcessKill(name)` | Kill process by name |
 | `RunAsAdmin()` | UAC elevation |
 | `SetupFailed(reason)` | Mark setup as failed (non-zero exit code); a silent `/s` install closes |
-| `ServiceState(name)` | Windows service state: "running", "stopped", "start_pending", ... ; nil if no such service |
+| `ServiceState(name)` | Windows service state: "running", "stopped", "start_pending", ... ; nil if no such service; `"unknown", win32Error` when it cannot be queried, which is neither stopped nor absent |
 | `Sleep(ms)` | Wait `ms` milliseconds (at most 60000), e.g. between two `ServiceState` reads |
 
 ### Registry

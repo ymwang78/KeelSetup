@@ -79,10 +79,10 @@ libsrc/InstallXpress/
 ### 文件操作
 | 函数 | 说明 |
 |------|------|
-| `FilePathUnzip(resID, destDir, notifyID)` | 解压单个嵌入资源（异步） |
+| `FilePathUnzip(resID, destDir, notifyID)` | 解压单个嵌入资源（异步）；在 `RunAsyncPrepare` 的准备函数里调用时与列表形式进同一队列，准备函数返回后才在 UI 线程开始 |
 | `FilePathUnzip({id1,id2,...}, destDir)` | 并行解压多个资源，最多同时 3 个、按列表顺序开始（异步，全部完成才触发 PostSetup） |
 | `PackageInfo(resID)` | 嵌入的 7z 包解压后大小与条目数 `{size, entries}`（只读包头），没有该资源返回 nil |
-| `FilePathUnzip(zipPath, destDir, notifyID)` | 解压磁盘文件（异步） |
+| `FilePathUnzip(zipPath, destDir, notifyID)` | 解压磁盘文件：尚未实现，直接返回 false，不启动线程 |
 | `FilePathExists(path)` | 路径是否存在 |
 | `FilePathMkdir(path)` | 递归创建目录 |
 | `FilePathDelete(path)` | 删除文件或目录；只读文件也会删掉 |
@@ -239,7 +239,7 @@ installx.FilePathUnzip(134, destDir, 134)
 -- 形式2：多资源ID列表（当前使用）
 installx.FilePathUnzip({134, 139}, destDir)
 
--- 形式3：磁盘文件路径
+-- 形式3：磁盘文件路径（尚未实现，返回 false）
 installx.FilePathUnzip("C:\\path\\to\\file.7z", destDir, 0)
 ```
 

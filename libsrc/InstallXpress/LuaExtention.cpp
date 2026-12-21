@@ -9,6 +9,7 @@
 #include "RegistryValue.h"
 #include "FileSecurity.h"
 #include "ProcessPath.h"
+#include "ServiceState.h"
 #include <ShlObj_core.h>
 #include <sstream>
 #include <iostream>
@@ -30,6 +31,17 @@
 #define DEBUG_LUAEXT
 
 static DuiLib::CPaintManagerUI* _pPaintManager = NULL;
+
+static void RunOnUiThread(const std::function<void()>& fn)
+{
+    CMainFrame* frame = CMainFrame::GetInstance();
+    if (frame != nullptr) {
+        frame->InvokeOnUiThread(fn);
+    }
+    else if (fn) {
+        fn();
+    }
+}
 
 static std::string _strVersion;
 
@@ -144,21 +156,30 @@ extern "C"
 static int l_DuiEnable(lua_State * L)
 {
     const char* ctrlName = luaL_checkstring(L, 1);
-    DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(
-        _pPaintManager == 0 ? 0 : _pPaintManager->FindControl(Utf82Unicode(ctrlName).c_str()));
-    if (ctrlName == nullptr || pControl == 0 || _pPaintManager == 0) {
+    if (ctrlName == nullptr || _pPaintManager == 0) {
         lua_pushboolean(L, false);
         return 1;
     }
-    if (lua_isboolean(L, 2)) {
-        pControl->SetEnabled(lua_toboolean(L, 2));
-        lua_pushboolean(L, true);
-        return 1;
-    }
-    else {
-        lua_pushboolean(L, pControl->IsEnabled());
-        return 1;
-    }
+    std::wstring wName = Utf82Unicode(ctrlName);
+    const bool hasBool = lua_isboolean(L, 2);
+    const bool setVal = hasBool ? (lua_toboolean(L, 2) != 0) : false;
+    bool result = false;
+    RunOnUiThread([&]() {
+        DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(wName.c_str()));
+        if (pControl == 0) {
+            result = false;
+            return;
+        }
+        if (hasBool) {
+            pControl->SetEnabled(setVal);
+            result = true;
+        }
+        else {
+            result = pControl->IsEnabled();
+        }
+    });
+    lua_pushboolean(L, result);
+    return 1;
 }
 
 extern "C"
@@ -179,25 +200,34 @@ extern "C"
 static int l_DuiOptionSelect(lua_State* L)
 {
     const char* btnName = luaL_checkstring(L, 1);
-    DuiLib::COptionUI* pOptionUI = dynamic_cast<DuiLib::COptionUI*>(
-        _pPaintManager == 0 ? 0 : _pPaintManager->FindControl(Utf82Unicode(btnName).c_str()));
-    if (btnName == nullptr || pOptionUI == 0 || _pPaintManager == 0) {
+    if (btnName == nullptr || _pPaintManager == 0) {
         lua_pushboolean(L, false);
         return 1;
     }
-    if (lua_isboolean(L, 2)) {
-        // DuiOptionSelect(name, selected, false) changes the option without sending
-        // selectchanged, so a script that syncs related options from OnSelChanged is not
-        // re-entered for every option it sets.
-        bool notify = !lua_isboolean(L, 3) || lua_toboolean(L, 3);
-        pOptionUI->Selected(lua_toboolean(L, 2) != 0, notify);
-        lua_pushboolean(L, true);
-        return 1;
-    }
-    else {
-        lua_pushboolean(L, pOptionUI->IsSelected());
-        return 1;
-    }
+    std::wstring wName = Utf82Unicode(btnName);
+    const bool hasBool = lua_isboolean(L, 2);
+    const bool setVal = hasBool ? (lua_toboolean(L, 2) != 0) : false;
+    const bool notify = !lua_isboolean(L, 3) || (lua_toboolean(L, 3) != 0);
+    bool result = false;
+    RunOnUiThread([&]() {
+        DuiLib::COptionUI* pOptionUI = dynamic_cast<DuiLib::COptionUI*>(_pPaintManager->FindControl(wName.c_str()));
+        if (pOptionUI == 0) {
+            result = false;
+            return;
+        }
+        if (hasBool) {
+            // DuiOptionSelect(name, selected, false) changes the option without sending
+            // selectchanged, so a script that syncs related options from OnSelChanged is not
+            // re-entered for every option it sets.
+            pOptionUI->Selected(setVal, notify);
+            result = true;
+        }
+        else {
+            result = pOptionUI->IsSelected();
+        }
+    });
+    lua_pushboolean(L, result);
+    return 1;
 }
 
 // DuiAttribute(name, attribute, value): sets any skin XML attribute of a control at run time,
@@ -208,15 +238,25 @@ static int l_DuiAttribute(lua_State* L)
     const char* ctrlName = luaL_checkstring(L, 1);
     const char* attrName = luaL_checkstring(L, 2);
     const char* attrValue = luaL_checkstring(L, 3);
-    DuiLib::CControlUI* pControl =
-        _pPaintManager == 0 ? 0 : _pPaintManager->FindControl(Utf82Unicode(ctrlName).c_str());
-    if (pControl == 0) {
+    if (ctrlName == nullptr || attrName == nullptr || attrValue == nullptr || _pPaintManager == 0) {
         lua_pushboolean(L, false);
         return 1;
     }
-    pControl->SetAttribute(Utf82Unicode(attrName).c_str(), Utf82Unicode(attrValue).c_str());
-    pControl->Invalidate();
-    lua_pushboolean(L, true);
+    std::wstring wName = Utf82Unicode(ctrlName);
+    std::wstring wAttr = Utf82Unicode(attrName);
+    std::wstring wVal = Utf82Unicode(attrValue);
+    bool ok = false;
+    RunOnUiThread([&]() {
+        DuiLib::CControlUI* pControl = _pPaintManager->FindControl(wName.c_str());
+        if (pControl == 0) {
+            ok = false;
+            return;
+        }
+        pControl->SetAttribute(wAttr.c_str(), wVal.c_str());
+        pControl->Invalidate();
+        ok = true;
+    });
+    lua_pushboolean(L, ok);
     return 1;
 }
 
@@ -228,28 +268,41 @@ static int l_DuiProgress(lua_State * L)
         lua_pushnil(L);
         return 1;
     }
-    DuiLib::CProgressUI* pControl = dynamic_cast<DuiLib::CProgressUI*>(_pPaintManager->FindControl(Utf82Unicode(ctrlName).c_str()));
-    if (pControl == 0) {
-        if (lua_isnone(L, 2))
-            lua_pushinteger(L, 0);
-        else
-            lua_pushboolean(L, false);
-        return 1;
-    }
-    if (lua_isnone(L, 2)) {
-        lua_pushinteger(L, pControl->GetValue());
-        return 1;
-    }
-    else if (lua_isinteger(L, 2)) {
-        pControl->SetValue((int)lua_tointeger(L, 2));
-        lua_pushboolean(L, true);
-        if (lua_isstring(L, 3)) {
-            const char* text = luaL_checkstring(L, 3);
-            pControl->SetText(Utf82Unicode(text).c_str());
+    std::wstring wName = Utf82Unicode(ctrlName);
+    const bool isGet = lua_isnone(L, 2);
+    const bool isSetInt = !isGet && lua_isinteger(L, 2);
+    const int setVal = isSetInt ? (int)lua_tointeger(L, 2) : 0;
+    const bool hasText = isSetInt && lua_isstring(L, 3);
+    std::wstring wText = hasText ? Utf82Unicode(luaL_checkstring(L, 3)) : std::wstring();
+    bool found = false;
+    int gotVal = 0;
+    RunOnUiThread([&]() {
+        DuiLib::CProgressUI* pControl = dynamic_cast<DuiLib::CProgressUI*>(_pPaintManager->FindControl(wName.c_str()));
+        if (pControl == 0) {
+            found = false;
+            return;
         }
+        found = true;
+        if (isGet) {
+            gotVal = pControl->GetValue();
+        }
+        else if (isSetInt) {
+            pControl->SetValue(setVal);
+            if (hasText) {
+                pControl->SetText(wText.c_str());
+            }
+        }
+    });
+    if (!found) {
+        if (isGet) lua_pushinteger(L, 0);
+        else lua_pushboolean(L, false);
         return 1;
     }
-    lua_pushboolean(L, false);
+    if (isGet) {
+        lua_pushinteger(L, gotVal);
+        return 1;
+    }
+    lua_pushboolean(L, isSetInt);
     return 1;
 }
 
@@ -262,13 +315,17 @@ static int l_DuiSetBkImage(lua_State * L)
         lua_pushboolean(L, false);
         return 1;
     }
-    DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(Utf82Unicode(ctrlName).c_str()));
-    if (pControl) {
-        pControl->SetBkImage(Utf82Unicode(imgDesc).c_str());
-        lua_pushboolean(L, true);
-        return 1;
-    }
-    lua_pushboolean(L, false);
+    std::wstring wName = Utf82Unicode(ctrlName);
+    std::wstring wImg = Utf82Unicode(imgDesc);
+    bool ok = false;
+    RunOnUiThread([&]() {
+        DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(wName.c_str()));
+        if (pControl) {
+            pControl->SetBkImage(wImg.c_str());
+            ok = true;
+        }
+    });
+    lua_pushboolean(L, ok);
     return 1;
 }
 
@@ -280,69 +337,62 @@ static int l_DuiText(lua_State * L)
         lua_pushboolean(L, false);
         return 1;
     }
-    DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(Utf82Unicode(ctrlName).c_str()));
-    if (pControl == 0) {
-        if (lua_isnil(L, 2))
-            lua_pushstring(L, "");
-        else
-            lua_pushboolean(L, false);
-        return 1;
-    }
-    if (lua_isnil(L, 2)) {
-        CDuiString text = pControl->GetText();
-        lua_pushstring(L, UnicodeToUtf8(std::wstring(text)).c_str());
+    std::wstring wName = Utf82Unicode(ctrlName);
+    if (lua_isnoneornil(L, 2)) {
+        std::string utf8Text;
+        RunOnUiThread([&]() {
+            DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(wName.c_str()));
+            if (pControl != 0) {
+                CDuiString text = pControl->GetText();
+                utf8Text = UnicodeToUtf8(std::wstring(text));
+            }
+        });
+        lua_pushstring(L, utf8Text.c_str());
         return 1;
     }
     else if (lua_isinteger(L, 2)) {
-        do {
-            int nID = (int)lua_tointeger(L, 2);
-            const wchar_t* rcType = L"REGCONTENT";
-            std::wstring rcStr;
-            if (lua_isstring(L, 3)) {
-                rcStr = Utf82Unicode(lua_tostring(L, 3));
-                rcType = rcStr.c_str();
-            }
-            HRSRC hResource = ::FindResource(_pPaintManager->GetResourceDll(), MAKEINTRESOURCE(nID), rcType);
-            if (hResource == NULL)
-                break;
-            DWORD dwSize = 0;
+        int nID = (int)lua_tointeger(L, 2);
+        std::wstring rcType = lua_isstring(L, 3) ? Utf82Unicode(lua_tostring(L, 3)) : L"REGCONTENT";
+        bool ok = false;
+        RunOnUiThread([&]() {
+            DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(wName.c_str()));
+            if (pControl == 0) return;
+            HRSRC hResource = ::FindResource(_pPaintManager->GetResourceDll(), MAKEINTRESOURCE(nID), rcType.c_str());
+            if (hResource == NULL) return;
             HGLOBAL hGlobal = ::LoadResource(_pPaintManager->GetResourceDll(), hResource);
             if (hGlobal == NULL) {
 #if defined(WIN32) && !defined(UNDER_CE)
                 ::FreeResource(hResource);
 #endif
-                break;
+                return;
             }
-            dwSize = ::SizeofResource(_pPaintManager->GetResourceDll(), hResource);
-            if (dwSize == 0) break;
-
-            std::unique_ptr<char> pRegContent(new char[dwSize + 1]);
+            DWORD dwSize = ::SizeofResource(_pPaintManager->GetResourceDll(), hResource);
+            if (dwSize == 0) return;
+            std::unique_ptr<char[]> pRegContent(new char[dwSize + 1]);
             memset(pRegContent.get(), 0, dwSize + 1);
-
-            if (pRegContent.get() != NULL) {
-                ::CopyMemory(pRegContent.get(), (char*)::LockResource(hGlobal), dwSize);
-            }
+            ::CopyMemory(pRegContent.get(), (char*)::LockResource(hGlobal), dwSize);
 #if defined(WIN32) && !defined(UNDER_CE)
             ::FreeResource(hResource);
 #endif
-            if (pRegContent.get() == NULL) break;
             std::string strText(pRegContent.get());
-
             std::wstring wstrContent = CTypeConvertUtil::StringToWstring(strText);
             pControl->SetText(wstrContent.c_str());
-
-            lua_pushboolean(L, true);
-            return 1;
-
-        } while (0);
-
-        lua_pushboolean(L, 0);
+            ok = true;
+        });
+        lua_pushboolean(L, ok);
         return 1;
     }
     else if (lua_isstring(L, 2)) {
-        const char* text = luaL_checkstring(L, 2);
-        pControl->SetText(Utf82Unicode(text).c_str());
-        lua_pushboolean(L, true);
+        std::wstring wText = Utf82Unicode(luaL_checkstring(L, 2));
+        bool ok = false;
+        RunOnUiThread([&]() {
+            DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(wName.c_str()));
+            if (pControl != 0) {
+                pControl->SetText(wText.c_str());
+                ok = true;
+            }
+        });
+        lua_pushboolean(L, ok);
         return 1;
     }
     lua_pushboolean(L, false);
@@ -357,26 +407,37 @@ static int l_DuiTextColor(lua_State * L)
         lua_pushboolean(L, false);
         return 1;
     }
-    DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(Utf82Unicode(ctrlName).c_str()));
-    if (pControl == 0) {
-        if (lua_isnone(L, 2))
-            lua_pushinteger(L, 0);
-        else
-            lua_pushboolean(L, false);
+    std::wstring wName = Utf82Unicode(ctrlName);
+    const bool isGet = lua_isnone(L, 2);
+    const bool isSetInt = !isGet && lua_isinteger(L, 2);
+    const DWORD colorVal = isSetInt ? (DWORD)lua_tointeger(L, 2) : 0;
+    bool found = false;
+    DWORD gotColor = 0;
+    RunOnUiThread([&]() {
+        DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(wName.c_str()));
+        if (pControl == 0) {
+            found = false;
+            return;
+        }
+        found = true;
+        if (isGet) {
+            gotColor = pControl->GetTextColor();
+        }
+        else if (isSetInt) {
+            pControl->SetTextColor(colorVal);
+        }
+    });
+    if (!found) {
+        if (isGet) lua_pushinteger(L, 0);
+        else lua_pushboolean(L, false);
         return 1;
     }
-    if (lua_isnone(L, 2)) {
-        lua_pushinteger(L, pControl->GetTextColor());
+    if (isGet) {
+        lua_pushinteger(L, gotColor);
         return 1;
     }
-    else if (lua_isinteger(L, 2)) {
-        pControl->SetTextColor((DWORD)lua_tointeger(L, 2));
-        lua_pushboolean(L, true);
-        return 1;
-    }
-    lua_pushboolean(L, false);
+    lua_pushboolean(L, isSetInt);
     return 1;
-
 }
 
 extern "C"
@@ -387,20 +448,25 @@ static int l_DuiVisible(lua_State * L)
         lua_pushboolean(L, false);
         return 1;
     }
-    DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(Utf82Unicode(ctrlName).c_str()));
-
-    if (pControl) {
-        if (lua_isboolean(L, 2)) {
-            pControl->SetVisible(lua_toboolean(L, 2));
-            lua_pushboolean(L, true);
-            return 1;
+    std::wstring wName = Utf82Unicode(ctrlName);
+    const bool hasBool = lua_isboolean(L, 2);
+    const bool setVal = hasBool ? (lua_toboolean(L, 2) != 0) : false;
+    bool result = false;
+    RunOnUiThread([&]() {
+        DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(wName.c_str()));
+        if (pControl == 0) {
+            result = false;
+            return;
+        }
+        if (hasBool) {
+            pControl->SetVisible(setVal);
+            result = true;
         }
         else {
-            lua_pushboolean(L, pControl->IsVisible());
-            return 1;
+            result = pControl->IsVisible();
         }
-    }
-    lua_pushboolean(L, false);
+    });
+    lua_pushboolean(L, result);
     return 1;
 }
 
@@ -412,21 +478,36 @@ static int l_DuiTabSelect(lua_State * L)
         lua_pushboolean(L, false);
         return 1;
     }
-
-    DuiLib::CTabLayoutUI* pControl = dynamic_cast<DuiLib::CTabLayoutUI*>(_pPaintManager->FindControl(Utf82Unicode(ctrlName).c_str()));
-    if (pControl == 0) {
+    std::wstring wName = Utf82Unicode(ctrlName);
+    const bool isSetInt = lua_isinteger(L, 2);
+    const int tabIdx = isSetInt ? (int)lua_tointeger(L, 2) : 0;
+    bool found = false;
+    bool setOk = false;
+    int curSel = 0;
+    RunOnUiThread([&]() {
+        DuiLib::CTabLayoutUI* pControl = dynamic_cast<DuiLib::CTabLayoutUI*>(_pPaintManager->FindControl(wName.c_str()));
+        if (pControl == 0) {
+            found = false;
+            return;
+        }
+        found = true;
+        if (isSetInt) {
+            setOk = pControl->SelectItem(tabIdx);
+        }
+        else {
+            curSel = pControl->GetCurSel();
+        }
+    });
+    if (!found) {
         lua_pushboolean(L, false);
         return 1;
     }
-
-    if (lua_isinteger(L, 2)) {
-        lua_pushboolean(L, pControl->SelectItem((int)lua_tointeger(L, 2)));
+    if (isSetInt) {
+        lua_pushboolean(L, setOk);
         return 1;
     }
-    else {
-        lua_pushinteger(L, pControl->GetCurSel());
-        return 1;
-    }
+    lua_pushinteger(L, curSel);
+    return 1;
 }
 
 extern "C"
@@ -437,57 +518,63 @@ static int l_DuiWindowPos(lua_State * L)
         lua_pushboolean(L, false);
         return 1;
     }
-    if (0 == strcmp(ctrlName, "_MainFrame")) {
-        HWND hWnd = _pPaintManager->GetPaintWindow();
-        if (!::IsWindow(hWnd)) {
-            if (lua_isnil(L, 2))
-                lua_pushinteger(L, 0);
-            else
-                lua_pushboolean(L, false);
-            return 1;
+    const bool isMainFrame = (0 == strcmp(ctrlName, "_MainFrame"));
+    std::wstring wName = isMainFrame ? std::wstring() : Utf82Unicode(ctrlName);
+    const bool isGet = lua_isnone(L, 2);
+    const bool isSet = lua_isinteger(L, 2) && lua_isinteger(L, 3) && lua_isinteger(L, 4) && lua_isinteger(L, 5);
+    const LONG x = isSet ? (LONG)lua_tointeger(L, 2) : 0;
+    const LONG y = isSet ? (LONG)lua_tointeger(L, 3) : 0;
+    const LONG w = isSet ? (LONG)lua_tointeger(L, 4) : 0;
+    const LONG h = isSet ? (LONG)lua_tointeger(L, 5) : 0;
+    bool found = false;
+    bool setOk = false;
+    RECT rc{};
+    RunOnUiThread([&]() {
+        if (isMainFrame) {
+            HWND hWnd = _pPaintManager->GetPaintWindow();
+            if (!::IsWindow(hWnd)) {
+                found = false;
+                return;
+            }
+            found = true;
+            if (isGet) {
+                GetWindowRect(hWnd, &rc);
+            }
+            else if (isSet) {
+                ::SetWindowPos(hWnd, NULL, x, y, w, h, SWP_NOMOVE | SWP_NOZORDER);
+                setOk = true;
+            }
         }
-        if (lua_isnone(L, 2)) {
-            RECT rc{};
-            GetWindowRect(hWnd, &rc);
-            lua_pushinteger(L, rc.left);
-            lua_pushinteger(L, rc.top);
-            lua_pushinteger(L, rc.right - rc.left);
-            lua_pushinteger(L, rc.bottom - rc.top);
-            return 4;
+        else {
+            DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(wName.c_str()));
+            if (pControl == 0) {
+                found = false;
+                return;
+            }
+            found = true;
+            if (isGet) {
+                rc = pControl->GetPos();
+            }
+            else if (isSet) {
+                pControl->SetPos(RECT{ x, y, w, h });
+                setOk = true;
+            }
         }
-        else if (lua_isinteger(L, 2) && lua_isinteger(L, 3) && lua_isinteger(L, 4) && lua_isinteger(L, 5)) {
-            ::SetWindowPos(hWnd, NULL, (LONG)lua_tointeger(L, 2), (LONG)lua_tointeger(L, 3), (LONG)lua_tointeger(L, 4), (LONG)lua_tointeger(L, 5), SWP_NOMOVE | SWP_NOZORDER);
-            lua_pushboolean(L, true);
-            return 1;
-        }
-        lua_pushboolean(L, false);
+    });
+    if (!found) {
+        if (isGet || lua_isnil(L, 2)) lua_pushinteger(L, 0);
+        else lua_pushboolean(L, false);
         return 1;
     }
-    else { //not tested
-        DuiLib::CControlUI* pControl = dynamic_cast<DuiLib::CControlUI*>(_pPaintManager->FindControl(Utf82Unicode(ctrlName).c_str()));
-        if (pControl == 0) {
-            if (lua_isnone(L, 2))
-                lua_pushinteger(L, 0);
-            else
-                lua_pushboolean(L, false);
-            return 1;
-        }
-        if (lua_isnone(L, 2)) {
-            const RECT& rc = pControl->GetPos();
-            lua_pushinteger(L, rc.left);
-            lua_pushinteger(L, rc.top);
-            lua_pushinteger(L, rc.right - rc.left);
-            lua_pushinteger(L, rc.bottom - rc.top);
-            return 4;
-        }
-        else if (lua_isinteger(L, 2) && lua_isinteger(L, 3) && lua_isinteger(L, 4) && lua_isinteger(L, 5)) {
-            pControl->SetPos(RECT{ (LONG)lua_tointeger(L, 2), (LONG)lua_tointeger(L, 3), (LONG)lua_tointeger(L, 4), (LONG)lua_tointeger(L, 5) });
-            lua_pushboolean(L, true);
-            return 1;
-        }
-        lua_pushboolean(L, false);
-        return 1;
+    if (isGet) {
+        lua_pushinteger(L, rc.left);
+        lua_pushinteger(L, rc.top);
+        lua_pushinteger(L, rc.right - rc.left);
+        lua_pushinteger(L, rc.bottom - rc.top);
+        return 4;
     }
+    lua_pushboolean(L, setOk);
+    return 1;
 }
 
 
@@ -552,7 +639,6 @@ static int l_FilePathCreateShortCut(lua_State * L)
     ppf->Release();
     plink->Release();
     lua_pushboolean(L, false);
-    ::CoUninitialize();
     return 1;
 }
 
@@ -943,9 +1029,16 @@ static int l_FilePathMakeDir(lua_State * L)
 
 }
 
+// FilePathUnzip(resourceIDs | jobs, dir[, skipPrefixes]) or FilePathUnzip(resourceID, dir[, notifyID]):
+// true when extraction started, or (called from the PrepareInstall worker) was queued to start
+// once that function returns. FilePathUnzip(path, dir) is not implemented and returns false.
 extern "C"
 static int l_FilePathUnzipAsync(lua_State * L)
 {
+    if (CMainFrame::GetInstance() == nullptr) {
+        lua_pushboolean(L, false);
+        return 1;
+    }
     if (lua_istable(L, 1)) {
         std::vector<UINT> resourceIDs;
         std::vector<InstallXpress_UnzipJob> jobs;
@@ -1077,7 +1170,7 @@ static int l_ProcessExecute(lua_State * L)
     if (lua_isinteger(L, 3))
         wait_sec = (int)lua_tointeger(L, 3);
 
-    APPLOG(LOG_TRACE)("%s: %s\n", "ProcessExecute", strCommand);
+    APPLOG(LOG_TRACE)("%s: %s\n", "ProcessExecute", cmd ? cmd : "");
 
     if (cmd == nullptr) {
         lua_pushboolean(L, false);
@@ -1348,6 +1441,32 @@ static int l_SysACP(lua_State * L)
     return 1;
 }
 
+// SysUILang(): "zh" when Windows display UI language is Chinese (matching GetUserDefaultUILanguage
+// with fallback to GetSystemDefaultUILanguage), otherwise "en".
+extern "C"
+static int l_SysUILang(lua_State* L)
+{
+    LANGID uiLang = GetUserDefaultUILanguage();
+    if (PRIMARYLANGID(uiLang) == LANG_NEUTRAL) {
+        uiLang = GetSystemDefaultUILanguage();
+    }
+    lua_pushstring(L, PRIMARYLANGID(uiLang) == LANG_CHINESE ? "zh" : "en");
+    return 1;
+}
+
+// RunAsyncPrepare(funcName): records the named zero-arg Lua preparation function to be launched
+// on a background worker thread immediately after the outermost UI Lua callback returns, ensuring
+// lua_State* is never accessed concurrently by UI and worker threads.
+extern "C"
+static int l_RunAsyncPrepare(lua_State* L)
+{
+    const char* funcName = luaL_checkstring(L, 1);
+    CMainFrame* frame = CMainFrame::GetInstance();
+    bool ok = (frame != nullptr && funcName != nullptr && frame->RequestAsyncPrepare(funcName));
+    lua_pushboolean(L, ok);
+    return 1;
+}
+
 // SysGetArg(name): the installer's command-line argument /name=value (also -name=value or
 // --name=value; the name is case-insensitive). Returns the value, true for a bare /name, or nil
 // when the argument is absent. RunAsAdmin passes the arguments on to the elevated process.
@@ -1398,36 +1517,27 @@ static int l_Sleep(lua_State* L)
 
 // ServiceState(name): the current state of a Windows service, as "running", "stopped",
 // "start_pending", "stop_pending", "continue_pending", "pause_pending" or "paused"; nil when no
-// service has that name or it cannot be queried.
+// service has that name (ERROR_SERVICE_DOES_NOT_EXIST); "unknown" and the Win32 error when the
+// service control manager cannot tell (not reachable, access denied, a failed query), which a
+// caller must take neither for stopped nor for absent.
 extern "C"
 static int l_ServiceState(lua_State* L)
 {
     std::wstring name = Utf82Unicode(luaL_checkstring(L, 1));
-    const char* state = nullptr;
-    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (manager != NULL) {
-        SC_HANDLE service = OpenServiceW(manager, name.c_str(), SERVICE_QUERY_STATUS);
-        if (service != NULL) {
-            SERVICE_STATUS_PROCESS status{};
-            DWORD needed = 0;
-            if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (LPBYTE)&status, sizeof(status), &needed)) {
-                switch (status.dwCurrentState) {
-                case SERVICE_RUNNING: state = "running"; break;
-                case SERVICE_STOPPED: state = "stopped"; break;
-                case SERVICE_START_PENDING: state = "start_pending"; break;
-                case SERVICE_STOP_PENDING: state = "stop_pending"; break;
-                case SERVICE_CONTINUE_PENDING: state = "continue_pending"; break;
-                case SERVICE_PAUSE_PENDING: state = "pause_pending"; break;
-                case SERVICE_PAUSED: state = "paused"; break;
-                }
-            }
-            CloseServiceHandle(service);
-        }
-        CloseServiceHandle(manager);
+    ServiceStateResult result = queryServiceState(name);
+    switch (result.kind) {
+    case ServiceStateResult::Known:
+        lua_pushstring(L, result.state);
+        return 1;
+    case ServiceStateResult::Absent:
+        lua_pushnil(L);
+        return 1;
+    default:
+        APPLOG(LOG_ERROR)("ServiceState: %s cannot be queried (error %lu)\n", UnicodeToUtf8(name).c_str(), result.error);
+        lua_pushstring(L, "unknown");
+        lua_pushinteger(L, (lua_Integer)result.error);
+        return 2;
     }
-    if (state != nullptr) lua_pushstring(L, state);
-    else lua_pushnil(L);
-    return 1;
 }
 
 // SetupFailed(reason): setup cannot start or go on. Records the failure for the exit code,
@@ -1781,6 +1891,7 @@ static const luaL_Reg reglib[] = {
     {"ProcessStopAtPath", l_ProcessStopAtPath},
 
     {"RunAsAdmin", l_RunAsAdmin},
+    {"RunAsyncPrepare", l_RunAsyncPrepare},
     {"ServiceState", l_ServiceState},
     {"Sleep", l_Sleep},
     {"SetupFailed", l_SetupFailed},
@@ -1792,6 +1903,7 @@ static const luaL_Reg reglib[] = {
     {"RegDeleteKey", l_RegDeleteKey},
 
     {"SysACP", l_SysACP},
+    {"SysUILang", l_SysUILang},
     {"SysEnvSet", l_SysEnvSet},
     {"SysGetArch", l_SysGetArch},
     {"SysGetArg", l_SysGetArg},
@@ -2094,7 +2206,7 @@ public:
     {
         lua_rawgeti(m_vm, LUA_REGISTRYINDEX, m_func);
         if (!call(0, 1)) {
-            return true;  // already logged by call(); a Lua error has never failed the installation
+            return false;  // already logged by call(); a Lua error must fail the installation
         }
         bool explicit_false = lua_isboolean(m_vm, -1) && !lua_toboolean(m_vm, -1);
         lua_pop(m_vm, 1);
@@ -2108,6 +2220,49 @@ bool InstallLua::PostSetup()
 {
     LuaStatusFunction func(lua_, "PostSetup");
     return func();
+}
+
+bool InstallLua::CallStrictStatusFunction(const std::string& funcName)
+{
+    lua_getglobal(lua_, funcName.c_str());
+    if (!lua_isfunction(lua_, -1)) {
+        lua_pop(lua_, 1);
+        APPLOG(Log::LOG_ERROR)("[Lua] Strict function not found: %s\n", funcName.c_str());
+        return false;
+    }
+    lua_pushcfunction(lua_, [](lua_State* L) -> int {
+        luaL_traceback(L, L, lua_tostring(L, 1), 1);
+        return 1;
+    });
+    lua_insert(lua_, -2);
+    int handlerIdx = lua_gettop(lua_) - 1;
+    int status = lua_pcall(lua_, 0, 1, handlerIdx);
+    lua_remove(lua_, handlerIdx);
+    if (status != 0) {
+        const char* err = lua_tostring(lua_, -1);
+        if (err) {
+            APPLOG(Log::LOG_ERROR)("[Lua] Strict function %s raised error: %s\n", funcName.c_str(), err);
+            OutputDebugStringA(err);
+            OutputDebugStringA("\n");
+        }
+        lua_pop(lua_, 1);
+        return false;
+    }
+    bool ok = lua_isboolean(lua_, -1) && (lua_toboolean(lua_, -1) != 0);
+    lua_pop(lua_, 1);
+    return ok;
+}
+
+void InstallLua::CallVoidIfExists(const std::string& funcName)
+{
+    lua_getglobal(lua_, funcName.c_str());
+    if (!lua_isfunction(lua_, -1)) {
+        lua_pop(lua_, 1);
+        return;
+    }
+    lua_pop(lua_, 1);
+    lua_function<void> func(lua_, funcName);
+    func();
 }
 
 

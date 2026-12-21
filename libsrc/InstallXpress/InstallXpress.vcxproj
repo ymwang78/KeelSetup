@@ -27,6 +27,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="7ZLookInStream.h" />
+    <ClInclude Include="AsyncInstallState.h" />
     <ClInclude Include="InstallXpress.h" />
     <ClInclude Include="LuaExtention.h" />
     <ClInclude Include="MainFrame.h" />

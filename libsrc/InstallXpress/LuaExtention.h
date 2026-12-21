@@ -365,6 +365,13 @@ public:
     // Lua error both count as success, which is how scripts written before this contract behave.
     bool PostSetup();
 
+    // Calls a zero-arg Lua status function with strict semantics: returns true ONLY when the
+    // function exists, pcall succeeds with no Lua error, and it returns boolean true.
+    bool CallStrictStatusFunction(const std::string& funcName);
+
+    // Calls a zero-arg Lua function if it exists in the global table (no-op if undefined).
+    void CallVoidIfExists(const std::string& funcName);
+
     std::string QueryByKey_String(const std::string& keyName);
 
     bool QueryByKey_Bool(const std::string& keyName);
