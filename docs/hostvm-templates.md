@@ -74,5 +74,25 @@ included. The new command line goes to the service control manager through
 `installx.ServiceSetBinaryPath` (`ChangeServiceConfigW`), never through `ProcessExecute`, which
 would expand `%VAR%` in the installer's own environment. It is checked before it is written, and
 must read back exactly as written. Otherwise the old ImagePath is put back and setup fails, and the
-paused service runs the old command line again. The legacy `HostVM\HostVM.exe` stays until the
-service runs `KeelHost.exe`.
+paused service runs the old command line again.
+
+Before PostSetup configures and starts the host service, it reads again what the service is started
+with: its ImagePath and the type it is stored as, and `KEELHOST_MODULE_PATH` from its `Environment`
+and from the system environment. It does this whether the service runs `HostVM.exe` or already runs
+`KeelHost.exe`:
+
+- Nothing changed since the scan: nothing to do.
+- The same executable with other `--module-dir` arguments, or another `KEELHOST_MODULE_PATH`: the
+  modules are scanned again. Every fragment this setup migrated, kept or disabled gets the state the
+  new scan calls for. One it disabled is put back when the new scan finds its modules or cannot
+  settle them; one it left active is disabled when the new scan finds a vmtype of it missing. The
+  finish page lists the fragments disabled after that. A fragment that cannot be put back or
+  disabled fails setup.
+- Another executable: setup fails, and the service is neither changed nor started.
+
+The legacy `HostVM\HostVM.exe` and `hostctrl.exe`, and pyhostvm in WinPy313, stay until the host
+service runs `KeelHost.exe` and its start is confirmed. If `KeelHost.exe` does not start, the old
+ImagePath is put back and the paused service runs the old `HostVM.exe` again; one that was stopped
+stays stopped. That happens only while the ImagePath is still the one setup wrote: one changed by
+anything else is neither put back nor started. If a legacy file cannot be removed once
+`KeelHost.exe` runs, setup fails, and the service keeps running.
