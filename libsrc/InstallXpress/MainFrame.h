@@ -56,7 +56,7 @@ public:
 	void OnInstallFailed(const char* stage);
 	bool IsOnUiThread() const;
 	void InvokeOnUiThread(const std::function<void()>& fn);
-	bool RunAsyncPrepare(const std::string& luaFuncName);
+	bool RequestAsyncPrepare(const std::string& luaFuncName);
 	
 public:
 	static	unsigned int _stdcall InstallThread(void* param);
@@ -65,13 +65,20 @@ public:
 	CPaintManagerUI& PaintManager() { return m_PaintManager; }
 
 private:
-	void SetWorkerThread(HANDLE hThread);
+	bool HasActiveWorker() const;
+	void JoinAndCloseThread(HANDLE& hThread);
+	void FlushPendingAsyncPrepare();
+	void StartAsyncPrepareThread(const std::string& luaFuncName);
 	void StartAsyncPostSetup();
+	void StartAsyncAbortCleanup(const char* stage, bool markFailed);
+	void MaybeCompletePendingClose();
+	void InitLocalizedStrings();
 
     InstallXpress_Init_t* m_pInit;
 	bool m_bcloseInstall;
 	bool m_bWindowInitialized;
 	std::wstring m_strAppExePath;
+	std::wstring m_strInstallFailedText;
 
 	CDirUtility  m_dirUtility;
 	std::mutex m_resMutex;
@@ -84,9 +91,16 @@ private:
 
 	DWORD m_uiThreadId;
 	std::atomic<bool> m_bLuaBusyOnWorker;
+	std::atomic<bool> m_bUnzipRunning;
+	std::atomic<bool> m_bWindowDestroyed;
+	bool m_bClosePending;
+	std::string m_pendingPrepareFunc;
 	std::mutex m_pendingUnzipMutex;
 	std::vector<InstallXpress_UnzipJob> m_pendingUnzipJobs;
 	bool m_hasPendingUnzip;
 
-	HANDLE m_hThread;
+	HANDLE m_hPrepareThread;
+	HANDLE m_hUnzipThread;
+	HANDLE m_hPostSetupThread;
+	HANDLE m_hAbortThread;
 };

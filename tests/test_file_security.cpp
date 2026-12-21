@@ -288,6 +288,57 @@ TEST_F(SecureDirectoryFixture, WeakenedRootOrPrivateSubdirBypassesFastPathAndReh
     EXPECT_TRUE(file_security::isDirectoryAlreadySecured(base + L"\\tree", true, {L"Data"}));
 }
 
+// P1 #6: If a previous secureDirectory() call failed mid-way (after locking the root with the
+// staging DACL, before TreeResetNamedSecurityInfoW completed and committed the root), retrying
+// MUST NOT take the O(1) fast path — for both usersCanRead=true and usersCanRead=false.
+TEST_F(SecureDirectoryFixture, MidHardeningFailureNeverTriggersFastPathOnRetry) {
+    for (bool usersCanRead : {true, false}) {
+        std::wstring dir = base + (usersCanRead ? L"\\interrupted_rx" : L"\\interrupted_priv");
+        std::wstring child = dir + L"\\sub\\planted.xml";
+        writeFile(child);
+        // Simulate an interrupted prior run: root already has Administrators owner + staging DACL
+        // (with non-inheritable root-only ACE), while a child still holds an explicit Everyone ACE.
+        setSecurity(dir, file_security::stagingSecurityDescriptorSddl(usersCanRead).c_str(),
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+        setSecurity(child, L"D:(A;;FA;;;WD)", DACL_SECURITY_INFORMATION);
+        ASSERT_EQ(summarize(child).others, (ACCESS_MASK)FILE_ALL_ACCESS);
+
+        EXPECT_FALSE(file_security::isDirectoryAlreadySecured(dir, usersCanRead, {}));
+        SecureDirectoryResult retry = secureDirectory(dir, usersCanRead);
+        ASSERT_TRUE(retry.ok) << retry.error;
+        EXPECT_EQ(summarize(child).others, 0u);
+        EXPECT_TRUE(summarize(child).ownerIsAdministrators);
+        EXPECT_TRUE(file_security::isDirectoryAlreadySecured(dir, usersCanRead, {}));
+
+        // Simulate an interrupted prior run where an untrusted user planted a file inside:
+        // retry MUST still inspect the tree and refuse it instead of taking the fast path.
+        std::wstring dir2 = base + (usersCanRead ? L"\\interrupted_owner_rx" : L"\\interrupted_owner_priv");
+        std::wstring foreignFile = dir2 + L"\\sub\\foreign.xml";
+        writeFile(foreignFile);
+        setSecurity(dir2, file_security::stagingSecurityDescriptorSddl(usersCanRead).c_str(),
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+        setSecurity(foreignFile, L"O:BU", OWNER_SECURITY_INFORMATION);
+        EXPECT_FALSE(file_security::isDirectoryAlreadySecured(dir2, usersCanRead, {}));
+        SecureDirectoryResult refused = secureDirectory(dir2, usersCanRead);
+        EXPECT_FALSE(refused.ok);
+        EXPECT_EQ(refused.error, (DWORD)ERROR_INVALID_OWNER);
+        EXPECT_EQ(refused.problem, foreignFile);
+    }
+}
+
+// Fast path requires Administrators owner specifically; a SYSTEM-owned protected root falls back
+// to the slow path and normalizes ownership to Administrators.
+TEST_F(SecureDirectoryFixture, SystemOwnedRootBypassesFastPathAndNormalizesOwner) {
+    std::wstring dir = base + L"\\sysowned";
+    writeFile(dir + L"\\bin\\app.exe");
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    setSecurity(dir, L"O:SY", OWNER_SECURITY_INFORMATION);
+    EXPECT_FALSE(file_security::isDirectoryAlreadySecured(dir, true, {}));
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    EXPECT_TRUE(summarize(dir).ownerIsAdministrators);
+    EXPECT_TRUE(file_security::isDirectoryAlreadySecured(dir, true, {}));
+}
+
 #ifndef USE_GTEST_MAIN
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

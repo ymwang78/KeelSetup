@@ -36,6 +36,32 @@ inline std::wstring securityDescriptorSddl(bool usersCanRead)
     return sddl;
 }
 
+// Non-final staging SDDL used while locking and resetting an existing tree: adds a root-only
+// non-inheritable READ_CONTROL ACE for Administrators (AceFlags == 0, no OI|CI). Children never
+// inherit it, while isAclStrictlySecured() rejects any ACE lacking OI|CI, so an interrupted or
+// failed run can NEVER be mistaken for a completed directory by the O(1) fast path on retry.
+inline std::wstring stagingSecurityDescriptorSddl(bool usersCanRead)
+{
+    return securityDescriptorSddl(usersCanRead) + L"(A;;RC;;;BA)";
+}
+
+// Atomically commits the final protected DACL onto the single root directory object in O(1)
+// without re-walking children (which already received the exact inherited ACEs from
+// TreeResetNamedSecurityInfoW). Uses FILE_FLAG_OPEN_REPARSE_POINT so links are never followed.
+inline DWORD commitRootDaclOnly(const std::wstring& path, PSECURITY_DESCRIPTOR finalDescriptor)
+{
+    HANDLE dir = CreateFileW(path.c_str(), WRITE_DAC,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                             nullptr);
+    if (dir == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    DWORD status = SetKernelObjectSecurity(dir, DACL_SECURITY_INFORMATION, finalDescriptor)
+        ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(dir);
+    return status;
+}
+
 // "C:\\a/b\\" -> "C:\\a\\b" and its prefixes {"C:\\a", "C:\\a\\b"}. Only an absolute path on a
 // drive letter is accepted.
 inline bool splitDrivePath(const std::wstring& path, std::wstring& normalized, std::vector<std::wstring>& prefixes)
@@ -395,19 +421,26 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
                                      nullptr, nullptr, acl, nullptr);
     };
 
-    // When there are no private subdirectories, `dacl` itself already denies all write rights to
-    // Users, so we can lock and reset directly with `dacl` and skip a redundant final full-tree
-    // propagation pass. With private subdirectories, lock with `closedDacl` first so Users can
-    // never read them at any point during the call.
+    // Staging descriptor for locking and TreeResetNamedSecurityInfoW: carries a root-only
+    // non-inheritable ACE so the root NEVER satisfies isDirectoryAlreadySecured() until the
+    // entire tree reset and private-subdir protection finish cleanly and commit the final DACL.
     const bool hasPrivate = !privateSubdirs.empty();
-    PACL treeAcl = (usersCanRead && !hasPrivate) ? dacl : closedDacl;
+    const bool treeAllowsUsers = usersCanRead && !hasPrivate;
+    PSECURITY_DESCRIPTOR stagingDescriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            stagingSecurityDescriptorSddl(treeAllowsUsers).c_str(),
+            SDDL_REVISION_1, &stagingDescriptor, nullptr))
+        return fail(target, GetLastError());
+    Releaser stagingReleaser{stagingDescriptor};
+    PACL stagingDacl = nullptr;
+    GetSecurityDescriptorDacl(stagingDescriptor, &present, &stagingDacl, &defaulted);
 
     if (existed) {
         std::wstring problem;
         DWORD error = ERROR_SUCCESS;
         if (!findUntrustedEntry(target, problem, error))
             return fail(problem, error);
-        DWORD status = protect(target, treeAcl);
+        DWORD status = protect(target, stagingDacl);
         if (status != ERROR_SUCCESS)
             return fail(target, status);
         if (!findUntrustedEntry(target, problem, error))
@@ -417,12 +450,12 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
     // (SYSTEM) wrote need the restore privilege, which an elevated token holds.
     enablePrivilege(L"SeRestorePrivilege");        // SE_RESTORE_NAME, whatever UNICODE is
     enablePrivilege(L"SeTakeOwnershipPrivilege");  // SE_TAKE_OWNERSHIP_NAME
-    // Reset ownership and strip explicit ACEs across the tree. When private subdirectories exist,
-    // keep them protected with `closedDacl` before opening `target` to Users read & execute.
+    // Reset ownership and strip explicit ACEs across the tree using stagingDacl (children receive
+    // exact final inherited ACEs; root keeps the non-inheritable staging ACE until commit below).
     DWORD status = TreeResetNamedSecurityInfoW(const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
                                                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
                                                    | PROTECTED_DACL_SECURITY_INFORMATION,
-                                               owner, nullptr, treeAcl, nullptr, FALSE, nullptr,
+                                               owner, nullptr, stagingDacl, nullptr, FALSE, nullptr,
                                                ProgressInvokeNever, nullptr);
     if (status != ERROR_SUCCESS)
         return fail(target, status);
@@ -438,7 +471,15 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
             return fail(sub, status);
     }
     if (usersCanRead && hasPrivate) {
+        // Propagate Users read & execute to non-private subtrees while protected privateSubdirs
+        // keep closedDacl, and simultaneously commit final `dacl` (without staging ACE) on root.
         status = protect(target, dacl);
+        if (status != ERROR_SUCCESS)
+            return fail(target, status);
+    } else {
+        // Atomically commit final `descriptor` (without staging ACE) onto root alone in O(1);
+        // every child already received the exact final inherited ACEs above.
+        status = commitRootDaclOnly(target, descriptor);
         if (status != ERROR_SUCCESS)
             return fail(target, status);
     }

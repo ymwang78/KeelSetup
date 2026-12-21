@@ -20,7 +20,7 @@
 					<Button name="nextbtn" width="200" height="50" font="2" textcolor="#FFFFFFFF" normalimage="res='130' restype='png' source='0,220,200,270' corner='5,5,5,5'" hotimage="res='130' restype='png' source='200,220,400,270' corner='5,5,5,5'" pushedimage="res='130' restype='png' source='400,220,600,270' corner='5,5,5,5'" disabledimage="res='130' restype='png' source='600,220,800,270' corner='5,5,5,5'" float="true" pos="200,182,0,0"/>
 					<Progress name="installprogress" width="200" height="50" text="正在载入" align="center" textpadding="0,10,0,0" font="2" textcolor="#FFFF00FF" float="true" pos="200,182,0,0" bkimage="res='130' restype='png' source='100,370,200,420' corner='25,25,25,25'" foreimage="res='130' restype='png' source='0,370,100,420' corner='25,25,25,25'" visible="false"/>
 					<Button name="starusebtn" width="200" height="50" font="2" textcolor="#FFFFFFFF" normalimage="res='130' restype='png' source='0,270,200,320' corner='5,5,5,5'" hotimage="res='130' restype='png' source='200,270,400,320' corner='5,5,5,5'" pushedimage="res='130' restype='png' source='400,270,600,320' corner='5,5,5,5'" disabledimage="res='130' restype='png' source='600,270,800,320' corner='5,5,5,5'" float="true" pos="200,182,0,0" visible="false"/>
-					<Text name="errortiplab" align="center" text="" textcolor="#FFFF0000" height="46" width="540" float="true" pos="30,236,0,0" visible="false"/>				
+					<Text name="errortiplab" align="center" text="" textcolor="#FFFF0000" height="46" width="540" float="true" pos="30,236,0,0" visible="false"/>
 				</VerticalLayout>
 				<HorizontalLayout height="38" name="finishlayout" inset="56,4,0,0" visible="false">
 					<Option name="bootstartbtn" width="92" text="开机启动" selected="false"/>
@@ -29,7 +29,7 @@
 					<Control name="opsep2" width="20"/>
 					<Option name="pyenvbtn" width="150" text="设置Python环境变量" selected="false"/>
 					<Control name="opsep3" width="20"/>
-					<Option name="showtxbtn" width="98" text="显示新特性" selected="false"/>					
+					<Option name="showtxbtn" width="98" text="显示新特性" selected="false"/>
 				</HorizontalLayout>
 			</VerticalLayout>
 			<VerticalLayout name="installprotlayout" inset="24,6,24,6">

@@ -1446,15 +1446,15 @@ static int l_SysUILang(lua_State* L)
     return 1;
 }
 
-// RunAsyncPrepare(funcName): runs the named zero-arg Lua preparation function on a background
-// worker thread so UI remains responsive; unzip jobs queued inside it start on the UI thread once
-// the function returns true.
+// RunAsyncPrepare(funcName): records the named zero-arg Lua preparation function to be launched
+// on a background worker thread immediately after the outermost UI Lua callback returns, ensuring
+// lua_State* is never accessed concurrently by UI and worker threads.
 extern "C"
 static int l_RunAsyncPrepare(lua_State* L)
 {
     const char* funcName = luaL_checkstring(L, 1);
     CMainFrame* frame = CMainFrame::GetInstance();
-    bool ok = (frame != nullptr && funcName != nullptr && frame->RunAsyncPrepare(funcName));
+    bool ok = (frame != nullptr && funcName != nullptr && frame->RequestAsyncPrepare(funcName));
     lua_pushboolean(L, ok);
     return 1;
 }
@@ -2219,13 +2219,51 @@ public:
 
 bool InstallLua::PostSetup()
 {
-    return CallStatusFunction("PostSetup");
+    LuaStatusFunction func(lua_, "PostSetup");
+    return func();
 }
 
-bool InstallLua::CallStatusFunction(const std::string& funcName)
+bool InstallLua::CallStrictStatusFunction(const std::string& funcName)
 {
-    LuaStatusFunction func(lua_, funcName);
-    return func();
+    lua_getglobal(lua_, funcName.c_str());
+    if (!lua_isfunction(lua_, -1)) {
+        lua_pop(lua_, 1);
+        APPLOG(Log::LOG_ERROR)("[Lua] Strict function not found: %s\n", funcName.c_str());
+        return false;
+    }
+    lua_pushcfunction(lua_, [](lua_State* L) -> int {
+        luaL_traceback(L, L, lua_tostring(L, 1), 1);
+        return 1;
+    });
+    lua_insert(lua_, -2);
+    int handlerIdx = lua_gettop(lua_) - 1;
+    int status = lua_pcall(lua_, 0, 1, handlerIdx);
+    lua_remove(lua_, handlerIdx);
+    if (status != 0) {
+        const char* err = lua_tostring(lua_, -1);
+        if (err) {
+            APPLOG(Log::LOG_ERROR)("[Lua] Strict function %s raised error: %s\n", funcName.c_str(), err);
+            OutputDebugStringA(err);
+            OutputDebugStringA("\n");
+        }
+        lua_pop(lua_, 1);
+        return false;
+    }
+    bool ok = lua_isboolean(lua_, -1) && (lua_toboolean(lua_, -1) != 0);
+    lua_pop(lua_, 1);
+    return ok;
+}
+
+void InstallLua::CallVoidIfExists(const std::string& funcName)
+{
+    lua_getglobal(lua_, funcName.c_str());
+    if (!lua_isfunction(lua_, -1)) {
+        lua_pop(lua_, 1);
+        return;
+    }
+    lua_pop(lua_, 1);
+    lua_function<void> func(lua_, funcName);
+    func();
 }
 
 

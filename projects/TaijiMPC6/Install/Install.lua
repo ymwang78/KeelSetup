@@ -39,6 +39,9 @@ local _strResourceCN = {
 	LOADING = "正在加载",
 	PREPARING = "正在准备安装...",
 	STOPPING_SERVICES = "正在停止服务...",
+	INSTALL_FAILED = "安装失败",
+	EXTRACT_START_FAILED = "无法启动组件解压，请检查安装包完整性后重试",
+	SERVICE_RESTART_FAILED = "已暂停的共存服务 %s 未能恢复运行，请手动启动该服务",
 	LICENSE_RES = RES.LICENSE,
 	KEELHOST_CONFIG_FAILED = "无法生成 KeelHost 配置文件: ",
 	KEELHOST_STALE_FAILED = "无法删除旧版本留下的宿主文件: ",
@@ -84,6 +87,9 @@ local _strResourceEN = {
 	LOADING = "Loading",
 	PREPARING = "Preparing installation...",
 	STOPPING_SERVICES = "Stopping services...",
+	INSTALL_FAILED = "Installation Failed",
+	EXTRACT_START_FAILED = "Failed to start component extraction. Please verify the installer package and retry",
+	SERVICE_RESTART_FAILED = "Paused coexisting service %s failed to restart; please start it manually",
 	LICENSE_RES = RES.LICENSE_EN,
 	KEELHOST_CONFIG_FAILED = "Failed to create the KeelHost config: ",
 	KEELHOST_STALE_FAILED = "Failed to delete a host file left by an earlier version: ",
@@ -993,8 +999,7 @@ local SERVICES = {
 local _hostServiceName = nil     -- "KeelHost" on fresh installs, "HostVM" on legacy sites
 local _restartHostService = false -- host service was stopped only because files it loads are upgraded
 local _restartHostExe = nil      -- executable used to restart the paused host service
-local _restartCoexistingHostVM5 = false -- coexisting HostVM5 service paused while upgrading shared WinPy313
-local _restartCoexistingHostVM5Exe = nil
+local _pausedCoexistingHostVM5 = nil -- {name, exe, prevState} when coexisting HostVM5 was paused for WinPy313 upgrade
 local _restartServices = {}      -- the same for component services that use WinPy313
 
 -- Whether a service is running (or on its way there). A pause for an upgrade of files it loads
@@ -1043,8 +1048,7 @@ function StopSelectedComponents()
     _hostServiceName = ActiveHostServiceName()
     _restartHostService = false
     _restartHostExe = nil
-    _restartCoexistingHostVM5 = false
-    _restartCoexistingHostVM5Exe = nil
+    _pausedCoexistingHostVM5 = nil
     _restartServices = {}
     if ComponentSelected("TaijiMPC.TaijiMPC6") then
         installx.LogPrint("Stop TaiJiMPC6 client: " .. _dirExeFullPath)
@@ -1076,21 +1080,15 @@ function StopSelectedComponents()
     local pythonChanges = ComponentSelected("Common.WinPy313")
     -- When upgrading an already-installed shared WinPy313, pause a coexisting HostVM5 service
     -- under the same install root if it is running so its loaded .pyd/.dll files do not trigger
-    -- sharing violations during extraction; PostSetup restarts it without modifying its config.
+    -- sharing violations during extraction; RestorePausedCoexistingHostVM5() restarts it on EVERY
+    -- exit path (success, prepare/unzip/postsetup failure, or cancel) without modifying its config.
     if pythonChanges and _installed["Common.WinPy313"] then
         local hostvm5Exe = ServiceExecutable("HostVM5")
         if hostvm5Exe ~= nil and IsUnderDir(hostvm5Exe, _dirCompany .. "\\HostVM5") and ServiceRunning("HostVM5") then
-            _restartCoexistingHostVM5 = true
-            _restartCoexistingHostVM5Exe = hostvm5Exe
-            installx.LogPrint("Pause coexisting HostVM5 service during WinPy313 upgrade ...")
-            if installx.FilePathExists(hostvm5Exe) then
-                if hostvm5Exe:lower():match("\\hostvm%.exe$") then
-                    installx.ProcessExecute("\"" .. hostvm5Exe .. "\" --stop HostVM5")
-                end
-                installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service stop HostVM5")
-            else
-                installx.ProcessExecute("net.exe stop HostVM5", true, 60)
-            end
+            local prevState = installx.ServiceState("HostVM5")
+            _pausedCoexistingHostVM5 = {name = "HostVM5", exe = hostvm5Exe, prevState = prevState}
+            installx.LogPrint("Pause coexisting HostVM5 service (state=" .. tostring(prevState) .. ") during WinPy313 upgrade ...")
+            installx.ProcessExecute("net.exe stop HostVM5", true, 60)
             StopProcessAtPath(hostvm5Exe)
         end
     end
@@ -1118,6 +1116,68 @@ function StopSelectedComponents()
             end
         end
     end
+end
+
+-- Idempotently restarts a coexisting HostVM5 service that StopSelectedComponents() paused for a
+-- shared WinPy313 upgrade. Re-verifies service ImagePath identity before starting via SCM and
+-- verifies the service actually reaches a running state. Returns (true) or (false, errMsg).
+function RestorePausedCoexistingHostVM5()
+    local info = _pausedCoexistingHostVM5
+    if info == nil then
+        return true
+    end
+    _pausedCoexistingHostVM5 = nil
+    local curExe = ServiceExecutable(info.name)
+    if curExe == nil or not SamePath(curExe, info.exe) or not IsUnderDir(curExe, _dirCompany .. "\\HostVM5") then
+        installx.LogPrint("Skip restarting " .. info.name .. ": service identity changed (" .. tostring(curExe) .. ")")
+        return true
+    end
+    if ServiceRunning(info.name) then
+        return true
+    end
+    installx.LogPrint("Restart paused coexisting service " .. info.name .. " via SCM ...")
+    installx.ProcessExecute("net.exe start " .. info.name, true, 60)
+    local state = installx.ServiceState(info.name)
+    if state == "start_pending" and installx.Sleep then
+        for _ = 1, 10 do
+            installx.Sleep(500)
+            state = installx.ServiceState(info.name)
+            if state ~= "start_pending" then break end
+        end
+    end
+    if state == "running" or state == "start_pending" or state == "continue_pending" then
+        return true
+    end
+    local msg = string.format(_strResource.SERVICE_RESTART_FAILED, info.name)
+    installx.LogPrint("ERROR: " .. msg .. " (state=" .. tostring(state) .. ")")
+    return false, msg
+end
+
+-- Restores any coexisting/paused services on failure, cancellation, or abort (idempotent).
+function RestorePausedServices()
+    local ok, err = RestorePausedCoexistingHostVM5()
+    if _restartHostService and _hostServiceName then
+        _restartHostService = false
+        if _restartHostExe and installx.FilePathExists(_restartHostExe) then
+            installx.ProcessExecute("\"" .. _restartHostExe .. "\" service start " .. _hostServiceName)
+        elseif ServiceBelongsToInstallRoot(_hostServiceName) then
+            installx.ProcessExecute("net.exe start " .. _hostServiceName, true, 60)
+        end
+    end
+    for _, item in ipairs(_order) do
+        if _restartServices[item.key] then
+            _restartServices[item.key] = nil
+            installx.ProcessExecute("net.exe start " .. SERVICES[item.key].name, true, 30)
+        end
+    end
+    return ok, err
+end
+
+-- Called by the native framework when preparation, extraction, or cancellation aborts installation
+-- before PostSetup completes.
+function OnInstallAborted()
+    installx.LogPrint("OnInstallAborted: restoring paused services ...")
+    RestorePausedServices()
 end
 
 -- A selected component's service: registered by its install_*.bat on a fresh install, started
@@ -1404,7 +1464,17 @@ function PrepareInstall()
             installx.LogPrint("Skip component " .. item.key .. (_installed[item.key] and " (installed, kept as is)" or ""))
         end
     end
-    installx.FilePathUnzip(resourceIDs, _dirCompany)
+    if #resourceIDs == 0 then
+        RestorePausedServices()
+        FailSetup(_strResource.EXTRACT_START_FAILED)
+        return false
+    end
+    local unzipOk = installx.FilePathUnzip(resourceIDs, _dirCompany)
+    if not unzipOk then
+        RestorePausedServices()
+        FailSetup(_strResource.EXTRACT_START_FAILED)
+        return false
+    end
     return true
 end
 
@@ -1461,10 +1531,18 @@ function StartSetup()
     _pendingPlan = plan
     if installx.RunAsyncPrepare then
         if not installx.RunAsyncPrepare("PrepareInstall") then
-            PrepareInstall()
+            if not PrepareInstall() then
+                if installx.SetupFailed then
+                    installx.SetupFailed("in PrepareInstall")
+                else
+                    installx.DuiEnable("closebtn", true)
+                end
+            end
         end
     else
-        PrepareInstall()
+        if not PrepareInstall() then
+            installx.DuiEnable("closebtn", true)
+        end
     end
 end
 
@@ -2405,8 +2483,10 @@ local function CleanupLegacyPyHostVMInSitePackages()
 end
 
 -- Run after KeelHost.7z was unzipped and configs migrated, before the host service starts. Returns
--- false when one of them cannot be deleted, after showing the error.
-function RemoveStaleHostFiles()
+-- false when one of them cannot be deleted, after showing the error. When cleanWinPy is false
+-- (Common.WinPy313 was not selected in this run), site-packages cleanup in WinPy313\ is deferred so
+-- unselected component directories are never modified.
+function RemoveStaleHostFiles(cleanWinPy)
     local keelhostDir = _dirCompany .. "\\KeelHost\\"
     for _, file in ipairs(STALE_KEELHOST_FILES) do
         local path = keelhostDir .. file.stale
@@ -2449,9 +2529,12 @@ function RemoveStaleHostFiles()
             installx.LogPrint("Removed legacy executable after migration to KeelHost: " .. path)
         end
     end
-    -- Clean legacy pyhostvm in shared WinPy313 only when no coexisting consumer remains.
-    if not CleanupLegacyPyHostVMInSitePackages() then
-        return false
+    -- Clean legacy pyhostvm in shared WinPy313 only when WinPy313 is part of this run (or called
+    -- directly without argument in unit tests) and no coexisting consumer remains.
+    if cleanWinPy ~= false then
+        if not CleanupLegacyPyHostVMInSitePackages() then
+            return false
+        end
     end
     return true
 end
@@ -2648,8 +2731,9 @@ end
 
 -- Returning false tells the installer that setup did not complete: it shows the failure and
 -- enables the close button instead of moving on to the finish page. Every step belongs to a
--- selected component; nothing of a component that was not selected is touched.
-function PostSetup()
+-- selected component; nothing of a component that was not selected is touched. Any paused
+-- coexisting services are always restored before returning, on both success and failure.
+local function RunPostSetupBody()
 
     _migrationNotices = {}
     _pyhostvmMigratedScripts = {}
@@ -2657,12 +2741,13 @@ function PostSetup()
 
     local keelhost = ComponentSelected("TaijiMPC.KeelHost")
     local client = ComponentSelected("TaijiMPC.TaijiMPC6")
+    local winpy = ComponentSelected("Common.WinPy313")
 
     -- Without keelhost.xml the host service cannot start, and a stale DLL or legacy hostvm.xml/d
     -- would break or block KeelHost. Checking them first means a failure stops before any runtime,
     -- service, registry or shortcut is touched.
     if keelhost and (not InstallHostConfig() or not InstallHostFragments()
-                     or not RemoveStaleHostFiles()) then
+                     or not RemoveStaleHostFiles(winpy)) then
         return false
     end
     -- A fresh install has keelhost.xml only now; its projects directories are secured before the
@@ -2717,6 +2802,7 @@ function PostSetup()
     SetupComponentService("TaijiSim.PYSim", 30)
     for _, item in ipairs(_order) do
         if _restartServices[item.key] then
+            _restartServices[item.key] = nil
             installx.ProcessExecute("net.exe start " .. SERVICES[item.key].name, true, 30)
         end
     end
@@ -2763,28 +2849,27 @@ function PostSetup()
             KeelHost("service start " .. svcName)
         end
     elseif _restartHostService and _hostServiceName then
+        _restartHostService = false
         if _restartHostExe and installx.FilePathExists(_restartHostExe) then
             installx.ProcessExecute("\"" .. _restartHostExe .. "\" service start " .. _hostServiceName)
         elseif ServiceBelongsToInstallRoot(_hostServiceName) then
             installx.ProcessExecute("net.exe start " .. _hostServiceName, true, 60)
         end
     end
-    if _restartCoexistingHostVM5 then
-        installx.LogPrint("Restart coexisting HostVM5 service after WinPy313 upgrade ...")
-        if _restartCoexistingHostVM5Exe and installx.FilePathExists(_restartCoexistingHostVM5Exe) then
-            installx.ProcessExecute("\"" .. _restartCoexistingHostVM5Exe .. "\" service start HostVM5")
-        else
-            installx.ProcessExecute("net.exe start HostVM5", true, 60)
-        end
+    local hostvm5Ok, hostvm5Err = RestorePausedCoexistingHostVM5()
+    if not hostvm5Ok then
+        ErrorHint(hostvm5Err)
+        return false
     end
 
 	Progress(99)
 
     -- Common.7z (always installed) carries the uninstaller, so every combination of components
-    -- can be uninstalled. Earlier packages put it into TaiJiMPC6\, where it is now stale.
+    -- can be uninstalled. Earlier packages put it into TaiJiMPC6\, where it is now stale; only
+    -- clean inside TaiJiMPC6\ when the client component is selected in this run.
     local uninstaller = _dirCompany .. "\\Uninstall\\UnInstall.exe"
     local staleUninstaller = _dirExeHomeDir .. "\\UnInstall.exe"
-    if installx.FilePathExists(uninstaller) and installx.FilePathExists(staleUninstaller) then
+    if client and installx.FilePathExists(uninstaller) and installx.FilePathExists(staleUninstaller) then
         installx.FilePathDelete(staleUninstaller)
     end
     -- The first RegSetValue below creates the TaiJiMPC6 key.
@@ -2868,6 +2953,15 @@ function PostSetup()
     return true
 end
 
+function PostSetup()
+    local ok = RunPostSetupBody()
+    if not ok then
+        RestorePausedServices()
+        return false
+    end
+    return true
+end
+
 function _FinishInstall()
     local runSelected = installx.DuiOptionSelect("runbtn")
     if (runSelected) then
@@ -2908,5 +3002,7 @@ end
 function QueryByKey(keyName)
     if (keyName == "InstallPath") then
         return _dirCompany
+    elseif (keyName == "InstallFailedText") then
+        return _strResource.INSTALL_FAILED
     end
 end

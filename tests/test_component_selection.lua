@@ -22,6 +22,7 @@ local installed, missing, args, files, fileText, dirFiles, dirSubdirs, registry,
 local failServiceConfig, failWritePath, pyVmPaths
 local freeBytes = 100 * 1024 * MB
 
+local failStartService, failUnzip
 local function lower(path) return tostring(path or ""):lower() end
 local function startsWith(text, prefix)
     return text:sub(1, #prefix):lower() == prefix:lower()
@@ -107,6 +108,17 @@ installx = {
     DuiMessage = function() return true end,
     ProcessExecute = function(command)
         table.insert(commands, "exec " .. command)
+        local stopSvc = command:match('^net%.exe%s+stop%s+(%S+)')
+        if stopSvc then
+            serviceStates[stopSvc] = "stopped"
+        end
+        local startSvc = command:match('^net%.exe%s+start%s+(%S+)')
+        if startSvc then
+            if failStartService and lower(failStartService) == lower(startSvc) then
+                return false
+            end
+            serviceStates[startSvc] = "running"
+        end
         if not failServiceConfig then
             local exe, svc = command:match('^"([^"]+)"%s+service%s+install%s+(%S+)')
             if exe and svc then
@@ -157,6 +169,7 @@ installx = {
     FilePathChoose = function() return chosenPath end,
     FilePathUnzip = function(resourceIDs, directory)
         assert(directory == ROOT, directory)
+        if failUnzip then return false end
         unzipped = resourceIDs
         return true
     end,
@@ -238,6 +251,7 @@ local function scenario(options)
     installed, missing, args, files, fileText, dirFiles, dirSubdirs = {}, {}, options.args or {}, {}, {}, {}, {}
     registry, commands, unzipped, failed, errors = {}, {}, nil, nil, {}
     failServiceConfig, failWritePath, pyVmPaths = options.failServiceConfig == true, options.failWritePath, {}
+    failStartService, failUnzip = options.failStartService, options.failUnzip == true
     ui = {visible = {}, text = {}, selected = {}, enabled = {}, attributes = {}, colors = {}, tab = 0}
     freeBytes = 100 * 1024 * MB
     for _, key in ipairs(options.installed or {}) do installed[key] = true end
@@ -1058,7 +1072,7 @@ scenario({
     dirSubdirs = {
         [sitePkgs] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
     },
-    args = {components = "TaijiMPC.KeelHost"},
+    args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
 })
 StartSetup()
 files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
@@ -1071,7 +1085,7 @@ check(ui.visible["errortiplab"] == true and ui.text["errortiplab"]:find("pyhostv
       "R2-02: coexistence retention notice shown prominently on completion screen")
 
 -- R2-02 clean site (HostVM5 already upgraded to KeelHost.exe, no migrated script imports pyhostvm):
--- deletes pyhostvm + dist-info + .pth together!
+-- deletes pyhostvm + dist-info + .pth together when WinPy313 is part of the run!
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = false,
@@ -1093,7 +1107,7 @@ scenario({
     dirFiles = {
         [sitePkgs] = {"pyhostvm.pth"},
     },
-    args = {components = "TaijiMPC.KeelHost"},
+    args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
 })
 StartSetup()
 files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
@@ -1214,7 +1228,7 @@ scenario({
     dirSubdirs = {
         [sitePkgs] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
     },
-    args = {components = "TaijiMPC.KeelHost"},
+    args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
 })
 StartSetup()
 files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
@@ -1319,7 +1333,7 @@ check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\.keelhost-migration.pendi
 ----------------------------------------------------------------------------------------------------
 
 -- Upgrading an ALREADY-INSTALLED shared WinPy313 pauses a running coexisting HostVM5 service under
--- the same install root and restarts it in PostSetup (without reconfiguring/removing/installing it).
+-- the same install root via SCM and restarts it in PostSetup (verifying state, without touching its config).
 scenario({
     installed = {"Common.Runtime", "Common.WinPy313"},
     serviceSpecs = {
@@ -1329,14 +1343,113 @@ scenario({
     args = {components = "Common.WinPy313"},
 })
 StartSetup()
-check(hasCommand("HostVM5\\KeelHost.exe\" service stop HostVM5"),
-      "upgrading existing WinPy313 pauses running coexisting HostVM5")
+check(hasCommand("net.exe stop HostVM5"),
+      "upgrading existing WinPy313 pauses running coexisting HostVM5 via SCM")
 check(not hasCommand("service remove HostVM5") and not hasCommand("sc.exe config HostVM5"),
       "coexisting HostVM5 is never removed or reconfigured")
 commands = {}
 check(PostSetup() == true, "PostSetup succeeds after pausing HostVM5")
-check(hasCommand("HostVM5\\KeelHost.exe\" service start HostVM5"),
-      "PostSetup restarts paused coexisting HostVM5")
+check(hasCommand("net.exe start HostVM5"),
+      "PostSetup restarts paused coexisting HostVM5 via SCM")
+check(serviceStates["HostVM5"] == "running", "HostVM5 verified running after PostSetup")
+
+-- P1 #4: If SCM fails to restart paused HostVM5, PostSetup fails closed and reports an error.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    failStartService = "HostVM5",
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+commands = {}
+check(PostSetup() == false and #errors > 0 and errors[#errors]:find("HostVM5", 1, true) ~= nil,
+      "PostSetup reports error when paused HostVM5 fails to restart")
+
+-- P1 #4: Extraction failure / cancel invokes OnInstallAborted() and restores paused HostVM5 (idempotent).
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(serviceStates["HostVM5"] == "stopped", "HostVM5 paused before extraction")
+commands = {}
+OnInstallAborted()
+check(hasCommand("net.exe start HostVM5") and serviceStates["HostVM5"] == "running",
+      "OnInstallAborted restores paused HostVM5 after extraction failure/cancel")
+commands = {}
+OnInstallAborted()
+check(not hasCommand("net.exe start HostVM5"), "OnInstallAborted is idempotent")
+
+-- P1 #4: PostSetup early failure (e.g. incomplete fragments pending marker) still restores paused HostVM5!
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {
+        ROOT .. "\\HostVM5\\KeelHost.exe",
+        ROOT .. "\\KeelHost\\keelhost.d\\.keelhost-fragments.pending",
+    },
+    args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
+})
+StartSetup()
+check(serviceStates["HostVM5"] == "stopped", "HostVM5 paused for WinPy313+KeelHost upgrade")
+commands = {}
+check(PostSetup() == false, "PostSetup fails early on incomplete fragments pending marker")
+check(hasCommand("net.exe start HostVM5") and serviceStates["HostVM5"] == "running",
+      "PostSetup early failure restores paused HostVM5")
+
+-- P1 #4: Identity verification refuses to start HostVM5 if its ImagePath moved outside HostVM5\.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+registry[lower("SYSTEM\\CurrentControlSet\\Services\\HostVM5")].imagepath = "\"D:\\Other\\HostVM5\\KeelHost.exe\" daemon HostVM5"
+commands = {}
+OnInstallAborted()
+check(not hasCommand("net.exe start HostVM5"), "refuses to start HostVM5 whose ImagePath changed")
+
+-- P1 #3: FilePathUnzip failure inside PrepareInstall restores paused HostVM5, sets error, returns false.
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
+    },
+    files = {ROOT .. "\\HostVM5\\KeelHost.exe"},
+    failUnzip = true,
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(unzipped == nil and #errors > 0 and hasCommand("net.exe start HostVM5") and serviceStates["HostVM5"] == "running",
+      "PrepareInstall FilePathUnzip failure restores HostVM5 and reports error")
+check(ui.enabled["closebtn"] == true, "closebtn re-enabled after synchronous PrepareInstall failure")
+
+-- P1 #3: Sync fallback when RunAsyncPrepare returns false propagates PrepareInstall failure to SetupFailed.
+do
+    local origRunAsync = installx.RunAsyncPrepare
+    installx.RunAsyncPrepare = function() return false end
+    scenario({
+        installed = {"Common.Runtime", "Common.WinPy313"},
+        failUnzip = true,
+        args = {components = "Common.WinPy313"},
+    })
+    StartSetup()
+    check(failed ~= nil, "sync fallback invokes SetupFailed on PrepareInstall failure")
+    installx.RunAsyncPrepare = origRunAsync
+end
 
 -- If coexisting HostVM5 was stopped before upgrading WinPy313, it stays stopped afterwards.
 scenario({
@@ -1352,9 +1465,40 @@ check(not hasCommand("stop HostVM5"), "stopped coexisting HostVM5 is not stopped
 commands = {}
 check(PostSetup() == true and not hasCommand("start HostVM5"), "stopped coexisting HostVM5 stays stopped")
 
--- Language unification (matching projects/Rto): English skin on ACP=936 machine selects English
--- strings, English license resource (143), and English PNG partial-check resource (142) with zero
--- Chinese text mixed in.
+-- P1 #5: Upgrading KeelHost alone (Common.WinPy313 NOT selected) neither secures WinPy313 nor
+-- deletes files in WinPy313\site-packages; installing KeelHost without client neither secures
+-- TaijiMPC6 nor deletes TaiJiMPC6\UnInstall.exe.
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "TaijiMPC.TaijiMPC6"},
+    keelhostXml = false,
+    services = {"HostVM"},
+    files = {
+        ROOT .. "\\HostVM\\HostVM.exe",
+        ROOT .. "\\HostVM\\hostvm.xml",
+        ROOT .. "\\Uninstall\\UnInstall.exe",
+        ROOT .. "\\TaiJiMPC6\\UnInstall.exe",
+        sitePkgs .. "\\pyhostvm",
+        sitePkgs .. "\\pyhostvm-1.2.3.dist-info",
+    },
+    dirSubdirs = {
+        [sitePkgs] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+check(not hasCommand("secure " .. ROOT .. "\\WinPy313") and not hasCommand("secure " .. ROOT .. "\\TaijiMPC6"),
+      "P1 #5: unselected WinPy313 and TaijiMPC6 are not secured")
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "P1 #5: KeelHost-only upgrade PostSetup succeeds")
+check(files[lower(sitePkgs .. "\\pyhostvm")] == true and files[lower(sitePkgs .. "\\pyhostvm-1.2.3.dist-info")] == true,
+      "P1 #5: unselected WinPy313 site-packages pyhostvm untouched")
+check(files[lower(ROOT .. "\\TaiJiMPC6\\UnInstall.exe")] == true,
+      "P1 #5: unselected TaiJiMPC6 stale UnInstall.exe untouched")
+
+-- Language unification (matching projects/Rto) + P2 #1 localized InstallFailedText:
+-- English skin on ACP=936 machine selects English strings, English license resource (143),
+-- English PNG partial-check resource (142), and English InstallFailedText ("Installation Failed").
 do
     local origDuiText = installx.DuiText
     local skinTexts = {
@@ -1367,8 +1511,10 @@ do
         ui.text[name] = val
         return true
     end
-    scenario({args = {components = "Tool.RUS"}})
+    scenario({args = {components = "Tool.RUS"}, failUnzip = true})
     check(ui.text["compbackbtn"] == "Back", "EN skin on ACP=936 selects English strings: " .. tostring(ui.text["compbackbtn"]))
+    check(QueryByKey("InstallFailedText") == "Installation Failed",
+          "P2 #1: EN skin on ACP=936 returns English InstallFailedText: " .. tostring(QueryByKey("InstallFailedText")))
     OnButtonClick("lookprotbtn")
     check(ui.text["titletext"] == "License Agreement" and ui.text["portcontent"] == 143,
           "EN skin opens English license resource 143: " .. tostring(ui.text["portcontent"]))
@@ -1376,12 +1522,15 @@ do
     check(ui.attributes["grp_Common.foreimage"]
           and ui.attributes["grp_Common.foreimage"]:find("res='142'", 1, true) ~= nil,
           "EN skin partial checkbox uses res='142': " .. tostring(ui.attributes["grp_Common.foreimage"]))
+    StartSetup()
+    check(#errors > 0 and errors[#errors]:find("Failed to start component extraction", 1, true) ~= nil,
+          "P2 #1: EN skin error message is English on ACP=936: " .. tostring(errors[#errors]))
     installx.DuiText = origDuiText
 end
 
 -- Merged concise localized migration notice: when migrated script imports pyhostvm AND shared
--- pyhostvm is kept, completion banner emits ONE concise Chinese sentence with no leaked English
--- reason, while tooltip preserves the full technical reason.
+-- pyhostvm is kept (with WinPy313 selected), completion banner emits ONE concise Chinese sentence
+-- with no leaked English reason, while tooltip preserves the full technical reason.
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = false,
@@ -1402,7 +1551,7 @@ scenario({
     dirSubdirs = {
         [sitePkgs] = {"pyhostvm", "pykeelhost"},
     },
-    args = {components = "TaijiMPC.KeelHost"},
+    args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
 })
 StartSetup()
 files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
