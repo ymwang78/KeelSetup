@@ -152,8 +152,10 @@ A service registered again here is read once more in the same way after its own 
 read must find it registered, with an ImagePath that can be read and runs the `KeelHost.exe` that
 `service install` registered, whether or not there was a scan to confirm. Right before the start,
 whichever way the service got there (started as it is, switched, or registered again), its
-ImagePath is read once more and must still run `KeelHost.exe`. Otherwise it is left as found and
-setup fails.
+ImagePath is read once more. It must still be exactly the command line the fragments were
+reconciled with: the one confirmed (started as it is, or registered again), or the one written and
+read back (switched). Running another executable, or the same `KeelHost.exe` with `--module-dir`
+arguments added or removed meanwhile, it is left as found and setup fails.
 
 To register the service again, setup runs `KeelHost.exe service install` and checks its result,
 then reads the ImagePath back. It must be the command line `service install` registers:

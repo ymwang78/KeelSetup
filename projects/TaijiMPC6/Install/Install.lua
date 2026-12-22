@@ -5917,6 +5917,10 @@ local function RunPostSetupBody()
         -- {binPath, original} when an existing service is switched here from the legacy HostVM.exe:
         -- the command line written and the ImagePath it replaced.
         local switched = nil
+        -- The whole ImagePath the fragments were reconciled with, which the service must still have
+        -- right before it starts: as confirmed (started as it is), as written and read back
+        -- (switched here), or as confirmed once registered again.
+        local expectedStartImagePath = nil
         if registration.exists then
             -- Started as it is when it runs KeelHost.exe; switched here when it runs the legacy
             -- HostVM.exe of the legacy HostVM service, as paused; anything else (any other
@@ -5927,6 +5931,7 @@ local function RunPostSetupBody()
             if regExe == nil then
                 return FailLeftAsFound(IdentityChanged(registration.imagePath))
             end
+            expectedStartImagePath = registration.imagePath
             if not SamePath(regExe, keelhostExe) then
                 local image, kind = registration.imagePath, registration.imageKind
                 local dirs, argsErr, fragments
@@ -5948,6 +5953,7 @@ local function RunPostSetupBody()
                     return false
                 end
                 switched = {binPath = binPath, original = image}
+                expectedStartImagePath = binPath
             end
         else
             -- `service install` registers `"KeelHost.exe" daemon <name>`, as the scan assumed for a
@@ -6000,9 +6006,11 @@ local function RunPostSetupBody()
             if #dirs > 0 and not SetHostBinPath(dirs, fragments, image) then
                 return false
             end
-            if not ConfirmRegistration(true) then
+            local registered = ConfirmRegistration(true)
+            if not registered then
                 return false
             end
+            expectedStartImagePath = registered.imagePath
         end
         -- The service is pointed at keelhostExe now (written and read back above, or registered so
         -- already, also when the legacy HostVM registration stopped by this setup was removed and is
@@ -6012,13 +6020,20 @@ local function RunPostSetupBody()
         -- changed by someone else (which stays the answer to any change this setup did not make).
         -- Right before that and the start, whichever way the service got here (started as it is,
         -- switched here, or registered again), it is read once more: still registered, its
-        -- ImagePath readable and running keelhostExe. Anything else is not this setup's to start: it
-        -- is left as found, never started, also not by the restore.
+        -- ImagePath readable, running keelhostExe and exactly expectedStartImagePath, the whole
+        -- command line the fragments were reconciled with (other --module-dir arguments for the same
+        -- executable are a change as well). Anything else, and no expected command line, is not
+        -- this setup's to start: it is left as found, never started, also not by the restore.
         local startImage, startRegistered = ReadImagePath(), ServiceExists(svcName)
         if not startRegistered or not OwnsImagePath(startImage) then
             return FailLeftAsFound(startRegistered and IdentityChanged(startImage)
                                    or string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName, keelhostExe,
                                                     "(not registered)"))
+        end
+        if startImage ~= expectedStartImagePath then
+            return FailLeftAsFound(string.format(_strResource.SERVICE_IMAGEPATH_CONFLICT, svcName,
+                                                 "changed before the service was started", startImage,
+                                                 tostring(expectedStartImagePath)))
         end
         local previousExe = RetargetSelectedService(svcName, keelhostExe)
         local commandOk = KeelHost("service start " .. svcName)

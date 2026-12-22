@@ -5182,4 +5182,116 @@ do
           "PR35 R9 P2 (registration made here gone): refused by the confirmation itself: " .. tostring(result and result[2]))
 end
 
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 10 P1: right before the start, the ImagePath must be exactly the command line the
+-- fragments were reconciled with (as confirmed, as switched here and read back, or as confirmed
+-- once registered again), not only one that runs KeelHost.exe. The reviewer's cases: the same
+-- KeelHost.exe given or losing --module-dir "D:\Site Mods" at the read right before the start
+-- (keelhostPlain -> keelhostSite, keelhostSite -> keelhostPlain), running or stopped: left as found,
+-- never started, also not by the restore, the legacy host kept, the fragments as reconciled.
+----------------------------------------------------------------------------------------------------
+-- installx.RegGetValue with the HostVM ImagePath set to `image` at the `nth` read of it once
+-- `armed()` says so; the function returned undoes that and returns whether it was set.
+local function imageAtRead(image, nth, armed)
+    local origGet = installx.RegGetValue
+    local reads, swapped = 0, false
+    installx.RegGetValue = function(root, path, name)
+        if not swapped and armed() and lower(path) == hostvmKey and lower(name) == "imagepath" then
+            reads = reads + 1
+            if reads == nth then
+                swapped = true
+                registry[hostvmKey].imagepath = image
+            end
+        end
+        return origGet(root, path, name)
+    end
+    return function()
+        installx.RegGetValue = origGet
+        return swapped
+    end
+end
+-- Refused by the read right before the start, naming the command line read and the one expected.
+local function refusedBeforeStart(found, expected)
+    return tostring(errors[#errors]):find("changed before the service was started；当前 " .. found .. "，期望 "
+                                          .. expected .. "）", 1, true) ~= nil
+end
+-- 300-site.xml as reconciled for `image`: active with --module-dir "D:\Site Mods", disabled without.
+local function siteFragmentFor(image)
+    if image == keelhostSite then
+        return files[siteFragment] == true and files[siteFragment .. ".disabled"] ~= true
+    end
+    return files[siteFragment] ~= true and files[siteFragment .. ".disabled"] == true
+end
+local r10Changes = {{keelhostPlain, keelhostSite}, {keelhostSite, keelhostPlain}}
+local function r10Label(case)
+    return (case[1] == keelhostPlain and "keelhostPlain -> keelhostSite" or "keelhostSite -> keelhostPlain")
+end
+
+-- (1) Started as it is: KeelHost.exe confirmed once, the read right before the start finds the
+-- other command line.
+for _, case in ipairs(r10Changes) do
+    for _, initial in ipairs({"running", "stopped"}) do
+        setupModuleDirUpgrade(case[1], nil, nil, nil, initial)
+        local recorded = #PendingPausedServices()
+        local confirmed = false
+        local undoConfirm = confirmingThen(function() confirmed = true end)
+        local undoRead = imageAtRead(case[2], 1, function() return confirmed end)
+        local ok = PostSetup()
+        local swapped, calls = undoRead(), undoConfirm()
+        local label = "PR35 R10 P1 (started as it is, " .. r10Label(case) .. " right before the start, was " .. initial .. ")"
+        check(ok == false and swapped and calls == 1 and heldNotStarted(recorded, initial)
+              and registry[hostvmKey].imagepath == case[2] and not hasCommand("setbinpath") and siteFragmentFor(case[1]),
+              label .. ": not started, also not by the restore, legacy host kept: " .. table.concat(commands, " ; "))
+        check(refusedBeforeStart(case[2], case[1]), label .. ": reported: " .. tostring(errors[#errors]))
+    end
+end
+
+-- (2) Switched here from the legacy HostVM.exe: the command line written and read back, then the
+-- other one at the read right before the start.
+for _, case in ipairs(r10Changes) do
+    for _, initial in ipairs({"running", "stopped"}) do
+        local legacyImage = case[1] == keelhostSite and '"' .. legacyHostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'
+                            or '"' .. legacyHostExe .. '" daemon HostVM'
+        setupModuleDirUpgrade(legacyImage, nil, nil, nil, initial)
+        local recorded = #PendingPausedServices()
+        local origSet = installx.ServiceSetBinaryPath
+        local written = false
+        installx.ServiceSetBinaryPath = function(...)
+            local a, b = origSet(...)
+            written = true
+            return a, b
+        end
+        local undoRead = imageAtRead(case[2], 2, function() return written end)
+        local ok = PostSetup()
+        local swapped = undoRead()
+        installx.ServiceSetBinaryPath = origSet
+        local label = "PR35 R10 P1 (switched from " .. legacyImage .. ", " .. r10Label(case) .. " right before the start, was "
+                      .. initial .. ")"
+        check(ok == false and swapped and heldNotStarted(recorded, initial) and registry[hostvmKey].imagepath == case[2]
+              and countCommand("setbinpath") == 1 and hasCommand("setbinpath HostVM " .. case[1]) and siteFragmentFor(case[1]),
+              label .. ": not started, also not by the restore, legacy host kept: " .. table.concat(commands, " ; "))
+        check(refusedBeforeStart(case[2], case[1]), label .. ": reported: " .. tostring(errors[#errors]))
+    end
+end
+
+-- (3) Registered again here (with --module-dir "D:\Site Mods" carried over, or without arguments):
+-- confirmed after the registration, then the other command line at the read right before the start.
+for _, case in ipairs(r10Changes) do
+    for _, initial in ipairs({"running", "stopped"}) do
+        setupModuleDirUpgrade(case[1], nil, nil, nil, initial)
+        local recorded = #PendingPausedServices()
+        local confirmedHere = false
+        local undoConfirm = confirmingThen(function(n) if n == 2 then confirmedHere = true end end)
+        local undoRead = imageAtRead(case[2], 1, function() return confirmedHere end)
+        local ok = postSetupRegisteringAgain(nil)
+        local swapped, calls = undoRead(), undoConfirm()
+        local label = "PR35 R10 P1 (registered again, " .. r10Label(case) .. " right before the start, was " .. initial .. ")"
+        check(ok == false and swapped and calls == 2 and hasCommand("service install HostVM")
+              and heldNotStarted(recorded, initial) and registry[hostvmKey].imagepath == case[2]
+              and countCommand("setbinpath") == (case[1] == keelhostSite and 1 or 0) and siteFragmentFor(case[1]),
+              label .. ": not started, also not by the restore, legacy host kept: " .. table.concat(commands, " ; "))
+        check(refusedBeforeStart(case[2], case[1]), label .. ": reported: " .. tostring(errors[#errors]))
+    end
+end
+
 print("Component selection: " .. count .. " cases passed")
