@@ -18,8 +18,14 @@ local MARKERS = {
 }
 local SYSTEM = "C:\\Windows\\System32"
 
-local installed, missing, args, files, fileText, dirFiles, dirSubdirs, registry, commands, ui, unzipped, failed, errors, chosenPath, serviceStates
+local installed, missing, args, files, fileText, dirFiles, dirSubdirs, registry, commands, logs, ui, unzipped, failed, errors, chosenPath, serviceStates
 local failServiceConfig, failWritePath, pyVmPaths
+-- procEnv: this installer's own environment, which ProcessExecute expands %VAR% in, in the whole
+-- command, as InstallXpress.cpp does with ExpandEnvironmentStringsW. setBinPath: what
+-- ServiceSetBinaryPath does instead of storing the command line as given ({error = code}, or a
+-- function(name, binPath) returning the text stored, or nil and an error). imagePathKind: the
+-- registry type RegQueryValue reports for an ImagePath (default "expand_sz").
+local procEnv, setBinPath, imagePathKind
 local freeBytes = 100 * 1024 * MB
 
 local failStartService, failStopService, failUnzip, serviceStateSeq
@@ -27,11 +33,48 @@ local failStartService, failStopService, failUnzip, serviceStateSeq
 -- installx.ServiceState reports with "unknown".
 local stopPendingService, queryErrors
 local function lower(path) return tostring(path or ""):lower() end
+-- CommandLineToArgvW (the post-2008 CRT rules), written independently of Install.lua's tokenizer.
+local function argv(cmd)
+    local out, i, n = {}, 1, #cmd
+    while true do
+        while i <= n and cmd:sub(i, i):match("[ \t]") do i = i + 1 end
+        if i > n then return out end
+        local buf, inQuote = {}, false
+        while i <= n do
+            local c = cmd:sub(i, i)
+            if c == "\\" then
+                local j = i
+                while j <= n and cmd:sub(j, j) == "\\" do j = j + 1 end
+                local k = j - i
+                if cmd:sub(j, j) == '"' then
+                    table.insert(buf, string.rep("\\", k // 2))
+                    if k % 2 == 1 then table.insert(buf, '"'); i = j + 1 else i = j end
+                else
+                    table.insert(buf, string.rep("\\", k)); i = j
+                end
+            elseif c == '"' then
+                if inQuote and cmd:sub(i + 1, i + 1) == '"' then table.insert(buf, '"'); i = i + 2
+                else inQuote = not inQuote; i = i + 1 end
+            elseif not inQuote and c:match("[ \t]") then
+                break
+            else
+                table.insert(buf, c); i = i + 1
+            end
+        end
+        table.insert(out, table.concat(buf))
+    end
+end
 local function startsWith(text, prefix)
     return text:sub(1, #prefix):lower() == prefix:lower()
 end
 
 HRootKey = {HKEY_LOCAL_MACHINE = 2}
+-- This machine's own KEELHOST_MODULE_PATH must not leak into the module scan.
+local realGetenv = os.getenv
+os.getenv = function(k)
+    if k == "KEELHOST_MODULE_PATH" then return nil end
+    return realGetenv(k)
+end
 CSIDL = {COMMON_DESKTOPDIRECTORY = 25, COMMON_STARTMENU = 22}
 RunBatchFile = function(path) table.insert(commands, "bat " .. path) return true end
 ErrorHint = function(message) table.insert(errors, message) end
@@ -64,6 +107,33 @@ installx = {
         if name == "" then return true end
         return values[lower(name)]
     end,
+    -- Strings are REG_SZ, numbers REG_DWORD; ImagePath as sc.exe and the SCM store it.
+    RegQueryValue = function(root, path, name)
+        local values = registry[lower(path)]
+        if values == nil then return nil, 2, "key" end
+        local v = values[lower(name)]
+        if v == nil then return nil, 2, "value" end
+        if type(v) == "number" then return v, "dword" end
+        if type(v) == "boolean" then return v and 1 or 0, "dword" end
+        return v, lower(name) == "imagepath" and (imagePathKind or "expand_sz") or "sz"
+    end,
+    -- A directory is one the test lists, or an existing path without an extension.
+    FilePathProbe = function(path)
+        local key = lower(path)
+        if dirSubdirs[key] ~= nil or dirFiles[key] ~= nil then return "dir" end
+        if installx.FilePathExists(path) then
+            return path:match("%.[^\\]+$") and "file" or "dir"
+        end
+        return false, 2
+    end,
+    -- `KeelHost.exe version` of the KeelHost.exe this setup installed.
+    ProcessCaptureOutput = function(command, waitSec)
+        table.insert(commands, "capture " .. command)
+        if command == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" version' then
+            return 0, "3.26.12.2\r\n", false, 0, false
+        end
+        return nil, 2
+    end,
     RegSetValue = function(root, path, name, value)
         table.insert(commands, "reg " .. path .. "|" .. name .. "=" .. tostring(value))
         registry[lower(path)] = registry[lower(path)] or {}
@@ -78,7 +148,9 @@ installx = {
     end,
     RegDeleteKey = function() return true end,
     RegGetDefaultValue = function() return nil end,
-    LogPrint = function() end,
+    LogPrint = function(...)
+        if logs then table.insert(logs, table.concat({...})) end
+    end,
     SysACP = function() return 936 end,
     SysGetArg = function(name) return args[name] end,
     SetupFailed = function(reason) failed = reason return true end,
@@ -122,6 +194,7 @@ installx = {
     DuiProgress = function(name, percent) ui.percent = percent return true end,
     DuiMessage = function() return true end,
     ProcessExecute = function(command)
+        command = command:gsub("%%([^%%]+)%%", function(name) return procEnv and procEnv[name:upper()] end)
         table.insert(commands, "exec " .. command)
         local stopSvc = command:match('^net%.exe%s+stop%s+(%S+)')
             or command:match('^"[^"]+"%s+service%s+stop%s+(%S+)')
@@ -152,15 +225,31 @@ installx = {
                     imagepath = '"' .. exe .. '" daemon ' .. svc,
                 }
             else
-                local scSvc, scBin = command:match('^sc%.exe%s+config%s+(%S+)%s+binPath=%s+"(.+)"$')
+                -- sc.exe reads its arguments as CommandLineToArgvW does: binPath= is the next one.
+                local scSvc, scRest = command:match('^sc%.exe%s+config%s+(%S+)%s+binPath=%s+(.+)$')
+                local scArgs = scRest and argv(scRest)
+                local scBin = scArgs and #scArgs == 1 and scArgs[1] or nil
                 if scSvc and scBin then
-                    scBin = scBin:gsub('\\"', '"')
                     local key = lower("SYSTEM\\CurrentControlSet\\Services\\" .. scSvc)
                     registry[key] = registry[key] or {}
                     registry[key].imagepath = scBin
                 end
             end
         end
+        return true
+    end,
+    -- ChangeServiceConfigW: the command line is stored as given, nothing expanded. With
+    -- failServiceConfig it is accepted but does not take effect (it reads back unchanged).
+    ServiceSetBinaryPath = function(name, binPath)
+        table.insert(commands, "setbinpath " .. name .. " " .. binPath)
+        local key = lower("SYSTEM\\CurrentControlSet\\Services\\" .. name)
+        if registry[key] == nil then return false, 1060 end
+        if type(setBinPath) == "table" then return false, setBinPath.error end
+        if failServiceConfig then return true end
+        local stored, err = binPath, nil
+        if type(setBinPath) == "function" then stored, err = setBinPath(name, binPath) end
+        if stored == nil then return false, err end
+        registry[key].imagepath = stored
         return true
     end,
     ProcessKill = function(name) table.insert(commands, "kill " .. name) return true end,
@@ -249,10 +338,18 @@ installx = {
     end,
     HostVMSubvmNames = function(path, isFragment)
         local body = fileText[lower(path)]
-        if type(body) == "string" and not isFragment then
-            -- Mirror XmlLite validation for tests that supply XML text: reject truncated/malformed XML.
-            local closed = body:match("</hostvm_server>") or body:match("</hostvm>")
-            if not closed then return nil end
+        if type(body) == "string" then
+            if not isFragment then
+                -- Mirror XmlLite validation for tests that supply XML text: reject truncated/malformed XML.
+                local closed = body:match("</hostvm_server>") or body:match("</hostvm>")
+                if not closed then return nil end
+            else
+                local names = {}
+                for vmname in body:gmatch('vmname="([^"]+)"') do
+                    table.insert(names, vmname)
+                end
+                return names
+            end
         end
         return {}
     end,
@@ -281,8 +378,9 @@ end
 local function scenario(options)
     options = options or {}
     installed, missing, args, files, fileText, dirFiles, dirSubdirs = {}, {}, options.args or {}, {}, {}, {}, {}
-    registry, commands, unzipped, failed, errors = {}, {}, nil, nil, {}
+    registry, commands, logs, unzipped, failed, errors = {}, {}, {}, nil, nil, {}
     failServiceConfig, failWritePath, pyVmPaths = options.failServiceConfig == true, options.failWritePath, {}
+    procEnv, setBinPath, imagePathKind = options.procEnv or {}, nil, nil
     failStartService, failStopService, failUnzip = options.failStartService, options.failStopService, options.failUnzip == true
     stopPendingService, queryErrors = options.stopPendingService, options.queryErrors or {}
     serviceStateSeq = {}
@@ -361,6 +459,13 @@ local function hasCommand(pattern)
         if command:find(pattern, 1, true) then return true end
     end
     return false
+end
+-- The index of the first command containing `pattern`, math.huge when there is none.
+local function firstIndex(pattern)
+    for index, command in ipairs(commands) do
+        if command:find(pattern, 1, true) then return index end
+    end
+    return math.huge
 end
 
 -- Fresh install: everything is selected, the page shows it, and the biggest archive goes first.
@@ -548,11 +653,14 @@ check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\200-custom.xml -> " .. 
 check(hasCommand("delete " .. ROOT .. "\\HostVM\\HostVM.exe")
       and hasCommand("delete " .. ROOT .. "\\HostVM\\hostctrl.exe"),
       "removed legacy HostVM executables")
-check(hasCommand('sc.exe config HostVM binPath= "\\"' .. ROOT .. '\\KeelHost\\KeelHost.exe\\" daemon HostVM"')
+check(hasCommand('setbinpath HostVM "' .. ROOT .. '\\KeelHost\\KeelHost.exe" daemon HostVM')
+      and not hasCommand("sc.exe config")
       and not hasCommand("service remove HostVM")
       and not hasCommand("service install HostVM")
       and hasCommand("KeelHost\\KeelHost.exe\" service start HostVM"),
-      "reconfigured HostVM service in place via sc.exe config and started it")
+      "reconfigured HostVM service in place via ServiceSetBinaryPath and started it")
+check(firstIndex('setbinpath HostVM') < firstIndex("delete " .. ROOT .. "\\HostVM\\HostVM.exe"),
+      "legacy HostVM.exe removed only once the service runs KeelHost.exe")
 check(registry[lower("SYSTEM\\CurrentControlSet\\Services\\HostVM")].imagepath
       == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" daemon HostVM',
       "HostVM ImagePath updated in place")
@@ -959,8 +1067,11 @@ StartSetup()
 files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
 commands = {}
 check(PostSetup() == false and #errors > 0 and errors[#errors]:find("HostVM", 1, true) ~= nil,
-      "R1-06: sc.exe config read-back failure fails PostSetup closed")
-check(not hasCommand("service start HostVM"), "R1-06: does not start service after failed reconfigure")
+      "R1-06: ServiceSetBinaryPath read-back failure fails PostSetup closed")
+check(not hasCommand("KeelHost.exe\" service start HostVM"), "R1-06: does not start KeelHost.exe after failed reconfigure")
+check(hasCommand('"' .. ROOT .. '\\HostVM\\HostVM.exe" service start HostVM') and serviceStates["HostVM"] == "running"
+      and not hasCommand("delete " .. ROOT .. "\\HostVM\\HostVM.exe") and #PendingPausedServices() == 0,
+      "R1-06: the paused HostVM.exe service, still registered as it was, runs again")
 
 -- R1-06: Fresh service install failure (ImagePath missing on read-back) also fails PostSetup closed!
 scenario({
@@ -987,6 +1098,7 @@ scenario({
         ROOT .. "\\HostVM\\HostVM.exe",
         ROOT .. "\\HostVM\\projects\\subvm.db",
         ROOT .. "\\KeelHost\\hostvm.xml",
+        ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template",
         ROOT .. "\\KeelHost\\hostvm.d",
         ROOT .. "\\KeelHost\\HostVM.exe",
         ROOT .. "\\KeelHost\\hostctrl.exe",
@@ -2472,8 +2584,10 @@ commands, errors = {}, {}
 check(PostSetup() == true and #errors == 0 and #PendingPausedServices() == 0
       and countCommand("service start KeelHost") == 1, "R6 #7: slow host start after a successful command is handed over")
 
--- R6 #6: the legacy HostVM service, migrated to KeelHost.exe, does not start: the record follows the
--- verified new path, and the restore starts it from KeelHost.exe, never from the removed HostVM.exe.
+-- R6 #6 (as PR #35 Round 4 P1 has it): the legacy HostVM service, switched to KeelHost.exe, does not
+-- start, nor does anything named HostVM here. The legacy executables are still there (they go only
+-- once KeelHost.exe runs): the switch is undone, and the restore starts the old HostVM.exe, which
+-- does not start either, so the service stays recorded and is reported.
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = false,
@@ -2495,11 +2609,16 @@ check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM", 
 files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
 files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
 commands, errors = {}, {}
-check(PostSetup() == false and hasCommand("sc.exe config HostVM") and serviceStates["HostVM"] == "stopped",
+check(PostSetup() == false and hasCommand("setbinpath HostVM") and serviceStates["HostVM"] == "stopped",
       "R6 #6: migrated HostVM does not start, PostSetup fails")
-check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 2
-      and not hasCommand("HostVM\\HostVM.exe\" service start"), "R6 #6: started again from the migrated path only")
-check(#PendingPausedServices() == 1 and #errors == 1 and errors[1]:find("HostVM", 1, true) ~= nil,
+check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 1
+      and countCommand("HostVM\\HostVM.exe\" service start HostVM") == 1
+      and registry[serviceKey("HostVM")].imagepath == "\"" .. ROOT .. "\\HostVM\\HostVM.exe\" daemon HostVM",
+      "R6 #6: switched back after KeelHost.exe did not start, then the old HostVM.exe started by the restore")
+check(files[lower(ROOT .. "\\HostVM\\HostVM.exe")] == true and not hasCommand("delete " .. ROOT .. "\\HostVM\\HostVM.exe"),
+      "R6 #6: HostVM.exe kept")
+check(#PendingPausedServices() == 1 and #errors == 1 and errors[1]:find("HostVM", 1, true) ~= nil
+      and errors[1]:find("KeelHost.exe", 1, true) ~= nil and errors[1]:find("未能恢复运行", 1, true) ~= nil,
       "R6 #6: kept recorded and reported: " .. tostring(errors[1]))
 
 -- Runs PostSetup with installx.LogPrint recording; returns its result and whether a line containing
@@ -2590,7 +2709,7 @@ end
 local r7recorded
 r7recorded, r7ok = reregisteredHostVM(false)
 check(r7recorded and r7ok == true and hasCommand("KeelHost\\KeelHost.exe\" service install HostVM")
-      and not hasCommand("sc.exe config HostVM") and serviceStates["HostVM"] == "running",
+      and not hasCommand("setbinpath HostVM") and serviceStates["HostVM"] == "running",
       "R7 #3: HostVM registered again for KeelHost.exe and started, PostSetup succeeds")
 check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 1
       and not hasCommand("HostVM\\HostVM.exe\" service start") and #PendingPausedServices() == 0 and #errors == 0,
@@ -2604,5 +2723,2575 @@ check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 2
 check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM"
       and #errors == 1 and errors[1]:find("HostVM", 1, true) ~= nil,
       "R7 #4: kept recorded and reported: " .. tostring(errors[1]))
+
+----------------------------------------------------------------------------------------------------
+-- Missing-module fragment guard end-to-end (CN + EN bilingual completion notice & re-install safety)
+----------------------------------------------------------------------------------------------------
+local function setupMissingFragmentScenario(extra)
+    local opts = {
+        installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+        keelhostXml = false,
+        services = {"HostVM"},
+        files = {
+            ROOT .. "\\HostVM\\HostVM.exe",
+            ROOT .. "\\HostVM\\hostvm.xml",
+            ROOT .. "\\HostVM\\hostvm.d",
+            ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml",
+            ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml",
+            ROOT .. "\\KeelHost\\modules",
+            ROOT .. "\\KeelHost\\modules\\ident",
+            ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+            ROOT .. "\\KeelHost\\modules\\py",
+            ROOT .. "\\KeelHost\\modules\\py\\module.xml",
+            ROOT .. "\\KeelHost\\modules\\TaijiMPC",
+            ROOT .. "\\KeelHost\\modules\\TaijiMPC\\module.xml",
+            ROOT .. "\\KeelHost\\modules\\KeelTask",
+            ROOT .. "\\KeelHost\\modules\\KeelTask\\module.xml",
+        },
+        fileText = {
+            [ROOT .. "\\HostVM\\hostvm.xml"] =
+                '<hostvm_server><hostvm_info/></hostvm_server>',
+            [ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml"] =
+                '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident" vmpath="_ident"/></hostvm_fragment>',
+            [ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml"] =
+                '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="frontsensor" vmport="22610"/></hostvm_fragment>',
+            [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+                '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+            [ROOT .. "\\KeelHost\\modules\\py\\module.xml"] =
+                '<module name="py" version="3.26.12.2"><library windows="kh_py.dll"/><vmtype name="py"/></module>',
+            [ROOT .. "\\KeelHost\\modules\\TaijiMPC\\module.xml"] =
+                '<module name="TaijiMPC" version="0.1"><library windows="kh_taijimpc.dll"/><vmtype name="TaijiMPC"/></module>',
+            [ROOT .. "\\KeelHost\\modules\\KeelTask\\module.xml"] =
+                '<module name="KeelTask" version="0.1"><library windows="kh_keeltask.dll"/><vmtype name="KeelTask"/></module>',
+        },
+        dirFiles = {
+            [ROOT .. "\\HostVM\\hostvm.d"] = {"100-tjsysid.xml", "200-frontsensor.xml"},
+            [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        },
+        dirSubdirs = {
+            [ROOT .. "\\KeelHost\\modules"] = {"ident", "KeelTask", "py", "TaijiMPC"},
+        },
+        args = {components = "TaijiMPC.KeelHost"},
+    }
+    if extra then
+        for k, v in pairs(extra) do opts[k] = v end
+    end
+    scenario(opts)
+end
+
+-- Chinese locale: legacy HostVM -> KeelHost migration disables 200-frontsensor.xml as .disabled,
+-- keeps 100-tjsysid.xml active, and displays a concise Chinese banner on the finish screen.
+setupMissingFragmentScenario()
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "missing-module fragment migration succeeds (CN)")
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml")] == true,
+      "valid 100-tjsysid.xml migrated active")
+check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")]
+      and files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")] == true,
+      "missing-module 200-frontsensor.xml disabled as .disabled")
+check(ui.visible["errortiplab"] == true
+      and tostring(ui.text["errortiplab"]):find("已禁用 1 个缺模块旧配置", 1, true) ~= nil
+      and DisplayWidthUnits(tostring(ui.text["errortiplab"])) <= 152,
+      "CN finish banner shows bounded count summary: " .. tostring(ui.text["errortiplab"]))
+check(tostring(ui.attributes["errortiplab.tooltip"]):find("200-frontsensor.xml", 1, true) ~= nil,
+      "CN tooltip preserves full disabled filename: " .. tostring(ui.attributes["errortiplab.tooltip"]))
+
+-- English locale: same upgrade displays bounded English summary on the finish screen and full
+-- filename in tooltip & install log.
+do
+    local origDuiText = installx.DuiText
+    local skinTexts = {
+        installprogress = "Loading",
+        titletext = "Taiji MPC Installation Program",
+        lookprotbtn = "License Agreement",
+    }
+    installx.DuiText = function(name, val)
+        if val == nil then return skinTexts[name] or "" end
+        ui.text[name] = val
+        return true
+    end
+    setupMissingFragmentScenario()
+    StartSetup()
+    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+    commands = {}
+    check(PostSetup() == true, "missing-module fragment migration succeeds (EN)")
+    check(ui.visible["errortiplab"] == true
+          and tostring(ui.text["errortiplab"]):find("Disabled 1 legacy config(s) (.disabled)", 1, true) ~= nil
+          and DisplayWidthUnits(tostring(ui.text["errortiplab"])) <= 152,
+          "EN finish banner shows bounded count summary: " .. tostring(ui.text["errortiplab"]))
+    check(tostring(ui.attributes["errortiplab.tooltip"]):find("200-frontsensor.xml", 1, true) ~= nil,
+          "EN tooltip preserves full disabled filename: " .. tostring(ui.attributes["errortiplab.tooltip"]))
+    installx.DuiText = origDuiText
+end
+
+-- P2 #6: Bilingual (CN + EN) multi-category completion banner length boundary regression test:
+-- simultaneously triggers multiple long-named disabled fragments AND multiple long-named pyhostvm
+-- scripts (with kept pyhostvm). Visible errortiplab (540x46) MUST stay <= 152 display units (<= 2
+-- lines in both CN and EN), while tooltip and install logs preserve EVERY full filename.
+do
+    local longFrags = {
+        "200-plant-unit01-frontsensor-softsensor-realtime-config.xml",
+        "210-plant-unit02-keelbase-historian-bridge-production.xml",
+        "220-plant-unit03-rto-optimizer-nonlinear-production.xml",
+        "230-plant-unit04-custom-analytics-inference-daemon.xml",
+    }
+    local longScripts = {
+        "start_plant_unit01_legacy_controller_wrapper.py",
+        "start_plant_unit02_legacy_data_monitor_daemon.py",
+        "start_plant_unit03_legacy_alarm_notifier_worker.py",
+    }
+    local function runCombinedLongNoticeTest(langLabel, englishSkin)
+        local origDuiText = installx.DuiText
+        if englishSkin then
+            local skinTexts = {
+                installprogress = "Loading",
+                titletext = "Taiji MPC Installation Program",
+                lookprotbtn = "License Agreement",
+            }
+            installx.DuiText = function(name, val)
+                if val == nil then return skinTexts[name] or "" end
+                ui.text[name] = val
+                return true
+            end
+        end
+        local sitePkgs = ROOT .. "\\WinPy313\\python\\Lib\\site-packages"
+        local scenarioFiles = {
+            ROOT .. "\\HostVM",
+            ROOT .. "\\HostVM\\HostVM.exe",
+            ROOT .. "\\HostVM\\hostvm.xml",
+            ROOT .. "\\HostVM\\hostvm.d",
+            ROOT .. "\\KeelHost\\modules",
+            ROOT .. "\\KeelHost\\modules\\ident",
+            ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+            ROOT .. "\\KeelHost\\modules\\py",
+            ROOT .. "\\KeelHost\\modules\\py\\module.xml",
+            sitePkgs .. "\\pyhostvm",
+        }
+        local scenarioText = {
+            [ROOT .. "\\HostVM\\hostvm.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+            [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+                '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+            [ROOT .. "\\KeelHost\\modules\\py\\module.xml"] =
+                '<module name="py" version="3.26.12.2"><library windows="kh_py.dll"/><vmtype name="py"/></module>',
+        }
+        for _, f in ipairs(longFrags) do
+            table.insert(scenarioFiles, ROOT .. "\\HostVM\\hostvm.d\\" .. f)
+            scenarioText[ROOT .. "\\HostVM\\hostvm.d\\" .. f] =
+                '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="fs"/></hostvm_fragment>'
+        end
+        for _, s in ipairs(longScripts) do
+            table.insert(scenarioFiles, ROOT .. "\\HostVM\\" .. s)
+            scenarioText[ROOT .. "\\HostVM\\" .. s] = "from pyhostvm import tj010_start\n"
+        end
+        scenario({
+            installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+            keelhostXml = false,
+            services = {"HostVM"},
+            files = scenarioFiles,
+            fileText = scenarioText,
+            dirFiles = {
+                [ROOT .. "\\HostVM"] = longScripts,
+                [ROOT .. "\\HostVM\\hostvm.d"] = longFrags,
+                [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+            },
+            dirSubdirs = {
+                [ROOT .. "\\KeelHost\\modules"] = {"ident", "py"},
+                [sitePkgs] = {"pyhostvm", "pykeelhost"},
+            },
+            args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
+        })
+        StartSetup()
+        files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+        commands = {}
+        check(PostSetup() == true, "P2 #6 (" .. langLabel .. "): PostSetup succeeds")
+        local banner = tostring(ui.text["errortiplab"] or "")
+        local tip = tostring(ui.attributes["errortiplab.tooltip"] or "")
+        local joinedLogs = table.concat(logs, "\n")
+        local units = DisplayWidthUnits(banner)
+        check(ui.visible["errortiplab"] == true, "P2 #6 (" .. langLabel .. "): errortiplab visible")
+        check(units <= 152,
+              "P2 #6 (" .. langLabel .. "): banner display width " .. units .. " <= 152 for 540x46: " .. banner)
+        check(banner:find("4", 1, true) ~= nil and banner:find("3", 1, true) ~= nil,
+              "P2 #6 (" .. langLabel .. "): banner shows counts for both categories (4 frags, 3 scripts): " .. banner)
+        for _, f in ipairs(longFrags) do
+            check(tip:find(f, 1, true) ~= nil, "P2 #6 (" .. langLabel .. "): tooltip keeps full fragment " .. f)
+            check(joinedLogs:find(f, 1, true) ~= nil, "P2 #6 (" .. langLabel .. "): log keeps full fragment " .. f)
+        end
+        for _, s in ipairs(longScripts) do
+            check(tip:find(s, 1, true) ~= nil, "P2 #6 (" .. langLabel .. "): tooltip keeps full script " .. s)
+            check(joinedLogs:find(s, 1, true) ~= nil, "P2 #6 (" .. langLabel .. "): log keeps full script " .. s)
+        end
+        installx.DuiText = origDuiText
+    end
+    runCombinedLongNoticeTest("CN", false)
+    runCombinedLongNoticeTest("EN", true)
+end
+
+-- P2 #5 end-to-end: stray KeelHost\hostvm.d\ ONLY (no active XML, no legacy HostVM\ sources)
+-- containing a missing-module fragment still displays completion notice on errortiplab!
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = true,
+    services = {"KeelHost"},
+    files = {
+        ROOT .. "\\KeelHost\\keelhost.xml",
+        ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template",
+        ROOT .. "\\KeelHost\\hostvm.d",
+        ROOT .. "\\KeelHost\\hostvm.d\\200-frontsensor.xml",
+        ROOT .. "\\KeelHost\\modules",
+        ROOT .. "\\KeelHost\\modules\\ident",
+        ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+    },
+    fileText = {
+        [ROOT .. "\\KeelHost\\keelhost.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+        [ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template"] =
+            '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident"/></hostvm_fragment>',
+        [ROOT .. "\\KeelHost\\hostvm.d\\200-frontsensor.xml"] =
+            '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="fs"/></hostvm_fragment>',
+        [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+            '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+    },
+    dirFiles = {
+        [ROOT .. "\\KeelHost\\hostvm.d"] = {"200-frontsensor.xml"},
+        [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+    },
+    dirSubdirs = {
+        [ROOT .. "\\KeelHost\\modules"] = {"ident"},
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+commands = {}
+check(PostSetup() == true, "P2 #5 e2e: stray-only hostvm.d upgrade succeeds")
+check(ui.visible["errortiplab"] == true
+      and tostring(ui.text["errortiplab"]):find("已禁用 1 个缺模块旧配置", 1, true) ~= nil
+      and tostring(ui.attributes["errortiplab.tooltip"]):find("200-frontsensor.xml", 1, true) ~= nil,
+      "P2 #5 e2e: stray-only missing-module fragment surfaces notice on finish page: "
+      .. tostring(ui.text["errortiplab"]))
+
+-- P1 #1 end-to-end: re-install of already-upgraded machine where SiteMod is provided ONLY via
+-- service ImagePath `--module-dir` while legacy HostVM\hostvm.d\ still holds 200-sitemod.xml.
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "TaijiMPC.KeelHost"},
+    keelhostXml = true,
+    serviceSpecs = {
+        HostVM = {"running", '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" --module-dir D:\\SiteMods daemon HostVM'},
+    },
+    files = {
+        ROOT .. "\\KeelHost\\KeelHost.exe",
+        ROOT .. "\\KeelHost\\keelhost.xml",
+        ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml",
+        ROOT .. "\\HostVM\\hostvm.d",
+        ROOT .. "\\HostVM\\hostvm.d\\200-sitemod.xml",
+        ROOT .. "\\KeelHost\\modules",
+        ROOT .. "\\KeelHost\\modules\\ident",
+        ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+        "D:\\SiteMods",
+        "D:\\SiteMods\\SiteMod",
+        "D:\\SiteMods\\SiteMod\\module.xml",
+    },
+    fileText = {
+        [ROOT .. "\\KeelHost\\keelhost.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+        [ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template"] =
+            '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident"/></hostvm_fragment>',
+        [ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml"] =
+            '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="s1"/></hostvm_fragment>',
+        [ROOT .. "\\HostVM\\hostvm.d\\200-sitemod.xml"] =
+            '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="s1"/></hostvm_fragment>',
+        [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+            '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+        ["D:\\SiteMods\\SiteMod\\module.xml"] =
+            '<module name="SiteMod" version="1.0"><library windows="kh_site.dll"/><vmtype name="SiteMod"/></module>',
+    },
+    dirFiles = {
+        [ROOT .. "\\HostVM\\hostvm.d"] = {"200-sitemod.xml"},
+        [ROOT .. "\\KeelHost\\keelhost.d"] = {"200-sitemod.xml"},
+    },
+    dirSubdirs = {
+        [ROOT .. "\\KeelHost\\modules"] = {"ident"},
+        ["D:\\SiteMods"] = {"SiteMod"},
+    },
+    args = {components = "TaijiMPC.KeelHost"},
+})
+StartSetup()
+commands = {}
+check(PostSetup() == true, "P1 #1 e2e: re-install with service --module-dir extension succeeds")
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml")] == true
+      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml.disabled")],
+      "P1 #1 e2e: active SiteMod fragment kept active during same-name re-install")
+check(ui.visible["errortiplab"] ~= true,
+      "P1 #1 e2e: no false disabled notice on finish page: " .. tostring(ui.text["errortiplab"]))
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 2 P2 #5 end-to-end: the legacy HostVM.exe service is pointed at KeelHost.exe with its
+-- --module-dir arguments kept, quoted for CommandLineToArgvW, and verified in the final ImagePath;
+-- the module scan relied on exactly those, so the fragments they serve stay active.
+----------------------------------------------------------------------------------------------------
+local function setupModuleDirUpgrade(imagePath, extraFiles, extraText, extraSubdirs, state)
+    local opts = {
+        installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+        keelhostXml = false,
+        serviceSpecs = {HostVM = {state or "running", imagePath}},
+        files = {
+            ROOT .. "\\HostVM\\HostVM.exe",
+            ROOT .. "\\HostVM\\hostvm.xml",
+            ROOT .. "\\HostVM\\hostvm.d",
+            ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml",
+            ROOT .. "\\HostVM\\hostvm.d\\300-site.xml",
+            ROOT .. "\\KeelHost\\modules",
+            ROOT .. "\\KeelHost\\modules\\ident",
+            ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+            "D:\\Site Mods",
+            "D:\\Site Mods\\Site",
+            "D:\\Site Mods\\Site\\module.xml",
+        },
+        fileText = {
+            [ROOT .. "\\HostVM\\hostvm.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+            [ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml"] =
+                '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="frontsensor"/></hostvm_fragment>',
+            [ROOT .. "\\HostVM\\hostvm.d\\300-site.xml"] =
+                '<hostvm_fragment><subvm_info vmtype="Site" vmname="site1"/></hostvm_fragment>',
+            [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+                '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
+            ["D:\\Site Mods\\Site\\module.xml"] =
+                '<module name="Site" version="1.0" min_host="3.26.1.0"><library windows="kh_site.dll"/><vmtype name="Site"/></module>',
+        },
+        dirFiles = {
+            [ROOT .. "\\HostVM\\hostvm.d"] = {"200-frontsensor.xml", "300-site.xml"},
+            [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        },
+        dirSubdirs = {
+            [ROOT .. "\\KeelHost\\modules"] = {"ident"},
+            ["D:\\Site Mods"] = {"Site"},
+        },
+        args = {components = "TaijiMPC.KeelHost"},
+    }
+    for _, p in ipairs(extraFiles or {}) do table.insert(opts.files, p) end
+    for p, t in pairs(extraText or {}) do opts.fileText[p] = t end
+    for d, l in pairs(extraSubdirs or {}) do opts.dirSubdirs[d] = l end
+    scenario(opts)
+    StartSetup()
+    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+    commands = {}
+end
+local hostvmKey = lower("SYSTEM\\CurrentControlSet\\Services\\HostVM")
+local keelhostExe = ROOT .. "\\KeelHost\\KeelHost.exe"
+
+-- Reviewer's case: HostVM.exe ... --module-dir "D:\Site Mods".
+setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')
+check(PostSetup() == true, "R2 P2 #5: upgrade with --module-dir succeeds: " .. table.concat(errors, " | "))
+check(hasCommand('setbinpath HostVM "' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'),
+      "R2 P2 #5: the service control manager gets the --module-dir argument as written")
+check(registry[hostvmKey].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM',
+      "R2 P2 #5: final ImagePath keeps --module-dir: " .. tostring(registry[hostvmKey].imagepath))
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")] == true
+      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml.disabled")],
+      "R2 P2 #5: Site fragment served through --module-dir stays active")
+check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")]
+      and files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")] == true,
+      "R2 P2 #5: really missing SoftSensor fragment still disabled")
+check(hasCommand('capture "' .. keelhostExe .. '" version'), "R2 P2 #5: host version read from the installed KeelHost.exe")
+
+-- A trailing backslash, a second directory in the --module-dir= form, an argument with a quote:
+-- every argument is carried over as written, every value comes back unchanged and in order, and
+-- nothing more.
+setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods\\\\" --module-dir=D:\\More '
+                      .. '--module-dir "D:\\q\\"x" daemon HostVM',
+                      {"D:\\More", 'D:\\q"x'}, nil, {["D:\\More"] = {}, ['D:\\q"x'] = {}})
+check(PostSetup() == true, "R2 P2 #5: upgrade with tricky --module-dir values succeeds: " .. table.concat(errors, " | "))
+do
+    local image = registry[hostvmKey].imagepath
+    check(image == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods\\\\" --module-dir=D:\\More --module-dir "D:\\q\\"x" daemon HostVM',
+          "R2 P2 #5: final ImagePath keeps a trailing backslash and a quote escaped: " .. tostring(image))
+    local args = argv(image)
+    check(#args == 8 and args[3] == "D:\\Site Mods\\" and args[4] == "--module-dir=D:\\More" and args[6] == 'D:\\q"x'
+          and args[7] == "daemon" and args[8] == "HostVM", "R2 P2 #5: CommandLineToArgvW reads each value back")
+end
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")] == true, "R2 P2 #5: Site fragment stays active")
+
+-- An ImagePath whose --module-dir cannot be read: the scan keeps every fragment, and the service is
+-- not rewritten (that could drop a site module directory): setup fails with the reason.
+setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods daemon HostVM')
+check(PostSetup() == false, "R2 P2 #5: unreadable --module-dir fails setup")
+check(not hasCommand("setbinpath HostVM"), "R2 P2 #5: service left unchanged")
+check(registry[hostvmKey].imagepath:find("HostVM.exe", 1, true) ~= nil, "R2 P2 #5: old ImagePath intact")
+check(#errors >= 1 and errors[#errors]:find("--module-dir", 1, true) ~= nil and errors[#errors]:find("HostVM", 1, true) ~= nil,
+      "R2 P2 #5: reason shown: " .. tostring(errors[#errors]))
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")] == true
+      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")],
+      "R2 P2 #5: incomplete scan disabled nothing")
+
+-- A command line stored without the arguments: the final ImagePath is verified, not just the
+-- executable, and the one found is put back.
+do
+    local legacy = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM'
+    setupModuleDirUpgrade(legacy)
+    setBinPath = function(_, binPath)
+        if binPath:find("KeelHost.exe", 1, true) then return '"' .. keelhostExe .. '" daemon HostVM' end
+        return binPath
+    end
+    local ok = PostSetup()
+    check(ok == false and errors[#errors]:find("--module-dir", 1, true) ~= nil,
+          "R2 P2 #5: ImagePath without the expected --module-dir fails setup: " .. tostring(errors[#errors]))
+    check(registry[hostvmKey].imagepath == legacy and serviceStates["HostVM"] == "running",
+          "R2 P2 #5: the old ImagePath is back and the service runs it again")
+end
+
+-- An already-upgraded KeelHost.exe service keeps its ImagePath untouched.
+setupModuleDirUpgrade('"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM')
+check(PostSetup() == true and not hasCommand("setbinpath HostVM")
+      and registry[hostvmKey].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM',
+      "R2 P2 #5: service already on KeelHost.exe is not rewritten")
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 3 P1 #1: a legacy service started with --module-dir "%SITE%\Mods". This installer's
+-- own SITE ("D:\Private Dir", with a blank) is not the system's ("E:\Site Root"), which the service
+-- control manager expands the ImagePath with when it starts the service. ProcessExecute expands
+-- %VAR% in the whole command with the installer's environment (the mock does as InstallXpress.cpp
+-- does), so the command line must never go through it: it goes to the service control manager as
+-- written, and when it does not read back as written the old one is put back and the paused
+-- service runs it again.
+----------------------------------------------------------------------------------------------------
+local siteImage = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "%SITE%\\Mods" daemon HostVM'
+local siteKeelHost = '"' .. keelhostExe .. '" --module-dir "%SITE%\\Mods" daemon HostVM'
+local legacyHostExe = ROOT .. "\\HostVM\\HostVM.exe"
+local function setupSiteUpgrade(imagePath, extraFiles, state)
+    setupModuleDirUpgrade(imagePath or siteImage, extraFiles, nil, nil, state)
+    procEnv = {SITE = "D:\\Private Dir"}
+    registry[lower("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")] = {site = "E:\\Site Root"}
+end
+-- The old HostVM.exe service, as it was paused, runs again from its own ImagePath; KeelHost.exe is
+-- not started, and the legacy executables are kept for it.
+local function oldServiceRestored(imagePath)
+    return registry[hostvmKey].imagepath == imagePath and serviceStates["HostVM"] == "running"
+        and hasCommand('"' .. legacyHostExe .. '" service start HostVM')
+        and not hasCommand('"' .. keelhostExe .. '" service start HostVM')
+        and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe)
+        and #PendingPausedServices() == 0
+end
+
+-- The mock expands as ProcessExecute does: what an sc.exe command line would have written.
+setupSiteUpgrade()
+installx.ProcessExecute('sc.exe config HostVM binPath= "\\"' .. keelhostExe .. '\\" --module-dir \\"%SITE%\\Mods\\" daemon HostVM"')
+check(hasCommand('exec sc.exe config HostVM binPath= "\\"' .. keelhostExe .. '\\" --module-dir \\"D:\\Private Dir\\Mods\\" daemon HostVM"'),
+      "R3 P1 #1: ProcessExecute expands %SITE% with this installer's own value")
+
+setupSiteUpgrade()
+check(PostSetup() == true, "R3 P1 #1: upgrade with --module-dir \"%SITE%\\Mods\" succeeds: " .. table.concat(errors, " | "))
+check(registry[hostvmKey].imagepath == siteKeelHost,
+      "R3 P1 #1: %SITE% stays in the ImagePath for the service control manager: " .. tostring(registry[hostvmKey].imagepath))
+check(hasCommand("setbinpath HostVM " .. siteKeelHost) and not hasCommand("sc.exe config") and not hasCommand("Private"),
+      "R3 P1 #1: written through ServiceSetBinaryPath, never through ProcessExecute")
+check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")] == true
+      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")],
+      "R3 P1 #1: the scan cannot tell what %SITE% is for the service, so no fragment is disabled")
+check(serviceStates["HostVM"] == "running" and hasCommand('"' .. keelhostExe .. '" service start HostVM')
+      and hasCommand("delete " .. legacyHostExe) and #PendingPausedServices() == 0,
+      "R3 P1 #1: KeelHost.exe started, legacy executables removed after the switch")
+
+-- Written, but read back differently (here: expanded): the old ImagePath, %SITE% included, is put
+-- back, and the paused service runs it again.
+setupSiteUpgrade()
+setBinPath = function(_, binPath)
+    if binPath:find("KeelHost.exe", 1, true) then return (binPath:gsub("%%SITE%%", "D:\\Private Dir")) end
+    return binPath
+end
+check(PostSetup() == false, "R3 P1 #1: ImagePath read back differently fails setup")
+check(oldServiceRestored(siteImage), "R3 P1 #1: old ImagePath and running state restored after the failed read-back: "
+      .. tostring(registry[hostvmKey].imagepath) .. " / " .. tostring(serviceStates["HostVM"]))
+check(hasCommand("setbinpath HostVM " .. siteImage) and #errors >= 1
+      and errors[#errors]:find(siteKeelHost, 1, true) ~= nil,
+      "R3 P1 #1: put back through ServiceSetBinaryPath, failure reported with the expected command line: " .. tostring(errors[#errors]))
+
+-- Not written at all (the service control manager refuses): nothing to put back, the old service
+-- runs again.
+setupSiteUpgrade()
+setBinPath = {error = 5}
+check(PostSetup() == false and errors[#errors]:find("error 5", 1, true) ~= nil,
+      "R3 P1 #1: refused write fails setup with its error: " .. tostring(errors[#errors]))
+check(oldServiceRestored(siteImage) and not hasCommand("setbinpath HostVM " .. siteImage),
+      "R3 P1 #1: refused write leaves the old ImagePath and runs the old service again")
+
+-- Written differently and then the old one cannot be put back either: both are reported, and the
+-- service, whose ImagePath is no longer the one paused, is not started from it.
+setupSiteUpgrade()
+setBinPath = function(_, binPath)
+    if binPath:find("KeelHost.exe", 1, true) then return '"' .. keelhostExe .. '" daemon HostVM' end
+    return nil, 5
+end
+check(PostSetup() == false, "R3 P1 #1: failed rollback fails setup")
+check(errors[#errors]:find(siteImage, 1, true) ~= nil and errors[#errors]:find("error 5", 1, true) ~= nil
+      and #PendingPausedServices() == 1 and not hasCommand('"' .. legacyHostExe .. '" service start'),
+      "R3 P1 #1: failed rollback reported with the ImagePath to restore: " .. tostring(errors[#errors]))
+
+-- What cannot be written as it is meant is refused before anything is written: a control
+-- character, % in a REG_SZ ImagePath (it would be expanded once stored as REG_EXPAND_SZ), and an
+-- ImagePath changed since the module scan read it.
+setupSiteUpgrade('"' .. legacyHostExe .. '" --module-dir "D:\\Tab\there" daemon HostVM')
+check(PostSetup() == false and not hasCommand("setbinpath") and errors[#errors]:find("control character", 1, true) ~= nil,
+      "R3 P1 #1: control character refused before writing: " .. tostring(errors[#errors]))
+check(oldServiceRestored('"' .. legacyHostExe .. '" --module-dir "D:\\Tab\there" daemon HostVM'),
+      "R3 P1 #1: refused command line leaves the old service running")
+
+setupSiteUpgrade()
+imagePathKind = "sz"
+check(PostSetup() == false and not hasCommand("setbinpath") and errors[#errors]:find("REG_EXPAND_SZ", 1, true) ~= nil,
+      "R3 P1 #1: % in a REG_SZ ImagePath refused before writing: " .. tostring(errors[#errors]))
+check(oldServiceRestored(siteImage), "R3 P1 #1: REG_SZ ImagePath left as it was, service running again")
+
+-- The --module-dir of the same HostVM.exe changed after the module scan (PR #35 Round 4 P2): the
+-- modules are scanned again before anything is written. That scan cannot tell what %SITE% is for
+-- the service, so the fragment the first one disabled is put back, and the service gets the
+-- arguments as they are now.
+setupSiteUpgrade('"' .. legacyHostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM')
+do
+    local removeStale = RemoveStaleHostFiles
+    local disabledAtScan
+    RemoveStaleHostFiles = function(...)
+        disabledAtScan = files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")] == true
+        registry[hostvmKey].imagepath = siteImage
+        return removeStale(...)
+    end
+    local ok = PostSetup()
+    RemoveStaleHostFiles = removeStale
+    check(ok == true and disabledAtScan and registry[hostvmKey].imagepath == siteKeelHost
+          and hasCommand("setbinpath HostVM " .. siteKeelHost) and not hasCommand("setbinpath HostVM " .. '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods"'),
+          "PR35 R4 P2: ImagePath changed after the scan: scanned again, written as it is now: "
+          .. tostring(registry[hostvmKey].imagepath) .. " | " .. table.concat(errors, " | "))
+    check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")] == true
+          and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")]
+          and ui.visible["errortiplab"] ~= true,
+          "PR35 R4 P2: the fragment the first scan disabled is back, no disabled notice: " .. tostring(ui.text["errortiplab"]))
+    check(serviceStates["HostVM"] == "running" and #PendingPausedServices() == 0, "PR35 R4 P2: KeelHost.exe runs")
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 4 P1: the legacy executables (HostVM.exe, hostctrl.exe, pyhostvm) go only once the
+-- host service runs KeelHost.exe and is handed over. Until then the switch can be undone, the old
+-- HostVM.exe still being there; once it runs, a file that cannot be deleted fails the setup but
+-- leaves KeelHost.exe running, never stopped nor refused as changed by someone else.
+----------------------------------------------------------------------------------------------------
+local hostctrlExe = ROOT .. "\\HostVM\\hostctrl.exe"
+local keelhostStart = '"' .. keelhostExe .. '" service start HostVM'
+local keelhostStop = '"' .. keelhostExe .. '" service stop HostVM'
+local legacyStart = '"' .. legacyHostExe .. '" service start HostVM'
+-- PostSetup with FilePathDelete refusing the paths in `refused` (a file in use).
+local function postSetupRefusingDelete(refused)
+    local origDelete = installx.FilePathDelete
+    installx.FilePathDelete = function(path)
+        for _, p in ipairs(refused) do
+            if lower(path) == lower(p) then
+                table.insert(commands, "delete refused " .. path)
+                return false
+            end
+        end
+        return origDelete(path)
+    end
+    local ok = PostSetup()
+    installx.FilePathDelete = origDelete
+    return ok
+end
+-- PostSetup with `onStart(command)` run instead of the KeelHost.exe start, which then reports failure.
+local function postSetupFailingKeelHostStart(onStart)
+    local origExecute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        if command == keelhostStart then
+            table.insert(commands, "exec " .. command)
+            if onStart then onStart() end
+            return false
+        end
+        return origExecute(command, ...)
+    end
+    local ok = PostSetup()
+    installx.ProcessExecute = origExecute
+    return ok
+end
+-- The service runs KeelHost.exe from `image`, handed over: nothing to restore, the old one not started.
+local function keelHostRunning(image)
+    return registry[hostvmKey].imagepath == image and serviceStates["HostVM"] == "running"
+        and #PendingPausedServices() == 0 and hasCommand(keelhostStart) and not hasCommand(legacyStart)
+end
+-- The old HostVM.exe service runs again from `image` after KeelHost.exe did not start; the legacy
+-- executables are all kept.
+local function switchedBack(image)
+    return registry[hostvmKey].imagepath == image and serviceStates["HostVM"] == "running"
+        and #PendingPausedServices() == 0 and firstIndex(keelhostStart) < firstIndex("setbinpath HostVM " .. image)
+        and firstIndex("setbinpath HostVM " .. image) < firstIndex(legacyStart)
+        and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe)
+        and not hasCommand("delete " .. hostctrlExe)
+end
+local function reportedChanged()
+    return errors[#errors]:find("可执行路径已变更", 1, true) ~= nil
+end
+
+-- Success: ImagePath written and read back, KeelHost.exe started and confirmed running (handed
+-- over), and only then RemoveLegacyHostFiles and its deletes.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local origRemove = RemoveLegacyHostFiles
+    local seen
+    RemoveLegacyHostFiles = function(...)
+        seen = {state = serviceStates["HostVM"], image = registry[hostvmKey].imagepath, at = #commands,
+                pending = #PendingPausedServices(), exe = files[lower(legacyHostExe)]}
+        return origRemove(...)
+    end
+    local ok = PostSetup()
+    RemoveLegacyHostFiles = origRemove
+    check(ok == true and seen ~= nil and seen.state == "running" and seen.image == siteKeelHost
+          and seen.pending == 0 and seen.exe == true,
+          "PR35 R4 P1: RemoveLegacyHostFiles called with KeelHost.exe running and handed over, HostVM.exe still there")
+    check(firstIndex("setbinpath HostVM " .. siteKeelHost) < firstIndex(keelhostStart)
+          and firstIndex(keelhostStart) <= seen.at and seen.at < firstIndex("delete " .. legacyHostExe)
+          and firstIndex("delete " .. legacyHostExe) < firstIndex("delete " .. hostctrlExe),
+          "PR35 R4 P1: write, start, then RemoveLegacyHostFiles, then HostVM.exe and hostctrl.exe deleted")
+end
+
+-- The first legacy file cannot be deleted: setup fails on it alone, KeelHost.exe keeps running.
+setupSiteUpgrade(nil, {hostctrlExe})
+check(postSetupRefusingDelete({legacyHostExe}) == false and keelHostRunning(siteKeelHost),
+      "PR35 R4 P1: HostVM.exe in use, KeelHost.exe still runs, nothing left stopped: " .. tostring(serviceStates["HostVM"]))
+check(#errors >= 1 and errors[#errors]:find(legacyHostExe, 1, true) ~= nil and not reportedChanged()
+      and errors[#errors]:find("未能恢复运行", 1, true) == nil,
+      "PR35 R4 P1: only the file is reported, no false path change: " .. tostring(errors[#errors]))
+
+-- HostVM.exe deleted, hostctrl.exe in use: the old program is gone, KeelHost.exe runs.
+setupSiteUpgrade(nil, {hostctrlExe})
+check(postSetupRefusingDelete({hostctrlExe}) == false and keelHostRunning(siteKeelHost)
+      and files[lower(legacyHostExe)] == false and files[lower(hostctrlExe)] == true,
+      "PR35 R4 P1: hostctrl.exe in use after HostVM.exe went, KeelHost.exe still runs")
+check(errors[#errors]:find(hostctrlExe, 1, true) ~= nil and not reportedChanged(),
+      "PR35 R4 P1: hostctrl.exe reported: " .. tostring(errors[#errors]))
+
+-- The executables gone, the pyhostvm cleanup fails (RemoveLegacyHostFiles' last step): the same.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local origRemove = RemoveLegacyHostFiles
+    local pyhostvm = ROOT .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm"
+    RemoveLegacyHostFiles = function(...)
+        assert(origRemove(...))
+        return false, "无法删除旧版本留下的宿主文件: " .. pyhostvm
+    end
+    local ok = PostSetup()
+    RemoveLegacyHostFiles = origRemove
+    check(ok == false and keelHostRunning(siteKeelHost) and files[lower(hostctrlExe)] == false
+          and errors[#errors]:find(pyhostvm, 1, true) ~= nil and not reportedChanged(),
+          "PR35 R4 P1: pyhostvm not removable, KeelHost.exe still runs: " .. tostring(errors[#errors]))
+end
+
+-- KeelHost.exe does not start after the switch: the ImagePath goes back exactly as it was (%SITE%
+-- included), the old HostVM.exe runs again, nothing of it was deleted.
+setupSiteUpgrade(nil, {hostctrlExe})
+check(postSetupFailingKeelHostStart() == false and switchedBack(siteImage),
+      "PR35 R4 P1: KeelHost.exe does not start: switched back, old service running: "
+      .. tostring(registry[hostvmKey].imagepath) .. " / " .. tostring(serviceStates["HostVM"]))
+check(errors[#errors]:find("KeelHost.exe", 1, true) ~= nil and errors[#errors]:find(siteImage, 1, true) ~= nil
+      and not reportedChanged(), "PR35 R4 P1: failed start reported with the ImagePath put back: " .. tostring(errors[#errors]))
+
+-- Still "start_pending" after a start reported failed: waited for, stopped, then switched back.
+setupSiteUpgrade(nil, {hostctrlExe})
+check(postSetupFailingKeelHostStart(function() serviceStates["HostVM"] = "start_pending" end) == false
+      and switchedBack(siteImage) and firstIndex(keelhostStop) < firstIndex("setbinpath HostVM " .. siteImage),
+      "PR35 R4 P1: a start stuck in start_pending is stopped before the switch is undone")
+
+-- Stopped by an administrator before the upgrade (nothing recorded): switched back, left stopped.
+setupSiteUpgrade(nil, {hostctrlExe}, "stopped")
+check(#PendingPausedServices() == 0 and postSetupFailingKeelHostStart() == false
+      and registry[hostvmKey].imagepath == siteImage and serviceStates["HostVM"] == "stopped"
+      and hasCommand("setbinpath HostVM " .. siteImage) and not hasCommand(legacyStart)
+      and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe),
+      "PR35 R4 P1: a HostVM that was stopped is switched back and stays stopped: " .. tostring(serviceStates["HostVM"]))
+check(errors[#errors]:find(siteImage, 1, true) ~= nil, "PR35 R4 P1: reported: " .. tostring(errors[#errors]))
+
+-- KeelHost.exe does not start and the ImagePath is no longer the one written (another executable,
+-- set by someone else meanwhile): not undone, not started, refused as changed, files kept.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local other = '"' .. ROOT .. '\\HostVM\\Other.exe" daemon HostVM'
+    check(postSetupFailingKeelHostStart(function() registry[hostvmKey].imagepath = other end) == false
+          and registry[hostvmKey].imagepath == other and not hasCommand("setbinpath HostVM " .. siteImage)
+          and not hasCommand(legacyStart) and serviceStates["HostVM"] == "stopped" and #PendingPausedServices() == 1
+          and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe),
+          "PR35 R4 P1: an ImagePath changed by someone else is neither undone nor started")
+    check(reportedChanged() and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+          "PR35 R4 P1: refused as changed: " .. tostring(errors[#errors]))
+end
+
+-- The same change while KeelHost.exe starts fine (before the start is confirmed): not handed over,
+-- the legacy files kept, and the restore refuses the changed service.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local other = '"' .. ROOT .. '\\HostVM\\Other.exe" daemon HostVM'
+    local origExecute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        local result = origExecute(command, ...)
+        if command == keelhostStart then registry[hostvmKey].imagepath = other end
+        return result
+    end
+    local ok = PostSetup()
+    installx.ProcessExecute = origExecute
+    check(ok == false and registry[hostvmKey].imagepath == other and #PendingPausedServices() == 1
+          and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe) and reportedChanged(),
+          "PR35 R4 P1: changed during the start: not handed over, files kept, refused: " .. tostring(errors[#errors]))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 4 P2: the module scan is checked against the service before it starts, whichever
+-- executable it runs. The reviewer's case: the service already runs KeelHost.exe, and in
+-- RemoveStaleHostFiles (after the scan) the same executable gets --module-dir "D:\Site Mods", which
+-- provides Site: scanned again, and 300-site.xml, disabled by the first scan, is active again.
+----------------------------------------------------------------------------------------------------
+local siteFragment = lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")
+local frontFragment = lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")
+local keelhostPlain = '"' .. keelhostExe .. '" daemon HostVM'
+local keelhostSite = '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'
+-- PostSetup with `change()` run as RemoveStaleHostFiles starts; returns its result and whether
+-- 300-site.xml was disabled by then (by the first scan).
+local function postSetupChangingScope(change)
+    local removeStale = RemoveStaleHostFiles
+    local siteDisabledAtScan
+    RemoveStaleHostFiles = function(...)
+        siteDisabledAtScan = files[siteFragment .. ".disabled"] == true and files[siteFragment] ~= true
+        change()
+        return removeStale(...)
+    end
+    local ok = PostSetup()
+    RemoveStaleHostFiles = removeStale
+    return ok, siteDisabledAtScan
+end
+local function finishNotice()
+    return tostring(ui.attributes["errortiplab.tooltip"] or "") .. " | " .. tostring(ui.text["errortiplab"] or "")
+end
+
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local ok, disabledAtScan = postSetupChangingScope(function() registry[hostvmKey].imagepath = keelhostSite end)
+    check(ok == true and disabledAtScan == true, "PR35 R4 P2: arguments added after the scan, PostSetup succeeds: "
+          .. table.concat(errors, " | "))
+    check(files[siteFragment] == true and not files[siteFragment .. ".disabled"],
+          "PR35 R4 P2: 300-site.xml active again, no 300-site.xml.disabled left")
+    check(files[frontFragment] ~= true and files[frontFragment .. ".disabled"] == true,
+          "PR35 R4 P2: the really missing SoftSensor fragment stays disabled")
+    check(ui.visible["errortiplab"] == true and finishNotice():find("200-frontsensor.xml", 1, true) ~= nil
+          and finishNotice():find("300-site.xml", 1, true) == nil and finishNotice():find("1", 1, true) ~= nil,
+          "PR35 R4 P2: the finish page lists frontsensor only: " .. finishNotice())
+    check(registry[hostvmKey].imagepath == keelhostSite and not hasCommand("setbinpath")
+          and serviceStates["HostVM"] == "running" and #PendingPausedServices() == 0
+          and hasCommand('capture "' .. keelhostExe .. '" version'),
+          "PR35 R4 P2: the service, untouched, runs with the arguments scanned")
+end
+
+-- Reverse: scanned with D:\Site Mods, then --module-dir removed: 300-site.xml is disabled, as the
+-- service no longer searches there, and listed.
+setupModuleDirUpgrade(keelhostSite)
+do
+    local ok, disabledAtScan = postSetupChangingScope(function() registry[hostvmKey].imagepath = keelhostPlain end)
+    check(ok == true and disabledAtScan == false and files[siteFragment] ~= true
+          and files[siteFragment .. ".disabled"] == true,
+          "PR35 R4 P2 reverse: 300-site.xml disabled once the service no longer searches D:\\Site Mods")
+    check(finishNotice():find("300-site.xml", 1, true) ~= nil and finishNotice():find("200-frontsensor.xml", 1, true) ~= nil,
+          "PR35 R4 P2 reverse: both listed: " .. finishNotice())
+    check(registry[hostvmKey].imagepath == keelhostPlain and serviceStates["HostVM"] == "running", "PR35 R4 P2 reverse: running")
+end
+
+-- The environment counts as well: the system KEELHOST_MODULE_PATH set to D:\Site Mods after the scan.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local envKey = lower("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+    local ok = postSetupChangingScope(function() registry[envKey] = {keelhost_module_path = "D:\\Site Mods"} end)
+    check(ok == true and files[siteFragment] == true and not files[siteFragment .. ".disabled"]
+          and finishNotice():find("300-site.xml", 1, true) == nil,
+          "PR35 R4 P2: KEELHOST_MODULE_PATH changed after the scan: 300-site.xml active again: " .. finishNotice())
+end
+
+-- The legacy HostVM.exe gets the arguments after the scan: the same, and the switch writes them.
+setupModuleDirUpgrade('"' .. legacyHostExe .. '" daemon HostVM')
+do
+    local legacySite = '"' .. legacyHostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'
+    local ok, disabledAtScan = postSetupChangingScope(function() registry[hostvmKey].imagepath = legacySite end)
+    check(ok == true and disabledAtScan == true and files[siteFragment] == true and not files[siteFragment .. ".disabled"]
+          and registry[hostvmKey].imagepath == keelhostSite and serviceStates["HostVM"] == "running",
+          "PR35 R4 P2: legacy HostVM.exe with arguments added after the scan: scanned again, switched with them")
+end
+
+-- Another executable after the scan (KeelHost.exe -> HostVM.exe, both in this root): refused as
+-- before, nothing written or started, the fragments as the first scan left them. Since PR #35
+-- Round 7 P1 the service is left as found at once: the restore reports it with that message, once,
+-- instead of refusing it as changed when it comes to start it.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local other = '"' .. legacyHostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'
+    local ok = postSetupChangingScope(function() registry[hostvmKey].imagepath = other end)
+    check(ok == false and registry[hostvmKey].imagepath == other and not hasCommand("setbinpath")
+          and not hasCommand("service start HostVM") and serviceStates["HostVM"] == "stopped"
+          and #PendingPausedServices() == 1, "PR35 R4 P2: another executable after the scan: not changed, not started")
+    check(errors[#errors]:find("另一个可执行文件", 1, true) ~= nil
+          and select(2, errors[#errors]:gsub("另一个可执行文件", "")) == 1
+          and files[siteFragment .. ".disabled"] == true and files[legacyHostExe:lower()] == true,
+          "PR35 R4 P2: refused and reported: " .. tostring(errors[#errors]))
+end
+
+-- A fragment that cannot be put back: setup fails with it (fail closed), nothing reported done.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origMove = installx.FilePathMove
+    installx.FilePathMove = function(src, dst)
+        if lower(dst) == siteFragment then
+            table.insert(commands, "move refused " .. src .. " -> " .. dst)
+            return false, 5
+        end
+        return origMove(src, dst)
+    end
+    local ok = postSetupChangingScope(function() registry[hostvmKey].imagepath = keelhostSite end)
+    installx.FilePathMove = origMove
+    check(ok == false and errors[#errors]:find("调整配置片段失败", 1, true) ~= nil
+          and errors[#errors]:find("300-site.xml", 1, true) ~= nil and files[siteFragment .. ".disabled"] == true,
+          "PR35 R4 P2: a fragment that cannot be put back fails setup: " .. tostring(errors[#errors]))
+end
+
+-- A re-install: keelhost.d already holds the fragments an earlier setup migrated (as the legacy
+-- HostVM\hostvm.d names them), the service runs KeelHost.exe. The first scan disables 300-site.xml in
+-- place; the arguments added after it put it back.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local dir = ROOT .. "\\KeelHost\\keelhost.d"
+    files[lower(ROOT .. "\\KeelHost\\keelhost.xml")] = true
+    fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")] = '<hostvm_server><hostvm_info/></hostvm_server>'
+    dirFiles[lower(dir)] = {"100-tjsysid.xml.template", "200-frontsensor.xml", "300-site.xml"}
+    for _, name in ipairs({"200-frontsensor.xml", "300-site.xml"}) do
+        files[lower(dir .. "\\" .. name)] = true
+        fileText[lower(dir .. "\\" .. name)] = fileText[lower(ROOT .. "\\HostVM\\hostvm.d\\" .. name)]
+    end
+    local ok, disabledAtScan = postSetupChangingScope(function() registry[hostvmKey].imagepath = keelhostSite end)
+    check(ok == true and disabledAtScan == true and files[siteFragment] == true and not files[siteFragment .. ".disabled"]
+          and files[frontFragment] ~= true and files[frontFragment .. ".disabled"] == true,
+          "PR35 R4 P2: re-install, fragments kept in place: 300-site.xml active again, SoftSensor still disabled")
+    local keptInPlace = false
+    for _, line in ipairs(logs) do
+        if line:find("Keep existing KeelHost fragments", 1, true) then keptInPlace = true end
+    end
+    check(keptInPlace, "PR35 R4 P2: re-install goes through the fragments kept in place")
+    check(finishNotice():find("300-site.xml", 1, true) == nil and finishNotice():find("200-frontsensor.xml", 1, true) ~= nil
+          and serviceStates["HostVM"] == "running" and not hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d"),
+          "PR35 R4 P2: re-install, finish page lists frontsensor only: " .. finishNotice())
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 5 P1 #1: a start command that returns true says only that waiting for it went as
+-- it should (ProcessExecute), not that the service started. A service switched here from the
+-- legacy HostVM.exe is handed over, and the legacy executables removed, only once the service
+-- control manager reports it running from KeelHost.exe: "start_pending" is waited for, its
+-- ImagePath read again at every poll; one that stops, or is still starting when the wait ends, is
+-- switched back with nothing of the old program removed. A service not switched here keeps the
+-- convention of every service set up again (handed over while starting after a command that
+-- succeeded), and its leftover legacy executables go only once it runs.
+----------------------------------------------------------------------------------------------------
+-- PostSetup whose KeelHost.exe start command succeeds, the service then reading as `states` (a
+-- list read one state per query, the last one staying; or one state that stays until a stop).
+-- `onQuery(n, state)` runs on the n-th state query of HostVM after the start. Returns the result,
+-- one record per RemoveLegacyHostFiles call (the state then, the states not read yet, the entries
+-- still recorded, whether HostVM.exe was still there), the number of state queries before the
+-- KeelHost.exe stop command (nil without one), and the entries recorded at each "start_pending".
+local function postSetupStartReading(states, onQuery)
+    local origExecute, origState, origRemove = installx.ProcessExecute, installx.ServiceState, RemoveLegacyHostFiles
+    local started, queries, removals, stopAt, recordedWhileStarting = false, 0, {}, nil, {}
+    installx.ProcessExecute = function(command, ...)
+        local result = origExecute(command, ...)
+        if command == keelhostStart then
+            started = true
+            serviceStateSeq["HostVM"] = {}
+            if type(states) == "table" then
+                for _, st in ipairs(states) do table.insert(serviceStateSeq["HostVM"], st) end
+            else
+                serviceStates["HostVM"] = states
+            end
+            return true
+        end
+        if command == keelhostStop and stopAt == nil then
+            stopAt = queries
+        end
+        return result
+    end
+    installx.ServiceState = function(name)
+        local state, err = origState(name)
+        if started and name == "HostVM" then
+            queries = queries + 1
+            if state == "start_pending" then
+                table.insert(recordedWhileStarting, #PendingPausedServices())
+            end
+            if onQuery then onQuery(queries, state) end
+        end
+        return state, err
+    end
+    RemoveLegacyHostFiles = function(...)
+        table.insert(removals, {state = serviceStates["HostVM"], left = #(serviceStateSeq["HostVM"] or {}),
+                                pending = #PendingPausedServices(), exe = files[lower(legacyHostExe)] == true})
+        return origRemove(...)
+    end
+    local ok = PostSetup()
+    installx.ProcessExecute, installx.ServiceState, RemoveLegacyHostFiles = origExecute, origState, origRemove
+    return ok, removals, stopAt, recordedWhileStarting
+end
+local function noLegacyRemoved()
+    return files[lower(legacyHostExe)] == true and files[lower(hostctrlExe)] == true
+        and not hasCommand("delete " .. legacyHostExe) and not hasCommand("delete " .. hostctrlExe)
+end
+local function allEqual(list, value)
+    for _, v in ipairs(list) do
+        if v ~= value then return false end
+    end
+    return #list > 0
+end
+
+-- (1) Command true, "start_pending" -> "stopped" (the reviewer's case: KeelHost.exe fails once the
+-- command has returned): nothing handed over or removed, switched back, the old HostVM.exe runs.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local ok, removals, _, whileStarting = postSetupStartReading({"start_pending", "start_pending", "stopped"})
+    check(ok == false and #removals == 0 and noLegacyRemoved(),
+          "PR35 R5 P1 #1: command ok, start_pending -> stopped: RemoveLegacyHostFiles never called, HostVM.exe and hostctrl.exe kept")
+    check(allEqual(whileStarting, 1), "PR35 R5 P1 #1: still recorded for restoring while start_pending")
+    check(switchedBack(siteImage), "PR35 R5 P1 #1: start_pending -> stopped: switched back, old HostVM.exe running again: "
+          .. tostring(registry[hostvmKey].imagepath) .. " / " .. tostring(serviceStates["HostVM"]))
+    check(errors[#errors]:find("KeelHost.exe", 1, true) ~= nil and errors[#errors]:find("stopped", 1, true) ~= nil
+          and errors[#errors]:find(siteImage, 1, true) ~= nil and not reportedChanged(),
+          "PR35 R5 P1 #1: failure reported with the state and the ImagePath put back: " .. tostring(errors[#errors]))
+end
+
+-- (2) Command true, "start_pending" that never ends: waited for (bounded), then stopped and
+-- switched back; nothing removed.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local ok, removals, stopAt, whileStarting = postSetupStartReading("start_pending")
+    check(ok == false and #removals == 0 and noLegacyRemoved(),
+          "PR35 R5 P1 #1: command ok, start_pending until the wait ends: nothing of the old program removed")
+    check(stopAt ~= nil and stopAt >= 21 and stopAt < 40 and allEqual(whileStarting, 1),
+          "PR35 R5 P1 #1: waited (SERVICE_POLLS) while recorded, then stopped: " .. tostring(stopAt))
+    check(switchedBack(siteImage) and firstIndex(keelhostStop) < firstIndex("setbinpath HostVM " .. siteImage),
+          "PR35 R5 P1 #1: timed-out start stopped, then switched back, old service running")
+    check(errors[#errors]:find("start_pending", 1, true) ~= nil and errors[#errors]:find(siteImage, 1, true) ~= nil,
+          "PR35 R5 P1 #1: timed-out start reported: " .. tostring(errors[#errors]))
+end
+
+-- (3) Command true, "start_pending" -> "running": handed over and RemoveLegacyHostFiles called only
+-- once "running" was read (every state read by then), never while starting.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local ok, removals, _, whileStarting = postSetupStartReading({"start_pending", "start_pending", "running"})
+    check(ok == true and #errors == 0, "PR35 R5 P1 #1: start_pending -> running succeeds: " .. table.concat(errors, " | "))
+    check(#removals == 1 and removals[1].state == "running" and removals[1].left == 0 and removals[1].pending == 0
+          and removals[1].exe == true and allEqual(whileStarting, 1),
+          "PR35 R5 P1 #1: RemoveLegacyHostFiles only after running was confirmed and the service handed over")
+    check(keelHostRunning(siteKeelHost) and files[lower(legacyHostExe)] == false and files[lower(hostctrlExe)] == false,
+          "PR35 R5 P1 #1: KeelHost.exe runs, the legacy executables removed after it")
+end
+
+-- (4) The ImagePath pointed at another executable while the start is waited for: the wait ends at
+-- once, nothing is handed over, undone, started, stopped or removed.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local other = '"' .. ROOT .. '\\HostVM\\Other.exe" daemon HostVM'
+    local queriesAtChange
+    local ok, removals = postSetupStartReading({"start_pending", "start_pending", "start_pending", "start_pending", "running"},
+        function(n)
+            if n == 2 then
+                registry[hostvmKey].imagepath = other
+                queriesAtChange = n
+            end
+        end)
+    check(ok == false and #removals == 0 and noLegacyRemoved() and registry[hostvmKey].imagepath == other
+          and not hasCommand("setbinpath HostVM " .. siteImage) and not hasCommand(legacyStart) and not hasCommand(keelhostStop),
+          "PR35 R5 P1 #1: executable replaced while starting: left as found, nothing removed, undone or started")
+    check(queriesAtChange == 2 and #serviceStateSeq["HostVM"] >= 2 and #PendingPausedServices() == 1 and reportedChanged()
+          and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+          "PR35 R5 P1 #1: the wait ends at the change, reported, kept recorded: " .. tostring(errors[#errors]))
+end
+
+-- (5) Not switched here (KeelHost.exe already, the legacy HostVM.exe left over), start_pending that
+-- does not end: handed over as before (R6 #7), PostSetup succeeds, the leftover kept for later.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local ok, removals = postSetupStartReading("start_pending")
+    check(ok == true and #errors == 0 and #PendingPausedServices() == 0 and #removals == 0
+          and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe),
+          "PR35 R5 P1 #1: slow start without a switch is handed over, the leftover HostVM.exe kept: " .. table.concat(errors, " | "))
+    local kept = false
+    for _, line in ipairs(logs) do
+        if line:find("the legacy host executables are kept", 1, true) then kept = true end
+    end
+    check(kept, "PR35 R5 P1 #1: kept leftover logged")
+end
+
+-- (6) The same, starting and then running by the end: the leftover goes then, never while starting.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local ok, removals = postSetupStartReading({"start_pending", "start_pending", "start_pending", "running"})
+    check(ok == true and #errors == 0 and #removals == 1 and removals[1].state == "running"
+          and files[lower(legacyHostExe)] == false,
+          "PR35 R5 P1 #1: without a switch the leftover HostVM.exe goes once running: " .. table.concat(errors, " | "))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 5 P1 #2: the switch is undone only over the command line this setup wrote. The
+-- ImagePath is read again before the service is stopped, once it has stopped, and right before the
+-- old one is written back: one that runs another executable (or cannot be read) is left exactly
+-- as found, and the service is neither started here nor by the restore. One still running
+-- KeelHost.exe (read back with other arguments) is this setup's, and is put back.
+----------------------------------------------------------------------------------------------------
+local otherImage = '"' .. ROOT .. '\\HostVM\\Other.exe" daemon HostVM'
+local function leftAsFound(image)
+    return registry[hostvmKey].imagepath == image and not hasCommand("setbinpath HostVM " .. siteImage)
+        and not hasCommand(legacyStart) and #PendingPausedServices() == 1
+        and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe)
+end
+
+-- (1) ServiceSetBinaryPath writes and returns true, and before the read-back the ImagePath is
+-- pointed at Other.exe in the same directory: not overwritten, not started, setup fails.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local origSet = installx.ServiceSetBinaryPath
+    installx.ServiceSetBinaryPath = function(name, binPath)
+        local written, err = origSet(name, binPath)
+        if written and binPath:find("KeelHost.exe", 1, true) then
+            registry[hostvmKey].imagepath = otherImage
+        end
+        return written, err
+    end
+    local ok = PostSetup()
+    installx.ServiceSetBinaryPath = origSet
+    check(ok == false and hasCommand("setbinpath HostVM " .. siteKeelHost) and leftAsFound(otherImage)
+          and not hasCommand(keelhostStart),
+          "PR35 R5 P1 #2: Other.exe set right after the write: not overwritten, neither HostVM.exe nor KeelHost.exe started")
+    check(errors[#errors]:find("Other.exe", 1, true) ~= nil and errors[#errors]:find("未改回", 1, true) ~= nil
+          and errors[#errors]:find(siteImage, 1, true) ~= nil,
+          "PR35 R5 P1 #2: conflict reported with the ImagePath not put back: " .. tostring(errors[#errors]))
+end
+
+-- PostSetup whose KeelHost.exe start fails and leaves the service "start_pending" until it is
+-- stopped; `afterStop()` runs once the rollback's stop command has stopped it.
+local function postSetupStoppedThen(afterStop)
+    local origExecute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        if command == keelhostStart then
+            table.insert(commands, "exec " .. command)
+            serviceStates["HostVM"] = "start_pending"
+            return false
+        end
+        local result = origExecute(command, ...)
+        if command == keelhostStop then afterStop() end
+        return result
+    end
+    local ok = PostSetup()
+    installx.ProcessExecute = origExecute
+    return ok
+end
+
+-- (2) Start reported failed, "start_pending" until stopped, and right after the rollback's stop the
+-- ImagePath is pointed at Other.exe: not overwritten, the old HostVM.exe not started.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local ok = postSetupStoppedThen(function() registry[hostvmKey].imagepath = otherImage end)
+    check(ok == false and hasCommand(keelhostStop) and leftAsFound(otherImage) and serviceStates["HostVM"] == "stopped",
+          "PR35 R5 P1 #2: Other.exe set after the rollback's stop: not overwritten, not started")
+    check(errors[#errors]:find("Other.exe", 1, true) ~= nil and errors[#errors]:find("未改回", 1, true) ~= nil,
+          "PR35 R5 P1 #2: conflict reported: " .. tostring(errors[#errors]))
+end
+
+-- (3) The same with the ImagePath gone (it cannot be read): ownership cannot be confirmed, left so.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local ok = postSetupStoppedThen(function() registry[hostvmKey].imagepath = nil end)
+    check(ok == false and registry[hostvmKey].imagepath == nil and not hasCommand("setbinpath HostVM " .. siteImage)
+          and not hasCommand(legacyStart) and #PendingPausedServices() == 1 and noLegacyRemoved(),
+          "PR35 R5 P1 #2: unreadable ImagePath after the stop: nothing written, nothing started")
+end
+
+-- (4) After the stop the ImagePath still runs KeelHost.exe, with other arguments: this setup's
+-- switch, put back, and the old service runs again.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local ok = postSetupStoppedThen(function() registry[hostvmKey].imagepath = '"' .. keelhostExe .. '" daemon HostVM' end)
+    check(ok == false and switchedBack(siteImage),
+          "PR35 R5 P1 #2: same KeelHost.exe with other arguments after the stop: switched back, old service running: "
+          .. tostring(registry[hostvmKey].imagepath) .. " / " .. tostring(serviceStates["HostVM"]))
+end
+
+-- (5) Start reported failed and Other.exe set before anything is stopped: neither stopped nor undone.
+setupSiteUpgrade(nil, {hostctrlExe})
+check(postSetupFailingKeelHostStart(function()
+          serviceStates["HostVM"] = "start_pending"
+          registry[hostvmKey].imagepath = otherImage
+      end) == false and leftAsFound(otherImage) and not hasCommand(keelhostStop) and reportedChanged(),
+      "PR35 R5 P1 #2: Other.exe set before the stop: not stopped, not undone, not started: " .. tostring(errors[#errors]))
+
+-- KeelHost.exe stopped after the start, and the old ImagePath cannot be written back (the service
+-- control manager refuses): the service, pointed at KeelHost.exe still, is left so and reported,
+-- not started again from KeelHost.exe by the restore, nothing of the old program removed.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    setBinPath = function(_, binPath)
+        if binPath == siteImage then return nil, 5 end
+        return binPath
+    end
+    local ok = postSetupStartReading({"start_pending", "stopped"})
+    setBinPath = nil
+    check(ok == false and registry[hostvmKey].imagepath == siteKeelHost and countCommand(keelhostStart) == 1
+          and not hasCommand(legacyStart) and #PendingPausedServices() == 1 and noLegacyRemoved(),
+          "PR35 R5 P1 #2: rollback refused: left pointed at KeelHost.exe, not started again, kept recorded")
+    check(errors[#errors]:find(siteImage, 1, true) ~= nil and errors[#errors]:find("error 5", 1, true) ~= nil,
+          "PR35 R5 P1 #2: rollback refusal reported: " .. tostring(errors[#errors]))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 5 P2 #1: the snapshot of the module scan keeps how each value was read. A service
+-- Environment (or system KEELHOST_MODULE_PATH) that cannot be read (Win32 error 5), that sets
+-- KEELHOST_MODULE_PATH twice, or is of another type, never compares equal to one that is not
+-- there: a change either way after the scan is scanned again, and a scan that cannot settle it puts
+-- back every fragment the round disabled, the finish page following.
+----------------------------------------------------------------------------------------------------
+local systemEnvKey = lower("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+-- PostSetup with the service Environment (or the system KEELHOST_MODULE_PATH) read as `atScan`
+-- until RemoveStaleHostFiles starts, then as `afterScan`: nil (not there), "error" (error 5),
+-- "duplicate" (REG_MULTI_SZ setting it twice), "type" (REG_SZ), "site" (D:\Site Mods), "syserror"
+-- (the system value cannot be read). Returns PostSetup's result and whether 300-site.xml was
+-- disabled by the first scan.
+local function postSetupWithEnvironment(atScan, afterScan, extra)
+    local origQuery = installx.RegQueryValue
+    local fault = atScan
+    installx.RegQueryValue = function(root, path, name)
+        local key, value = lower(path), lower(name)
+        if key == hostvmKey and value == "environment" then
+            if fault == "error" then return nil, 5, "value" end
+            if fault == "duplicate" then
+                return {"KEELHOST_MODULE_PATH=D:\\Site Mods", "KEELHOST_MODULE_PATH=D:\\Site Mods"}, "multi_sz"
+            end
+            if fault == "type" then return "KEELHOST_MODULE_PATH=D:\\Site Mods", "sz" end
+            if fault == "site" then return {"OTHER=1", "KEELHOST_MODULE_PATH=D:\\Site Mods"}, "multi_sz" end
+        end
+        if key == systemEnvKey and value == "keelhost_module_path" and fault == "syserror" then
+            return nil, 5, "value"
+        end
+        return origQuery(root, path, name)
+    end
+    local ok, disabledAtScan = postSetupChangingScope(function()
+        fault = afterScan
+        if extra then extra() end
+    end)
+    installx.RegQueryValue = origQuery
+    return ok, disabledAtScan
+end
+local function loggedLine(text)
+    for _, line in ipairs(logs) do
+        if line:find(text, 1, true) then return true end
+    end
+    return false
+end
+
+-- Absent at the scan, then not settled: rescanned, and the fragments the first scan disabled are
+-- all back (it can no longer tell what the service finds), the finish page lists none of them.
+for _, fault in ipairs({"error", "duplicate", "type", "syserror"}) do
+    setupModuleDirUpgrade(keelhostPlain)
+    local ok, disabledAtScan = postSetupWithEnvironment(nil, fault)
+    check(ok == true and disabledAtScan == true, "PR35 R5 P2: absent -> " .. fault .. ": PostSetup succeeds after the first"
+          .. " scan disabled 300-site.xml: " .. table.concat(errors, " | "))
+    check(files[siteFragment] == true and not files[siteFragment .. ".disabled"]
+          and files[frontFragment] == true and not files[frontFragment .. ".disabled"],
+          "PR35 R5 P2: absent -> " .. fault .. ": every fragment the round disabled is active again, no .disabled left")
+    check(ui.visible["errortiplab"] ~= true and finishNotice():find("300-site.xml", 1, true) == nil
+          and finishNotice():find("200-frontsensor.xml", 1, true) == nil,
+          "PR35 R5 P2: absent -> " .. fault .. ": the finish page reports no disabled fragment: " .. finishNotice())
+    check(registry[hostvmKey].imagepath == keelhostPlain and not hasCommand("setbinpath") and serviceStates["HostVM"] == "running"
+          and #PendingPausedServices() == 0 and loggedLine("scanning the modules again"),
+          "PR35 R5 P2: absent -> " .. fault .. ": rescanned, the service untouched and running")
+end
+
+-- Not settled at the scan (nothing disabled then), then absent: rescanned, and the fragments the
+-- scan now settles as missing a module are disabled and listed.
+for _, fault in ipairs({"error", "duplicate", "type", "syserror"}) do
+    setupModuleDirUpgrade(keelhostPlain)
+    local ok, disabledAtScan = postSetupWithEnvironment(fault, nil)
+    check(ok == true and disabledAtScan == false, "PR35 R5 P2: " .. fault .. " -> absent: nothing disabled by the first scan: "
+          .. table.concat(errors, " | "))
+    check(files[siteFragment] ~= true and files[siteFragment .. ".disabled"] == true
+          and files[frontFragment] ~= true and files[frontFragment .. ".disabled"] == true,
+          "PR35 R5 P2: " .. fault .. " -> absent: both fragments disabled once the scan settles them")
+    check(ui.visible["errortiplab"] == true and finishNotice():find("300-site.xml", 1, true) ~= nil
+          and finishNotice():find("200-frontsensor.xml", 1, true) ~= nil,
+          "PR35 R5 P2: " .. fault .. " -> absent: the finish page lists both: " .. finishNotice())
+    check(serviceStates["HostVM"] == "running" and #PendingPausedServices() == 0, "PR35 R5 P2: " .. fault .. " -> absent: running")
+end
+
+-- Not settled at the scan, then a valid value providing Site: only the really missing one disabled.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local ok = postSetupWithEnvironment("error", "site")
+    check(ok == true and files[siteFragment] == true and not files[siteFragment .. ".disabled"]
+          and files[frontFragment .. ".disabled"] == true and finishNotice():find("300-site.xml", 1, true) == nil
+          and finishNotice():find("200-frontsensor.xml", 1, true) ~= nil,
+          "PR35 R5 P2: error -> D:\\Site Mods: 300-site.xml active, SoftSensor disabled and listed: " .. finishNotice())
+end
+
+-- Not settled at the scan nor at the confirmation (the same error): scanned again all the same,
+-- which settles nothing either, every fragment stays active, setup succeeds.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local ok = postSetupWithEnvironment("duplicate", "duplicate")
+    check(ok == true and files[siteFragment] == true and files[frontFragment] == true
+          and not files[siteFragment .. ".disabled"] and not files[frontFragment .. ".disabled"]
+          and loggedLine("cannot be settled") and serviceStates["HostVM"] == "running",
+          "PR35 R5 P2: unsettled at both reads: rescanned once, nothing disabled, setup succeeds: " .. table.concat(errors, " | "))
+end
+
+-- A fragment that cannot be put back when the scan can no longer settle it: setup fails (closed).
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origMove = installx.FilePathMove
+    installx.FilePathMove = function(src, dst)
+        if lower(dst) == siteFragment then
+            table.insert(commands, "move refused " .. src .. " -> " .. dst)
+            return false, 5
+        end
+        return origMove(src, dst)
+    end
+    local ok = postSetupWithEnvironment(nil, "error")
+    installx.FilePathMove = origMove
+    check(ok == false and errors[#errors]:find("调整配置片段失败", 1, true) ~= nil
+          and errors[#errors]:find("300-site.xml", 1, true) ~= nil and files[siteFragment .. ".disabled"] == true,
+          "PR35 R5 P2: absent -> error, 300-site.xml cannot be put back: setup fails: " .. tostring(errors[#errors]))
+end
+
+
+-- keelhost.xml decides as well (its <env_var name="KEELHOST_MODULE_PATH">): edited after the scan,
+-- rescanned; unreadable after the scan (error 5), every fragment the round disabled is back.
+local siteConfigPath = lower(ROOT .. "\\KeelHost\\keelhost.xml")
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local ok, disabledAtScan = postSetupChangingScope(function()
+        fileText[siteConfigPath] = '<hostvm_server><hostvm_info/>'
+            .. '<env_var name="KEELHOST_MODULE_PATH" value="D:\\Site Mods"/></hostvm_server>'
+    end)
+    check(ok == true and disabledAtScan == true and files[siteFragment] == true and not files[siteFragment .. ".disabled"]
+          and files[frontFragment .. ".disabled"] == true and finishNotice():find("300-site.xml", 1, true) == nil
+          and finishNotice():find("200-frontsensor.xml", 1, true) ~= nil and serviceStates["HostVM"] == "running",
+          "PR35 R5 P2: keelhost.xml <env_var> added after the scan: rescanned, 300-site.xml active: " .. finishNotice())
+end
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origRead = installx.FileReadText
+    local unreadable = false
+    installx.FileReadText = function(p)
+        if unreadable and lower(p) == siteConfigPath then return nil, 5 end
+        return origRead(p)
+    end
+    local ok, disabledAtScan = postSetupChangingScope(function() unreadable = true end)
+    installx.FileReadText = origRead
+    check(ok == true and disabledAtScan == true and files[siteFragment] == true and files[frontFragment] == true
+          and not files[siteFragment .. ".disabled"] and not files[frontFragment .. ".disabled"]
+          and ui.visible["errortiplab"] ~= true,
+          "PR35 R5 P2: keelhost.xml unreadable after the scan: every fragment back, nothing reported disabled: " .. finishNotice())
+end
+
+-- What the service is started with keeps changing at every read after the scan: setup gives up
+-- after its rescans and fails, rather than start the service on fragments decided for another value.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origQuery = installx.RegQueryValue
+    local reads, drifting = 0, false
+    installx.RegQueryValue = function(root, path, name)
+        if drifting and lower(path) == hostvmKey and lower(name) == "environment" then
+            reads = reads + 1
+            return {"KEELHOST_MODULE_PATH=D:\\Mods" .. reads}, "multi_sz"
+        end
+        return origQuery(root, path, name)
+    end
+    local ok = postSetupChangingScope(function() drifting = true end)
+    installx.RegQueryValue = origQuery
+    check(ok == false and errors[#errors]:find("kept changing", 1, true) ~= nil and reads >= 6
+          and not hasCommand("setbinpath"),
+          "PR35 R5 P2: a value that changes at every read fails setup after the rescans: " .. tostring(errors[#errors]))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 6 P1 #1: the handover tells an identity conflict from a service that did not start.
+-- The reviewer's case: start_pending, running, and the third state query (inside the handover)
+-- finds the ImagePath pointed at Other.exe in the same directory. The service is left as found:
+-- never stopped by its name, not switched back, not started again, nothing of the old program
+-- removed. And before a rollback stops the service, its ImagePath is read again, with a record of
+-- the pause and without one.
+----------------------------------------------------------------------------------------------------
+local function noStopSent()
+    return not hasCommand("service stop") and not hasCommand("net.exe stop") and not hasCommand("stoppath")
+end
+local function lastIndex(pattern)
+    local last = 0
+    for index, command in ipairs(commands) do
+        if command:find(pattern, 1, true) then last = index end
+    end
+    return last
+end
+-- (Without a record, it was stopped: the confirmation that stands in for the handover reads the
+-- ImagePath the same way.) Reported as the conflict it is, never as a start that failed.
+for _, case in ipairs({{"KeelHost", "running"}, {"HostVM", "running"}, {"KeelHost", "stopped"}}) do
+    local dir, initial = case[1], case[2]
+    local label = "PR35 R6 P1 #1 (" .. dir .. "\\Other.exe, was " .. initial .. ")"
+    local other = '"' .. ROOT .. '\\' .. dir .. '\\Other.exe" daemon HostVM'
+    setupSiteUpgrade(nil, {hostctrlExe}, initial)
+    local recorded = #PendingPausedServices()
+    local ok, removals, stopAt = postSetupStartReading({"start_pending", "running", "running"}, function(n)
+        if n == 3 then registry[hostvmKey].imagepath = other end
+    end)
+    check(recorded == (initial == "running" and 1 or 0) and ok == false and #removals == 0 and stopAt == nil
+          and noStopSent() and serviceStates["HostVM"] == "running",
+          label .. ": conflict found by the handover: no stop sent: " .. table.concat(commands, " ; "))
+    check(registry[hostvmKey].imagepath == other and countCommand("setbinpath") == 1 and countCommand(keelhostStart) == 1
+          and not hasCommand(legacyStart) and noLegacyRemoved(),
+          label .. ": Other.exe not written over, nothing started again, nothing removed")
+    check(#PendingPausedServices() == recorded and reportedChanged() and errors[#errors]:find("Other.exe", 1, true) ~= nil
+          and errors[#errors]:find("未能启动", 1, true) == nil and errors[#errors]:find("未能恢复运行", 1, true) == nil,
+          label .. ": held (when recorded) and reported as a conflict only: " .. tostring(errors[#errors]))
+end
+
+-- Running as the wait ends, "start_pending" again as it is handed over (not handed over: a rollback),
+-- and Other.exe by the next read: the ImagePath read right before the stop finds it, nothing is
+-- stopped. With a record of the pause (it was running) and without one (it was stopped).
+for _, initial in ipairs({"running", "stopped"}) do
+    setupSiteUpgrade(nil, {hostctrlExe}, initial)
+    local recorded = #PendingPausedServices()
+    local other = '"' .. ROOT .. '\\KeelHost\\Other.exe" daemon HostVM'
+    local ok, removals, stopAt = postSetupStartReading({"start_pending", "running", "start_pending"}, function(n)
+        if n == 4 then registry[hostvmKey].imagepath = other end
+    end)
+    check(recorded == (initial == "running" and 1 or 0) and ok == false and #removals == 0 and stopAt == nil
+          and noStopSent(),
+          "PR35 R6 P1 #1 (was " .. initial .. "): Other.exe before the rollback's stop: no stop sent: "
+          .. table.concat(commands, " ; "))
+    check(registry[hostvmKey].imagepath == other and countCommand("setbinpath") == 1 and countCommand(keelhostStart) == 1
+          and not hasCommand(legacyStart) and noLegacyRemoved() and #PendingPausedServices() == recorded,
+          "PR35 R6 P1 #1 (was " .. initial .. "): not switched back, not started, nothing removed")
+    check(errors[#errors]:find("Other.exe", 1, true) ~= nil and errors[#errors]:find("可执行路径已变更", 1, true) ~= nil
+          and errors[#errors]:find("start_pending", 1, true) ~= nil,
+          "PR35 R6 P1 #1 (was " .. initial .. "): reported: " .. tostring(errors[#errors]))
+end
+
+-- Still KeelHost.exe before the rollback's stop: stopped and switched back as before.
+setupSiteUpgrade(nil, {hostctrlExe})
+do
+    local ok, removals, stopAt = postSetupStartReading({"start_pending", "running", "start_pending"})
+    check(ok == false and #removals == 0 and stopAt ~= nil and stopAt >= 3 and switchedBack(siteImage),
+          "PR35 R6 P1 #1: not handed over, KeelHost.exe still: stopped, switched back: " .. tostring(stopAt))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 6 P1 #2: a service registered again is verified before anything is written over it.
+-- The reviewer's case: the registration with --module-dir "D:\Site Mods" is gone at
+-- RemoveStaleHostFiles, and as PostSetup runs `service install HostVM` another program has the
+-- name (Other.exe, stopped) and the command fails: nothing written, started or removed.
+----------------------------------------------------------------------------------------------------
+-- PostSetup with the HostVM registration removed as RemoveStaleHostFiles starts (then `extra()`),
+-- and `onInstall()` run instead of the mock's `service install HostVM`, returning its result.
+local function postSetupRegisteringAgain(onInstall, extra)
+    local origExecute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        if onInstall and command:find("service install HostVM", 1, true) then
+            table.insert(commands, "exec " .. command)
+            return onInstall()
+        end
+        return origExecute(command, ...)
+    end
+    local ok, disabledAtScan = postSetupChangingScope(function()
+        registry[hostvmKey] = nil
+        serviceStates["HostVM"] = nil
+        if extra then extra() end
+    end)
+    installx.ProcessExecute = origExecute
+    return ok, disabledAtScan
+end
+-- `service install` finds the name registered to `image` by someone else, and returns `result`.
+local function takenBy(image, result)
+    return function()
+        registry[hostvmKey] = {imagepath = image}
+        serviceStates["HostVM"] = "stopped"
+        return result
+    end
+end
+local function untouched(image)
+    return registry[hostvmKey] ~= nil and registry[hostvmKey].imagepath == image and not hasCommand("setbinpath")
+        and not hasCommand("service start HostVM") and not hasCommand("net.exe start HostVM")
+        and serviceStates["HostVM"] == "stopped" and files[lower(legacyHostExe)] == true
+        and not hasCommand("delete " .. legacyHostExe)
+end
+
+setupModuleDirUpgrade(keelhostSite)
+do
+    local ok = postSetupRegisteringAgain(takenBy(otherImage, false))
+    check(ok == false and hasCommand("service install HostVM") and untouched(otherImage),
+          "PR35 R6 P1 #2: install failed, Other.exe has the name: no setbinpath, Other.exe unchanged, nothing started or"
+          .. " removed: " .. table.concat(commands, " ; "))
+    check(#PendingPausedServices() == 1 and errors[#errors]:find("Other.exe", 1, true) ~= nil
+          and errors[#errors]:find("不是本安装预期的命令行", 1, true) ~= nil
+          and errors[#errors]:find("service install did not complete", 1, true) ~= nil,
+          "PR35 R6 P1 #2: conflict reported, the service held: " .. tostring(errors[#errors]))
+end
+
+-- `service install` reported failed, the ImagePath reading as the command line it registers: its
+-- result decides as well, nothing is written or started.
+setupModuleDirUpgrade(keelhostSite)
+do
+    local ok = postSetupRegisteringAgain(takenBy(keelhostPlain, false))
+    check(ok == false and untouched(keelhostPlain) and #PendingPausedServices() == 1
+          and errors[#errors]:find("service install did not complete", 1, true) ~= nil,
+          "PR35 R6 P1 #2: install reported failed: not configured or started whatever it reads: " .. tostring(errors[#errors]))
+end
+
+-- `service install` reports success, but the name is Other.exe's, or the ImagePath cannot be read.
+for _, case in ipairs({{"Other.exe", otherImage}, {"unreadable", nil}}) do
+    setupModuleDirUpgrade(keelhostSite)
+    local ok = postSetupRegisteringAgain(takenBy(case[2], true))
+    check(ok == false and untouched(case[2]) and #PendingPausedServices() == 1,
+          "PR35 R6 P1 #2 (" .. case[1] .. "): install ok, not the registration it makes: nothing written, started or removed")
+    check(errors[#errors]:find("不是本安装预期的命令行", 1, true) ~= nil,
+          "PR35 R6 P1 #2 (" .. case[1] .. "): reported: " .. tostring(errors[#errors]))
+end
+
+-- `service install` reports success, and the name is registered to KeelHost.exe with other
+-- arguments (not the registration it makes, nor one of this setup): not configured, not started,
+-- also not by the restore (it runs the executable recorded for the pause).
+setupModuleDirUpgrade(keelhostSite)
+do
+    local foreign = '"' .. keelhostExe .. '" --module-dir "E:\\Other Mods" daemon HostVM'
+    local ok = postSetupRegisteringAgain(takenBy(foreign, true))
+    check(ok == false and untouched(foreign) and #PendingPausedServices() == 1
+          and errors[#errors]:find("not the command line service install registers", 1, true) ~= nil,
+          "PR35 R6 P1 #2: KeelHost.exe registered with other arguments: nothing written, not started: "
+          .. tostring(errors[#errors]))
+end
+
+-- Registered as `service install` registers it, then pointed at Other.exe before the --module-dir
+-- arguments are written: read again right before the write, nothing written over it.
+setupModuleDirUpgrade(keelhostSite)
+do
+    local origGet = installx.RegGetValue
+    local armed, reads = false, 0
+    installx.RegGetValue = function(root, path, name)
+        local value = origGet(root, path, name)
+        if armed and lower(path) == hostvmKey and lower(name) == "imagepath" then
+            reads = reads + 1
+            if reads == 1 then registry[hostvmKey].imagepath = otherImage end
+        end
+        return value
+    end
+    local ok = postSetupRegisteringAgain(function()
+        registry[hostvmKey] = {imagepath = keelhostPlain}
+        serviceStates["HostVM"] = "stopped"
+        armed = true
+        return true
+    end)
+    installx.RegGetValue = origGet
+    check(ok == false and reads >= 2 and untouched(otherImage) and #PendingPausedServices() == 1,
+          "PR35 R6 P1 #2: Other.exe between the verification and the --module-dir write: not written over, not started")
+    check(errors[#errors]:find("changed before --module-dir was written", 1, true) ~= nil,
+          "PR35 R6 P1 #2: reported: " .. tostring(errors[#errors]))
+end
+
+-- Registered again as it should be: the --module-dir arguments of the registration that went are
+-- written over the command line `service install` registered, and the service starts.
+setupModuleDirUpgrade(keelhostSite)
+do
+    local ok = postSetupRegisteringAgain(nil)
+    check(ok == true and #errors == 0 and hasCommand("service install HostVM")
+          and hasCommand("setbinpath HostVM " .. keelhostSite) and registry[hostvmKey].imagepath == keelhostSite
+          and serviceStates["HostVM"] == "running" and files[siteFragment] == true and files[lower(legacyHostExe)] == false,
+          "PR35 R6 P1 #2: registered again with its --module-dir, started, leftovers removed: " .. table.concat(errors, " | "))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 6 P2 #1: a service not switched here, with the legacy executables left over, is
+-- waited for with its record kept and its ImagePath read with every state. One that stops fails
+-- setup with the leftovers kept; one running another executable at any read (also when
+-- KeelHost.exe is back by the next) is left as found and not started again. Still starting as the
+-- wait ends keeps the slow-start convention (Round 5 P1 #1 (5)); running, the leftovers go ((6)).
+----------------------------------------------------------------------------------------------------
+local otherKeelHost = '"' .. ROOT .. '\\KeelHost\\Other.exe" daemon HostVM'
+-- (1) start_pending -> stopped, with a record of the pause (it was running) and without one.
+for _, initial in ipairs({"running", "stopped"}) do
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local recorded = #PendingPausedServices()
+    local ok, removals = postSetupStartReading({"start_pending", "stopped"})
+    check(recorded == (initial == "running" and 1 or 0) and ok == false and #removals == 0
+          and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe),
+          "PR35 R6 P2 #1 (was " .. initial .. "): start_pending -> stopped fails setup, nothing removed: "
+          .. table.concat(errors, " | "))
+    check(errors[#errors]:find("未能以 KeelHost.exe 启动", 1, true) ~= nil and errors[#errors]:find("stopped", 1, true) ~= nil
+          and #PendingPausedServices() == recorded,
+          "PR35 R6 P2 #1 (was " .. initial .. "): reported with the state, the record kept: " .. tostring(errors[#errors]))
+end
+
+-- (2) Other.exe from the second read on: left as found, not started again.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local ok, removals = postSetupStartReading("start_pending", function(n)
+        if n == 2 then registry[hostvmKey].imagepath = otherKeelHost end
+    end)
+    check(ok == false and #removals == 0 and files[lower(legacyHostExe)] == true and countCommand(keelhostStart) == 1
+          and registry[hostvmKey].imagepath == otherKeelHost and #PendingPausedServices() == 1 and noStopSent(),
+          "PR35 R6 P2 #1: Other.exe while starting: setup fails, nothing removed, not started again")
+    check(reportedChanged() and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+          "PR35 R6 P2 #1: Other.exe reported: " .. tostring(errors[#errors]))
+end
+
+-- (3) The reviewer's transient case: start_pending x3 -> running, Other.exe at the third query,
+-- KeelHost.exe again at the fourth.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local ok, removals = postSetupStartReading({"start_pending", "start_pending", "start_pending", "running"}, function(n)
+        if n == 3 then registry[hostvmKey].imagepath = otherKeelHost end
+        if n == 4 then registry[hostvmKey].imagepath = keelhostPlain end
+    end)
+    check(ok == false and #removals == 0 and files[lower(legacyHostExe)] == true and countCommand(keelhostStart) == 1
+          and #PendingPausedServices() == 1 and reportedChanged(),
+          "PR35 R6 P2 #1: Other.exe at the third query, back at the fourth: setup fails, nothing removed, not started again: "
+          .. tostring(errors[#errors]))
+end
+
+-- (4) Other.exe for exactly one read of the ImagePath, KeelHost.exe in the registry before and after.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origGet = installx.RegGetValue
+    local armed, faked = false, 0
+    installx.RegGetValue = function(root, path, name)
+        local value = origGet(root, path, name)
+        if armed and lower(path) == hostvmKey and lower(name) == "imagepath" then
+            armed, faked = false, faked + 1
+            return otherKeelHost
+        end
+        return value
+    end
+    local ok, removals = postSetupStartReading({"start_pending", "start_pending", "running"}, function(n)
+        if n == 2 then armed = true end
+    end)
+    installx.RegGetValue = origGet
+    check(faked == 1 and ok == false and #removals == 0 and files[lower(legacyHostExe)] == true
+          and countCommand(keelhostStart) == 1 and registry[hostvmKey].imagepath == keelhostPlain
+          and #PendingPausedServices() == 1 and reportedChanged(),
+          "PR35 R6 P2 #1: Other.exe for one read only: still a conflict, nothing removed, not started again")
+end
+
+-- (5) No legacy executables left: the start is handed over as before, and an ImagePath found
+-- pointed at Other.exe as it is handed over still fails setup, the service left as found.
+setupModuleDirUpgrade(keelhostPlain)
+files[lower(legacyHostExe)] = false
+do
+    local ok = postSetupStartReading("start_pending", function(n)
+        if n == 1 then registry[hostvmKey].imagepath = otherKeelHost end
+    end)
+    check(ok == false and countCommand(keelhostStart) == 1 and #PendingPausedServices() == 1 and reportedChanged()
+          and registry[hostvmKey].imagepath == otherKeelHost,
+          "PR35 R6 P2 #1: no leftovers, Other.exe at the handover: setup fails, not started again: " .. tostring(errors[#errors]))
+end
+-- The same with Other.exe for the handover's read only, running KeelHost.exe before and after: held,
+-- so the restore does not take it for the service it paused.
+setupModuleDirUpgrade(keelhostPlain)
+files[lower(legacyHostExe)] = false
+do
+    local origGet = installx.RegGetValue
+    local armed, faked = false, 0
+    installx.RegGetValue = function(root, path, name)
+        local value = origGet(root, path, name)
+        if armed and lower(path) == hostvmKey and lower(name) == "imagepath" then
+            armed, faked = false, faked + 1
+            return otherKeelHost
+        end
+        return value
+    end
+    local ok = postSetupStartReading("running", function(n)
+        if n == 1 then armed = true end
+    end)
+    installx.RegGetValue = origGet
+    check(faked == 1 and ok == false and countCommand(keelhostStart) == 1 and #PendingPausedServices() == 1
+          and reportedChanged() and registry[hostvmKey].imagepath == keelhostPlain,
+          "PR35 R6 P2 #1: no leftovers, Other.exe for the handover's read: held, not confirmed by the restore: "
+          .. tostring(errors[#errors]))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 6 P2 #2: a registration gone since the module scan is compared with the scan once it
+-- is registered again, before it starts. The reviewer's case: as the registration goes, keelhost.xml
+-- gets KEELHOST_MODULE_PATH "D:\Site Mods": 300-site.xml, disabled by the first scan, is active
+-- again, and the finish page lists frontsensor only.
+----------------------------------------------------------------------------------------------------
+local siteModsXml = '<hostvm_server><hostvm_info/>'
+    .. '<env_var name="KEELHOST_MODULE_PATH" value="D:\\Site Mods"/></hostvm_server>'
+local versionCapture = 'capture "' .. keelhostExe .. '" version'
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local ok, disabledAtScan = postSetupRegisteringAgain(nil, function() fileText[siteConfigPath] = siteModsXml end)
+    check(ok == true and disabledAtScan == true and #errors == 0 and hasCommand("service install HostVM")
+          and registry[hostvmKey].imagepath == keelhostPlain and serviceStates["HostVM"] == "running"
+          and #PendingPausedServices() == 0,
+          "PR35 R6 P2 #2: registered again and started: " .. table.concat(errors, " | "))
+    check(files[siteFragment] == true and not files[siteFragment .. ".disabled"] and files[frontFragment .. ".disabled"] == true,
+          "PR35 R6 P2 #2: compared after the registration: 300-site.xml active, no .disabled left")
+    check(ui.visible["errortiplab"] == true and finishNotice():find("200-frontsensor.xml", 1, true) ~= nil
+          and finishNotice():find("300-site.xml", 1, true) == nil,
+          "PR35 R6 P2 #2: the finish page lists frontsensor only: " .. finishNotice())
+    check(loggedLine("compared with the module scan once registered again") and loggedLine("scanning the modules again")
+          and firstIndex("service install HostVM") < lastIndex(versionCapture)
+          and lastIndex(versionCapture) < firstIndex(keelhostStart),
+          "PR35 R6 P2 #2: scanned again after the registration, before the start")
+end
+
+-- The same with 300-site.xml that cannot be put back: setup fails with the service not started.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origMove = installx.FilePathMove
+    installx.FilePathMove = function(src, dst)
+        if lower(dst) == siteFragment then
+            table.insert(commands, "move refused " .. src .. " -> " .. dst)
+            return false, 5
+        end
+        return origMove(src, dst)
+    end
+    local ok = postSetupRegisteringAgain(nil, function() fileText[siteConfigPath] = siteModsXml end)
+    installx.FilePathMove = origMove
+    check(ok == false and hasCommand("service install HostVM") and hasCommand("move refused")
+          and not hasCommand(keelhostStart) and files[siteFragment .. ".disabled"] == true
+          and files[lower(legacyHostExe)] == true and #PendingPausedServices() == 1,
+          "PR35 R6 P2 #2: 300-site.xml cannot be put back after the registration: not started, nothing removed")
+    check(errors[#errors]:find("调整配置片段失败", 1, true) ~= nil and errors[#errors]:find("300-site.xml", 1, true) ~= nil,
+          "PR35 R6 P2 #2: reported: " .. tostring(errors[#errors]))
+end
+
+-- Registered again with the --module-dir it had, nothing else changed: no rescan needed, the same
+-- fragments, and the service starts.
+setupModuleDirUpgrade(keelhostSite)
+do
+    local ok = postSetupRegisteringAgain(nil)
+    check(ok == true and files[siteFragment] == true and files[frontFragment .. ".disabled"] == true
+          and not loggedLine("scanning the modules again") and loggedLine("compared with the module scan once registered again"),
+          "PR35 R6 P2 #2: registered again as scanned: confirmed, nothing rescanned: " .. table.concat(errors, " | "))
+end
+
+-- The legacy HostVM.exe registration with --module-dir "D:\Site Mods" gone after the scan (removed
+-- after StartSetup stopped it): registered again for KeelHost.exe with those arguments, compared
+-- with the scan as registered (the executable this setup registered), started, leftovers removed.
+setupModuleDirUpgrade('"' .. legacyHostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM')
+do
+    local ok = postSetupRegisteringAgain(nil)
+    check(ok == true and #errors == 0 and hasCommand("service install HostVM")
+          and hasCommand("setbinpath HostVM " .. keelhostSite) and registry[hostvmKey].imagepath == keelhostSite
+          and serviceStates["HostVM"] == "running" and files[siteFragment] == true and files[frontFragment .. ".disabled"] == true
+          and files[lower(legacyHostExe)] == false and #PendingPausedServices() == 0,
+          "PR35 R6 P2 #2: legacy registration gone: registered again for KeelHost.exe with its --module-dir: "
+          .. table.concat(errors, " | "))
+end
+
+-- Gone again right after PostSetup registered it: refused, not started.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origConfirm = ConfirmHostModuleScan
+    ConfirmHostModuleScan = function(svc, exe, registeredHere)
+        if registeredHere then
+            registry[hostvmKey] = nil
+            serviceStates["HostVM"] = nil
+        end
+        return origConfirm(svc, exe, registeredHere)
+    end
+    local ok = postSetupRegisteringAgain(nil)
+    ConfirmHostModuleScan = origConfirm
+    check(ok == false and hasCommand("service install HostVM") and not hasCommand(keelhostStart)
+          and files[lower(legacyHostExe)] == true and errors[#errors]:find("(not registered)", 1, true) ~= nil,
+          "PR35 R6 P2 #2: gone again after the registration: not started: " .. tostring(errors[#errors]))
+end
+
+-- Gone as the scan is confirmed and registered by someone else right after: not the service
+-- scanned, neither configured nor started.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origConfirm = ConfirmHostModuleScan
+    local calls = 0
+    ConfirmHostModuleScan = function(...)
+        calls = calls + 1
+        local a, b, c = origConfirm(...)
+        if calls == 1 then
+            registry[hostvmKey] = {imagepath = otherKeelHost}
+            serviceStates["HostVM"] = "stopped"
+        end
+        return a, b, c
+    end
+    local ok = postSetupRegisteringAgain(nil)
+    ConfirmHostModuleScan = origConfirm
+    check(ok == false and calls == 1 and not hasCommand("service install") and untouched(otherKeelHost)
+          and #PendingPausedServices() == 1 and errors[#errors]:find("(not registered)", 1, true) ~= nil,
+          "PR35 R6 P2 #2: registered by someone else after the confirmation: left as found: " .. tostring(errors[#errors]))
+end
+
+-- The registration the scan read could not be read (a dangling --module-dir), and it is gone: what
+-- it had cannot be kept, so it is not registered again without it.
+setupModuleDirUpgrade('"' .. keelhostExe .. '" --module-dir')
+do
+    local ok = postSetupRegisteringAgain(nil)
+    check(ok == false and not hasCommand("service install") and not hasCommand(keelhostStart)
+          and files[lower(legacyHostExe)] == true
+          and errors[#errors]:find("could not be read, and is gone", 1, true) ~= nil,
+          "PR35 R6 P2 #2: unreadable registration gone: not registered again without it: " .. tostring(errors[#errors]))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 7 P1: the executable the host service may run is fixed before the module scan is
+-- confirmed, and every read and every repeated scan is held to it. The reviewer's case: keelhost.xml
+-- gets KEELHOST_MODULE_PATH "D:\Site Mods" as RemoveStaleHostFiles starts (the scan is repeated),
+-- and as ReconcileHostFragments starts the ImagePath is pointed at Other.exe and kept so. The
+-- repeated scan finds Other.exe: the service is left as found at once, nothing of that scan is
+-- kept (no fragment changes), nothing is written, started (also not by the restore) or removed.
+----------------------------------------------------------------------------------------------------
+-- Points the ImagePath at `image` (nil: no ImagePath value) whenever ReconcileHostFragments starts;
+-- the function returned undoes that and returns how often it started.
+local function reconcilingOnto(image)
+    local origReconcile = ReconcileHostFragments
+    local entered = 0
+    ReconcileHostFragments = function(...)
+        entered = entered + 1
+        registry[hostvmKey].imagepath = image
+        return origReconcile(...)
+    end
+    return function()
+        ReconcileHostFragments = origReconcile
+        return entered
+    end
+end
+-- Nothing written over `image`, nothing started, nothing of the legacy host removed, the fragments
+-- as the first scan left them (300-site.xml disabled), the record of the pause kept and reported by
+-- the restore as left as found.
+local function leftOn(image)
+    return registry[hostvmKey] ~= nil and registry[hostvmKey].imagepath == image
+        and not hasCommand("service start HostVM") and not hasCommand("net.exe start HostVM")
+        and serviceStates["HostVM"] ~= "running"
+        and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe)
+        and files[siteFragment .. ".disabled"] == true and files[siteFragment] ~= true
+        and #PendingPausedServices() == 1 and loggedLine("left as found, not started")
+end
+local function changeSite()
+    fileText[siteConfigPath] = siteModsXml
+end
+
+-- (1) Registration kept (KeelHost.exe already): Other.exe from the repeated scan on.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local undo = reconcilingOnto(otherImage)
+    local ok = postSetupChangingScope(changeSite)
+    local entered = undo()
+    check(entered == 1 and ok == false and not hasCommand("setbinpath") and leftOn(otherImage),
+          "PR35 R7 P1 (kept): Other.exe at the repeated scan: not written over, not started, nothing removed: "
+          .. table.concat(commands, " ; "))
+    check(errors[#errors]:find("另一个可执行文件", 1, true) ~= nil and errors[#errors]:find("Other.exe", 1, true) ~= nil
+          and loggedLine("nothing of it kept, no fragment changed") and ui.visible["errortiplab"] ~= true,
+          "PR35 R7 P1 (kept): reported, nothing of the repeated scan kept: " .. tostring(errors[#errors]))
+end
+
+-- (2) Registration kept, still the legacy HostVM.exe: the switch is not written over Other.exe.
+setupModuleDirUpgrade('"' .. legacyHostExe .. '" daemon HostVM')
+do
+    local undo = reconcilingOnto(otherImage)
+    local ok = postSetupChangingScope(changeSite)
+    local entered = undo()
+    check(entered == 1 and ok == false and not hasCommand("setbinpath") and leftOn(otherImage)
+          and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+          "PR35 R7 P1 (kept, HostVM.exe): Other.exe at the repeated scan: not switched, not started: "
+          .. tostring(errors[#errors]))
+end
+
+-- (3) Registration kept, its ImagePath unreadable at the repeated scan: left as found the same way.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local undo = reconcilingOnto(nil)
+    local ok = postSetupChangingScope(changeSite)
+    local entered = undo()
+    check(entered == 1 and ok == false and not hasCommand("setbinpath") and leftOn(nil),
+          "PR35 R7 P1 (kept, unreadable): unreadable ImagePath at the repeated scan: left as found: "
+          .. tostring(errors[#errors]))
+end
+
+-- (4) Registration gone and registered again here: Other.exe from the repeated scan on, after
+-- `service install`: neither the --module-dir write nor the start reaches it.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local undo = reconcilingOnto(otherImage)
+    local ok = postSetupRegisteringAgain(nil, changeSite)
+    local entered = undo()
+    check(entered == 1 and ok == false and hasCommand("service install HostVM") and not hasCommand("setbinpath")
+          and leftOn(otherImage),
+          "PR35 R7 P1 (registered again): Other.exe at the repeated scan: not written over, not started: "
+          .. table.concat(commands, " ; "))
+    check(errors[#errors]:find("另一个可执行文件", 1, true) ~= nil and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+          "PR35 R7 P1 (registered again): reported: " .. tostring(errors[#errors]))
+end
+
+-- (5) The same with --module-dir arguments to carry over: written once, over the registration this
+-- setup made and read back, then the repeated scan finds Other.exe: never written over, not started.
+setupModuleDirUpgrade(keelhostSite)
+do
+    local undo = reconcilingOnto(otherImage)
+    local ok = postSetupRegisteringAgain(nil, changeSite)
+    local entered = undo()
+    check(entered == 1 and ok == false and countCommand("setbinpath") == 1
+          and firstIndex("setbinpath HostVM " .. keelhostSite) < lastIndex(versionCapture)
+          and registry[hostvmKey].imagepath == otherImage and not hasCommand("service start HostVM")
+          and serviceStates["HostVM"] ~= "running" and files[lower(legacyHostExe)] == true
+          and #PendingPausedServices() == 1,
+          "PR35 R7 P1 (registered again, --module-dir): Other.exe not written over, not started: "
+          .. table.concat(commands, " ; "))
+end
+
+-- (6) The scan itself read Other.exe (pointed there after StartSetup paused KeelHost.exe, or found
+-- it stopped): no executable this setup may configure, refused as it is confirmed, before anything
+-- is written or started.
+for _, initial in ipairs({"running", "stopped"}) do
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local recorded = #PendingPausedServices()
+    registry[hostvmKey].imagepath = otherImage
+    local ok = PostSetup()
+    check(ok == false and not hasCommand("setbinpath") and not hasCommand("service start HostVM")
+          and registry[hostvmKey].imagepath == otherImage and files[lower(legacyHostExe)] == true
+          and #PendingPausedServices() == recorded and reportedChanged() and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+          "PR35 R7 P1 (scanned Other.exe, was " .. initial .. "): refused before anything is written or started: "
+          .. tostring(errors[#errors]))
+end
+
+-- (7) The scan read the legacy HostVM.exe, but StopSelectedComponents paused KeelHost.exe: not the
+-- service paused, not switched over.
+setupModuleDirUpgrade(keelhostPlain)
+registry[hostvmKey].imagepath = '"' .. legacyHostExe .. '" daemon HostVM'
+do
+    local ok = PostSetup()
+    check(ok == false and not hasCommand("setbinpath") and not hasCommand("service start HostVM")
+          and registry[hostvmKey].imagepath == '"' .. legacyHostExe .. '" daemon HostVM'
+          and #PendingPausedServices() == 1 and reportedChanged(),
+          "PR35 R7 P1 (scanned HostVM.exe, paused KeelHost.exe): not switched, not started: " .. tostring(errors[#errors]))
+end
+
+-- (8) Controls: the same repeated scans with the ImagePath as it was: the fragments follow, the
+-- service starts.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local undo = reconcilingOnto(keelhostPlain)
+    local ok = postSetupChangingScope(changeSite)
+    local entered = undo()
+    check(entered == 1 and ok == true and #errors == 0 and files[siteFragment] == true
+          and serviceStates["HostVM"] == "running" and #PendingPausedServices() == 0,
+          "PR35 R7 P1 (kept, control): repeated scan of KeelHost.exe: 300-site.xml active, started: "
+          .. table.concat(errors, " | "))
+end
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local undo = reconcilingOnto(keelhostPlain)
+    local ok = postSetupRegisteringAgain(nil, changeSite)
+    local entered = undo()
+    check(entered == 1 and ok == true and #errors == 0 and files[siteFragment] == true
+          and serviceStates["HostVM"] == "running" and #PendingPausedServices() == 0,
+          "PR35 R7 P1 (registered again, control): repeated scan of KeelHost.exe: 300-site.xml active, started: "
+          .. table.concat(errors, " | "))
+end
+
+-- (9) ConfirmHostModuleScan itself leaves the service as found, at once: a restore run the moment
+-- it returns reports it so and does not start it (nor refuse it only because its ImagePath changed).
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origConfirm = ConfirmHostModuleScan
+    local heldAtOnce = nil
+    ConfirmHostModuleScan = function(...)
+        local ok, msg, registered, leftAsFound = origConfirm(...)
+        if leftAsFound then
+            local mark = #logs
+            local restored = RestorePausedServices()
+            local logged = false
+            for i = mark + 1, #logs do
+                if logs[i]:find("left as found, not started", 1, true) then logged = true end
+            end
+            heldAtOnce = restored == false and logged
+        end
+        return ok, msg, registered, leftAsFound
+    end
+    local undo = reconcilingOnto(otherImage)
+    local ok = postSetupChangingScope(changeSite)
+    undo()
+    ConfirmHostModuleScan = origConfirm
+    check(ok == false and heldAtOnce == true and not hasCommand("service start HostVM") and #PendingPausedServices() == 1,
+          "PR35 R7 P1: the conflict is held by ConfirmHostModuleScan itself: " .. tostring(heldAtOnce))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 7 P2 #1: what the handover reads decides. The reviewer's case: legacy executables
+-- left, no record of the pause (it was stopped), start_pending at all 21 reads of the wait, stopped
+-- at the 22nd (the handover's): the start failed, setup fails, nothing removed. Kept start_pending
+-- through the 22nd read keeps the slow-start convention: handed over, the leftovers kept.
+----------------------------------------------------------------------------------------------------
+local function pendingReads(n, last)
+    local list = {}
+    for i = 1, n do list[i] = "start_pending" end
+    if last then list[n + 1] = last end
+    return list
+end
+for _, initial in ipairs({"stopped", "running"}) do
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local recorded = #PendingPausedServices()
+    local seen = {}
+    local ok, removals = postSetupStartReading(pendingReads(21, "stopped"), function(n, state) seen[n] = state end)
+    check(recorded == (initial == "running" and 1 or 0) and seen[21] == "start_pending" and seen[22] == "stopped"
+          and ok == false and #removals == 0 and files[lower(legacyHostExe)] == true
+          and not hasCommand("delete " .. legacyHostExe),
+          "PR35 R7 P2 #1 (was " .. initial .. "): 21 x start_pending, stopped at the handover: setup fails, nothing removed: "
+          .. table.concat(errors, " | "))
+    check(errors[#errors]:find("未能以 KeelHost.exe 启动", 1, true) ~= nil and errors[#errors]:find("stopped", 1, true) ~= nil,
+          "PR35 R7 P2 #1 (was " .. initial .. "): reported with the state the handover read: " .. tostring(errors[#errors]))
+
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    seen = {}
+    ok, removals = postSetupStartReading(pendingReads(22), function(n, state) seen[n] = state end)
+    check(seen[22] == "start_pending" and ok == true and #errors == 0 and #removals == 0
+          and files[lower(legacyHostExe)] == true and #PendingPausedServices() == 0
+          and loggedLine("the legacy host executables are kept"),
+          "PR35 R7 P2 #1 (was " .. initial .. "): start_pending through the handover: slow start handed over, leftovers kept: "
+          .. table.concat(errors, " | "))
+end
+
+-- No leftovers, no record: the handover's read is the only one, and stopped there fails setup
+-- (nothing restores it); with a record the restore starts it once more (R6 #4), as before.
+setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, "stopped")
+files[lower(legacyHostExe)] = false
+do
+    local ok, removals = postSetupStartReading({"stopped"})
+    check(ok == false and #removals == 0 and errors[#errors]:find("未能以 KeelHost.exe 启动", 1, true) ~= nil,
+          "PR35 R7 P2 #1 (no leftovers, no record): stopped at the handover fails setup: " .. tostring(errors[#errors]))
+end
+-- No leftovers, handed over still starting, stopped by the read that would confirm it running.
+for _, initial in ipairs({"stopped", "running"}) do
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    files[lower(legacyHostExe)] = false
+    local ok, removals = postSetupStartReading({"start_pending", "stopped"})
+    check(ok == false and #removals == 0 and errors[#errors]:find("未能以 KeelHost.exe 启动", 1, true) ~= nil
+          and errors[#errors]:find("stopped", 1, true) ~= nil,
+          "PR35 R7 P2 #1 (no leftovers, was " .. initial .. "): handed over starting, then stopped: setup fails: "
+          .. tostring(errors[#errors]))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 7 P2 #2: a registration gone since the scan passes on the registry type of its
+-- ImagePath too. The reviewer's case: --module-dir "%SITE%\Mods" in a REG_SZ ImagePath, the
+-- registration gone, a new one REG_EXPAND_SZ as the service control manager makes it: refused before
+-- anything is registered, as for a registration still there. REG_EXPAND_SZ is carried over.
+----------------------------------------------------------------------------------------------------
+for _, flip in ipairs({true, false}) do
+    setupModuleDirUpgrade(siteImage)
+    imagePathKind = "sz"
+    local ok = postSetupRegisteringAgain(nil, flip and function() imagePathKind = "expand_sz" end or nil)
+    local label = "PR35 R7 P2 #2 (REG_SZ" .. (flip and ", registered again as REG_EXPAND_SZ" or "") .. ")"
+    check(ok == false and not hasCommand("service install") and not hasCommand("setbinpath")
+          and not hasCommand("service start HostVM") and files[lower(legacyHostExe)] == true
+          and not hasCommand("delete " .. legacyHostExe),
+          label .. ": % refused before anything is registered, written or started: " .. table.concat(commands, " ; "))
+    check(errors[#errors]:find("REG_EXPAND_SZ", 1, true) ~= nil and errors[#errors]:find("the registration that went", 1, true) ~= nil,
+          label .. ": reported: " .. tostring(errors[#errors]))
+end
+setupModuleDirUpgrade(siteImage)
+do
+    local ok = postSetupRegisteringAgain(nil)
+    check(ok == true and #errors == 0 and hasCommand("service install HostVM")
+          and hasCommand("setbinpath HostVM " .. siteKeelHost) and registry[hostvmKey].imagepath == siteKeelHost
+          and serviceStates["HostVM"] == "running" and files[lower(legacyHostExe)] == false,
+          "PR35 R7 P2 #2 (REG_EXPAND_SZ): registered again with --module-dir \"%SITE%\\Mods\" as it was: "
+          .. table.concat(errors, " | "))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 8 P1 #1: a registration the module scan read running no executable this setup may
+-- configure is refused as the scan is confirmed, also when it is gone by then, and nothing the scan
+-- read of it is carried over to a service registered again. The reviewer's case: the service runs
+-- KeelHost.exe as StartSetup pauses it (or finds it stopped), is pointed at Other.exe with
+-- --module-dir "D:\Site Mods" before the scan, and its registration goes after the scan (as
+-- RemoveStaleHostFiles starts).
+----------------------------------------------------------------------------------------------------
+local otherSiteImage = (otherImage:gsub(" daemon", [[ --module-dir "D:\Site Mods" daemon]]))
+-- Nothing registered, written, started (by setup or by the restore) or removed.
+local function nothingDone()
+    return not hasCommand("service install") and not hasCommand("setbinpath")
+        and not hasCommand("service start HostVM") and not hasCommand("net.exe start HostVM")
+        and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe)
+end
+for _, initial in ipairs({"running", "stopped"}) do
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local recorded = #PendingPausedServices()
+    registry[hostvmKey].imagepath = otherSiteImage
+    local origConfirm = ConfirmHostModuleScan
+    local first = nil
+    ConfirmHostModuleScan = function(...)
+        local a, b, c, d = origConfirm(...)
+        first = first or {a, b, c, d}
+        return a, b, c, d
+    end
+    local ok = postSetupRegisteringAgain(nil)
+    ConfirmHostModuleScan = origConfirm
+    local label = "PR35 R8 P1 #1 (scanned Other.exe, registration gone, was " .. initial .. ")"
+    check(recorded == (initial == "running" and 1 or 0) and ok == false and nothingDone() and registry[hostvmKey] == nil
+          and #PendingPausedServices() == recorded,
+          label .. ": nothing registered, written, started or removed: " .. table.concat(commands, " ; "))
+    check(first ~= nil and first[1] == false and first[4] == true
+          and not loggedLine("compared with the module scan once registered again"),
+          label .. ": refused as the scan is confirmed, before the registration is taken as gone")
+    check(reportedChanged() and errors[#errors]:find("Other.exe", 1, true) ~= nil
+          and errors[#errors]:find("Site Mods", 1, true) == nil,
+          label .. ": reported, nothing of Other.exe carried over: " .. tostring(errors[#errors]))
+    check(initial ~= "running" or loggedLine("left as found, not started"),
+          label .. ": held: the restore does not start it either")
+end
+
+-- The registration taken as gone all the same (a confirmation that accepts it, as before this
+-- round): what the scan read of Other.exe was never kept, so nothing is registered with its
+-- --module-dir, nor at all.
+for _, initial in ipairs({"running", "stopped"}) do
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local recorded = #PendingPausedServices()
+    registry[hostvmKey].imagepath = otherSiteImage
+    local origConfirm = ConfirmHostModuleScan
+    ConfirmHostModuleScan = function(svc, exe, registeredHere)
+        if not registeredHere and registry[hostvmKey] == nil then
+            return true, nil, false
+        end
+        return origConfirm(svc, exe, registeredHere)
+    end
+    local ok = postSetupRegisteringAgain(nil)
+    ConfirmHostModuleScan = origConfirm
+    local label = "PR35 R8 P1 #1 (gone taken as gone, was " .. initial .. ")"
+    check(ok == false and nothingDone() and registry[hostvmKey] == nil and #PendingPausedServices() == recorded,
+          label .. ": not registered again with Other.exe's --module-dir: " .. table.concat(commands, " ; "))
+    check(reportedChanged() and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+          label .. ": reported: " .. tostring(errors[#errors]))
+end
+
+-- Controls: the legacy HostVM.exe (the one paused) scanned with --module-dir "D:\Site Mods" and
+-- gone is registered again with it (Round 6 P2 #2 above); KeelHost.exe scanned and gone, as well.
+setupModuleDirUpgrade(keelhostSite, nil, nil, nil, "stopped")
+do
+    local ok = postSetupRegisteringAgain(nil)
+    check(ok == true and #errors == 0 and hasCommand("service install HostVM")
+          and registry[hostvmKey].imagepath == keelhostSite and serviceStates["HostVM"] == "running",
+          "PR35 R8 P1 #1 (control, KeelHost.exe scanned, was stopped): registered again with its --module-dir: "
+          .. table.concat(errors, " | "))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 8 P1 #2: PostSetup goes by what the confirmation accepted, whether or not the
+-- --module-dir arguments could be parsed: the service is read once more as the confirmation
+-- returns. Another executable is left as found (never taken for the legacy one because it is not
+-- KeelHost.exe); the same one with other arguments is confirmed again (the modules scanned again,
+-- the fragments following) before anything is written or started.
+----------------------------------------------------------------------------------------------------
+-- ConfirmHostModuleScan with `after(n)` run as its n-th call returns successfully, its four results
+-- passed on as they are; the function returned undoes that and returns the number of calls.
+local function confirmingThen(after)
+    local origConfirm = ConfirmHostModuleScan
+    local calls = 0
+    ConfirmHostModuleScan = function(...)
+        calls = calls + 1
+        local a, b, c, d = origConfirm(...)
+        if a then after(calls) end
+        return a, b, c, d
+    end
+    return function()
+        ConfirmHostModuleScan = origConfirm
+        return calls
+    end
+end
+local legacyDangling = '"' .. legacyHostExe .. '" --module-dir'
+
+-- (1) The reviewer's case: the legacy HostVM.exe with a dangling --module-dir (nothing the scan
+-- could parse), pointed at Other.exe as the confirmation returns.
+for _, initial in ipairs({"running", "stopped"}) do
+    setupModuleDirUpgrade(legacyDangling, nil, nil, nil, initial)
+    local recorded = #PendingPausedServices()
+    local undo = confirmingThen(function() registry[hostvmKey].imagepath = otherImage end)
+    local ok = PostSetup()
+    local calls = undo()
+    local label = "PR35 R8 P1 #2 (dangling --module-dir, then Other.exe, was " .. initial .. ")"
+    check(recorded == (initial == "running" and 1 or 0) and ok == false and calls == 1
+          and not hasCommand("setbinpath") and not hasCommand("service start HostVM")
+          and not hasCommand("net.exe start HostVM") and registry[hostvmKey].imagepath == otherImage
+          and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe)
+          and #PendingPausedServices() == recorded,
+          label .. ": Other.exe not written over, nothing started or removed: " .. table.concat(commands, " ; "))
+    check(errors[#errors]:find("另一个可执行文件", 1, true) ~= nil and errors[#errors]:find("Other.exe", 1, true) ~= nil
+          and errors[#errors]:find(legacyDangling, 1, true) ~= nil,
+          label .. ": reported with what was confirmed and what is there now: " .. tostring(errors[#errors]))
+    check(initial ~= "running" or loggedLine("left as found, not started"),
+          label .. ": held: the restore does not start it either")
+end
+-- Control: nothing changed after the confirmation: a dangling --module-dir is not switched over,
+-- nothing is written that would drop it.
+for _, initial in ipairs({"running", "stopped"}) do
+    setupModuleDirUpgrade(legacyDangling, nil, nil, nil, initial)
+    local ok = PostSetup()
+    check(ok == false and not hasCommand("setbinpath") and not hasCommand(keelhostStart)
+          and registry[hostvmKey].imagepath == legacyDangling and files[lower(legacyHostExe)] == true
+          and errors[#errors]:find("--module-dir 参数", 1, true) ~= nil,
+          "PR35 R8 P1 #2 (dangling --module-dir, unchanged, was " .. initial .. "): not switched, nothing written: "
+          .. tostring(errors[#errors]))
+end
+
+-- (2) The reviewer's direct-start case: KeelHost.exe without --module-dir (300-site.xml disabled by
+-- the scan), pointed at --module-dir "D:\Site Mods" as the confirmation returns: the same
+-- executable, confirmed again, the modules scanned again, 300-site.xml active before the start.
+for _, initial in ipairs({"running", "stopped"}) do
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local undo = confirmingThen(function() registry[hostvmKey].imagepath = keelhostSite end)
+    local ok, disabledAtScan = postSetupChangingScope(function() end)
+    local calls = undo()
+    local label = "PR35 R8 P1 #2 (KeelHost.exe, then --module-dir \"D:\\Site Mods\", was " .. initial .. ")"
+    check(ok == true and disabledAtScan == true and #errors == 0 and calls == 2
+          and registry[hostvmKey].imagepath == keelhostSite and serviceStates["HostVM"] == "running"
+          and countCommand(keelhostStart) == 1 and not hasCommand("setbinpath") and #PendingPausedServices() == 0,
+          label .. ": confirmed again, then started: " .. table.concat(errors, " | "))
+    check(files[siteFragment] == true and not files[siteFragment .. ".disabled"] and files[frontFragment .. ".disabled"] == true
+          and finishNotice():find("200-frontsensor.xml", 1, true) ~= nil and finishNotice():find("300-site.xml", 1, true) == nil,
+          label .. ": 300-site.xml active, no .disabled left, the finish page lists frontsensor only: " .. finishNotice())
+    check(loggedLine("changed as the module scan was confirmed") and loggedLine("scanning the modules again")
+          and lastIndex(versionCapture) < firstIndex(keelhostStart),
+          label .. ": scanned again before the start")
+end
+
+-- (3) The switch: the legacy HostVM.exe without --module-dir, given --module-dir "D:\Site Mods" as
+-- the confirmation returns: confirmed again, switched with those arguments, 300-site.xml active.
+setupModuleDirUpgrade('"' .. legacyHostExe .. '" daemon HostVM')
+do
+    local legacySite = '"' .. legacyHostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'
+    local undo = confirmingThen(function() registry[hostvmKey].imagepath = legacySite end)
+    local ok = PostSetup()
+    local calls = undo()
+    check(ok == true and #errors == 0 and calls == 2 and countCommand("setbinpath") == 1
+          and hasCommand("setbinpath HostVM " .. keelhostSite) and registry[hostvmKey].imagepath == keelhostSite
+          and serviceStates["HostVM"] == "running" and files[siteFragment] == true
+          and not files[siteFragment .. ".disabled"] and files[lower(legacyHostExe)] == false,
+          "PR35 R8 P1 #2 (HostVM.exe, then --module-dir): confirmed again, switched with it, 300-site.xml active: "
+          .. table.concat(errors, " | "))
+end
+
+-- (4) KeelHost.exe accepted, then the legacy HostVM.exe (an executable PostSetup could switch from,
+-- but not the one accepted): left as found, not switched, not started.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local legacyImage = '"' .. legacyHostExe .. '" daemon HostVM'
+    local undo = confirmingThen(function() registry[hostvmKey].imagepath = legacyImage end)
+    local ok = PostSetup()
+    local calls = undo()
+    check(ok == false and calls == 1 and not hasCommand("setbinpath") and not hasCommand("service start HostVM")
+          and not hasCommand("net.exe start HostVM") and registry[hostvmKey].imagepath == legacyImage
+          and files[lower(legacyHostExe)] == true and #PendingPausedServices() == 1
+          and loggedLine("left as found, not started") and errors[#errors]:find("另一个可执行文件", 1, true) ~= nil,
+          "PR35 R8 P1 #2 (KeelHost.exe, then HostVM.exe): not switched, not started: " .. tostring(errors[#errors]))
+end
+
+-- (5) Registered again here: --module-dir "D:\Site Mods" given as the confirmation of the new
+-- registration returns: confirmed again, 300-site.xml active before the start.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local undo = confirmingThen(function(n) if n == 2 then registry[hostvmKey].imagepath = keelhostSite end end)
+    local ok = postSetupRegisteringAgain(nil)
+    local calls = undo()
+    check(ok == true and #errors == 0 and calls == 3 and hasCommand("service install HostVM")
+          and registry[hostvmKey].imagepath == keelhostSite and serviceStates["HostVM"] == "running"
+          and files[siteFragment] == true and not files[siteFragment .. ".disabled"]
+          and lastIndex(versionCapture) < firstIndex(keelhostStart),
+          "PR35 R8 P1 #2 (registered again, then --module-dir): confirmed again, 300-site.xml active: "
+          .. table.concat(errors, " | "))
+end
+
+-- (6) Gone as the confirmation returns: confirmed again (gone), registered again, started.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local undo = confirmingThen(function(n)
+        if n == 1 then
+            registry[hostvmKey] = nil
+            serviceStates["HostVM"] = nil
+        end
+    end)
+    local ok = PostSetup()
+    local calls = undo()
+    check(ok == true and #errors == 0 and calls == 3 and hasCommand("service install HostVM")
+          and registry[hostvmKey].imagepath == keelhostPlain and serviceStates["HostVM"] == "running"
+          and loggedLine("compared with the module scan once registered again"),
+          "PR35 R8 P1 #2 (gone after the confirmation): confirmed again, registered again, started: "
+          .. table.concat(errors, " | "))
+end
+
+-- (7) Other arguments again after every confirmation: setup gives up after the third, nothing
+-- written or started, also not by the restore (it was running: held, Round 9 P1).
+for _, initial in ipairs({"running", "stopped"}) do
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local undo = confirmingThen(function(n)
+        registry[hostvmKey].imagepath = '"' .. keelhostExe .. '" --module-dir "D:\\Mods' .. n .. '" daemon HostVM'
+    end)
+    local ok = PostSetup()
+    local calls = undo()
+    check(ok == false and calls == 3 and not hasCommand("setbinpath") and not hasCommand(keelhostStart)
+          and not hasCommand("net.exe start HostVM") and files[lower(legacyHostExe)] == true
+          and errors[#errors]:find("kept changing while setup confirmed the module scan", 1, true) ~= nil,
+          "PR35 R8 P1 #2 (changing after every confirmation, was " .. initial .. "): fails after the third, not started: "
+          .. tostring(errors[#errors]))
+end
+
+-- (8) No module scan to confirm (the registry API it reads with is missing): what is read as the
+-- confirmation returns is what PostSetup goes by, and only the legacy HostVM.exe is switched over;
+-- Other.exe in its directory is not (never taken for it because it is not KeelHost.exe).
+for _, case in ipairs({{"Other.exe", otherImage, false}, {"HostVM.exe", '"' .. legacyHostExe .. '" daemon HostVM', true}}) do
+    setupModuleDirUpgrade(case[2], nil, nil, nil, "stopped")
+    local origQuery = installx.RegQueryValue
+    installx.RegQueryValue = nil
+    local ok = PostSetup()
+    installx.RegQueryValue = origQuery
+    local label = "PR35 R8 P1 #2 (no scan, " .. case[1] .. ")"
+    if case[3] then
+        check(ok == true and #errors == 0 and hasCommand("setbinpath HostVM " .. keelhostPlain)
+              and registry[hostvmKey].imagepath == keelhostPlain and serviceStates["HostVM"] == "running"
+              and files[lower(legacyHostExe)] == false,
+              label .. ": switched over and started: " .. table.concat(errors, " | "))
+    else
+        check(ok == false and not hasCommand("setbinpath") and not hasCommand("service start HostVM")
+              and not hasCommand("net.exe start HostVM") and registry[hostvmKey].imagepath == otherImage
+              and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe)
+              and reportedChanged() and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+              label .. ": not switched, not started, nothing removed: " .. tostring(errors[#errors]))
+    end
+end
+
+-- (9) The executable is fixed before anything is read again: the ImagePath could not be read as the
+-- scan read it, and runs KeelHost.exe (the one paused) as the scan is confirmed: that is the one
+-- fixed, the modules are scanned again, the fragments follow, and the service starts.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origQuery = installx.RegQueryValue
+    local failing = true
+    installx.RegQueryValue = function(root, path, name)
+        if failing and lower(path) == hostvmKey and lower(name) == "imagepath" then
+            return nil, 5, "value"
+        end
+        return origQuery(root, path, name)
+    end
+    local ok = postSetupChangingScope(function() failing = false end)
+    installx.RegQueryValue = origQuery
+    check(ok == true and #errors == 0 and serviceStates["HostVM"] == "running" and loggedLine("scanning the modules again")
+          and files[siteFragment .. ".disabled"] == true and files[siteFragment] ~= true,
+          "PR35 R8 P1 #2 (ImagePath unreadable at the scan, KeelHost.exe as it is confirmed): scanned again, started: "
+          .. table.concat(errors, " | "))
+end
+
+-- (10) Pointed at Other.exe (with --module-dir "D:\Site Mods") after the scan: the confirmation
+-- compares the executable before anything else, so it is refused at its first read, before any
+-- scan is repeated for it.
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origReconcile = ReconcileHostFragments
+    local entered = 0
+    ReconcileHostFragments = function(...)
+        entered = entered + 1
+        return origReconcile(...)
+    end
+    local ok = postSetupChangingScope(function() registry[hostvmKey].imagepath = otherSiteImage end)
+    ReconcileHostFragments = origReconcile
+    check(ok == false and entered == 0 and not hasCommand("setbinpath") and leftOn(otherSiteImage)
+          and errors[#errors]:find("另一个可执行文件", 1, true) ~= nil,
+          "PR35 R8 P1 #2 (Other.exe after the scan): refused at the first read, no scan repeated: " .. tostring(errors[#errors]))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 9 P1: a confirmation that fails because the fragments may no longer match what the
+-- host service is started with (one that cannot be put back, a value that keeps changing, the
+-- confirmations running out) leaves the service as found: never started on them, also not by the
+-- restore, whatever executable it runs. The reviewer's cases: KeelHost.exe without --module-dir,
+-- given --module-dir "D:\Site Mods" as the first confirmation returns and 300-site.xml that cannot
+-- be put back; and the ImagePath switching between the two after every confirmation.
+----------------------------------------------------------------------------------------------------
+-- Nothing started, by setup or by the restore; the record of the pause (held: the restore reports
+-- it left as found) and the legacy host kept.
+local function heldNotStarted(recorded, initial)
+    return countCommand("service start HostVM") == 0 and countCommand("net.exe start HostVM") == 0
+        and serviceStates["HostVM"] ~= "running" and #PendingPausedServices() == recorded
+        and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe)
+        and (initial ~= "running" or loggedLine("left as found, not started"))
+end
+for _, initial in ipairs({"running", "stopped"}) do
+    -- (1) 300-site.xml cannot be put back after the confirmation found --module-dir "D:\Site Mods".
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local recorded = #PendingPausedServices()
+    local origMove = installx.FilePathMove
+    installx.FilePathMove = function(src, dst)
+        if lower(dst) == siteFragment then
+            table.insert(commands, "move refused " .. src .. " -> " .. dst)
+            return false, 5
+        end
+        return origMove(src, dst)
+    end
+    local undo = confirmingThen(function(n) if n == 1 then registry[hostvmKey].imagepath = keelhostSite end end)
+    local ok = PostSetup()
+    local calls = undo()
+    installx.FilePathMove = origMove
+    local label = "PR35 R9 P1 (300-site.xml cannot be put back, was " .. initial .. ")"
+    check(recorded == (initial == "running" and 1 or 0) and ok == false and calls == 2 and hasCommand("move refused")
+          and heldNotStarted(recorded, initial) and not hasCommand("setbinpath")
+          and registry[hostvmKey].imagepath == keelhostSite and files[siteFragment .. ".disabled"] == true,
+          label .. ": not started, also not by the restore, the record and the legacy host kept: "
+          .. table.concat(commands, " ; "))
+    check(errors[#errors]:find("调整配置片段失败", 1, true) ~= nil and errors[#errors]:find("300-site.xml", 1, true) ~= nil,
+          label .. ": reported: " .. tostring(errors[#errors]))
+
+    -- (2) The ImagePath switching between --module-dir "D:\Site Mods" and none after every
+    -- confirmation: the confirmations run out, the fragments decided for the other one.
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    undo = confirmingThen(function(n)
+        registry[hostvmKey].imagepath = (n % 2 == 1) and keelhostSite or keelhostPlain
+    end)
+    ok = PostSetup()
+    calls = undo()
+    label = "PR35 R9 P1 (switching after every confirmation, was " .. initial .. ")"
+    check(ok == false and calls == 3 and heldNotStarted(recorded, initial) and not hasCommand("setbinpath")
+          and registry[hostvmKey].imagepath == keelhostSite and files[siteFragment .. ".disabled"] == true,
+          label .. ": not started, also not by the restore, the record and the legacy host kept: "
+          .. table.concat(commands, " ; "))
+    check(errors[#errors]:find("kept changing while setup confirmed the module scan", 1, true) ~= nil,
+          label .. ": reported: " .. tostring(errors[#errors]))
+
+    -- (3) KEELHOST_MODULE_PATH changing at every read while the confirmation scans again: its own
+    -- rounds run out.
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local origQuery = installx.RegQueryValue
+    local reads, drifting = 0, false
+    installx.RegQueryValue = function(root, path, name)
+        if drifting and lower(path) == hostvmKey and lower(name) == "environment" then
+            reads = reads + 1
+            return {"KEELHOST_MODULE_PATH=D:\\Mods" .. reads}, "multi_sz"
+        end
+        return origQuery(root, path, name)
+    end
+    ok = postSetupChangingScope(function() drifting = true end)
+    installx.RegQueryValue = origQuery
+    label = "PR35 R9 P1 (Environment changing at every read, was " .. initial .. ")"
+    check(ok == false and reads >= 6 and heldNotStarted(recorded, initial) and not hasCommand("setbinpath")
+          and errors[#errors]:find("kept changing while setup read them", 1, true) ~= nil,
+          label .. ": not started, also not by the restore: " .. tostring(errors[#errors]))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 9 P2: registered again here, the service read as its confirmation returns must be
+-- registered, readable and run the KeelHost.exe `service install` registered, with a scan to confirm
+-- or without one; and right before the start, whichever way it got there, it is read once more.
+-- The reviewer's case: no scan (the registry API it reads with is missing), the registration gone
+-- after the scan, Other.exe as the second confirmation (the registration's) returns.
+----------------------------------------------------------------------------------------------------
+for _, scanned in ipairs({false, true}) do
+    for _, initial in ipairs({"running", "stopped"}) do
+        setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+        local recorded = #PendingPausedServices()
+        local origQuery = installx.RegQueryValue
+        if not scanned then installx.RegQueryValue = nil end
+        local undo = confirmingThen(function(n) if n == 2 then registry[hostvmKey].imagepath = otherImage end end)
+        local ok = postSetupRegisteringAgain(nil)
+        local calls = undo()
+        installx.RegQueryValue = origQuery
+        local label = "PR35 R9 P2 (" .. (scanned and "scan" or "no scan") .. ", Other.exe after the registration's"
+                      .. " confirmation, was " .. initial .. ")"
+        check(ok == false and calls == 2 and hasCommand("service install HostVM") and heldNotStarted(recorded, initial)
+              and registry[hostvmKey].imagepath == otherImage and not hasCommand("setbinpath"),
+              label .. ": nothing started after the install, also not by the restore, nothing removed: "
+              .. table.concat(commands, " ; "))
+        check(errors[#errors]:find("另一个可执行文件", 1, true) ~= nil and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+              label .. ": reported: " .. tostring(errors[#errors]))
+    end
+end
+
+-- Right before the start: KeelHost.exe accepted and read once more as accepted, then Other.exe as
+-- the start is about to be sent (the read right before it finds it): not started, also not by the
+-- restore.
+for _, initial in ipairs({"running", "stopped"}) do
+    setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+    local recorded = #PendingPausedServices()
+    local origGet = installx.RegGetValue
+    local armed, swapped = false, false
+    installx.RegGetValue = function(root, path, name)
+        if armed and not swapped and lower(path) == hostvmKey and lower(name) == "imagepath" then
+            swapped = true
+            registry[hostvmKey].imagepath = otherImage
+        end
+        return origGet(root, path, name)
+    end
+    local undo = confirmingThen(function() armed = true end)
+    local ok = PostSetup()
+    undo()
+    installx.RegGetValue = origGet
+    check(ok == false and swapped and heldNotStarted(recorded, initial) and registry[hostvmKey].imagepath == otherImage
+          and not hasCommand("setbinpath") and reportedChanged() and errors[#errors]:find("Other.exe", 1, true) ~= nil,
+          "PR35 R9 P2 (Other.exe right before the start, was " .. initial .. "): not started, also not by the restore: "
+          .. tostring(errors[#errors]))
+end
+
+-- No scan, and the registration made here gone, or its ImagePath no longer readable, as its
+-- confirmation returns: refused at that read, named as what `service install` registered.
+for _, case in ipairs({{"gone", "(not registered)"}, {"unreadable", "(ImagePath unreadable)"}}) do
+    for _, initial in ipairs({"running", "stopped"}) do
+        setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
+        local recorded = #PendingPausedServices()
+        local origQuery = installx.RegQueryValue
+        installx.RegQueryValue = nil
+        local undo = confirmingThen(function(n)
+            if n ~= 2 then return end
+            if case[1] == "gone" then
+                registry[hostvmKey] = nil
+                serviceStates["HostVM"] = nil
+            else
+                registry[hostvmKey].imagepath = nil
+            end
+        end)
+        local ok = postSetupRegisteringAgain(nil)
+        local calls = undo()
+        installx.RegQueryValue = origQuery
+        check(ok == false and calls == 2 and hasCommand("service install HostVM") and heldNotStarted(recorded, initial)
+              and errors[#errors]:find(keelhostExe, 1, true) ~= nil and errors[#errors]:find(case[2], 1, true) ~= nil,
+              "PR35 R9 P2 (no scan, registration " .. case[1] .. " after its confirmation, was " .. initial
+              .. "): refused, not started: " .. tostring(errors[#errors]))
+    end
+end
+
+-- With a scan to confirm, a registration made here that is gone is refused by ConfirmHostModuleScan
+-- itself, independently of the read after it (two checks, each refusing on its own).
+setupModuleDirUpgrade(keelhostPlain)
+do
+    local origConfirm = ConfirmHostModuleScan
+    local result = nil
+    ConfirmHostModuleScan = function(svc, exe, registeredHere)
+        if registeredHere then
+            registry[hostvmKey] = nil
+            serviceStates["HostVM"] = nil
+            local a, b, c, d = origConfirm(svc, exe, registeredHere)
+            result = {a, b}
+            return a, b, c, d
+        end
+        return origConfirm(svc, exe, registeredHere)
+    end
+    local ok = postSetupRegisteringAgain(nil)
+    ConfirmHostModuleScan = origConfirm
+    check(ok == false and result ~= nil and result[1] == false
+          and tostring(result[2]):find("(not registered)", 1, true) ~= nil and not hasCommand(keelhostStart),
+          "PR35 R9 P2 (registration made here gone): refused by the confirmation itself: " .. tostring(result and result[2]))
+end
+
+----------------------------------------------------------------------------------------------------
+-- PR #35 Round 10 P1: right before the start, the ImagePath must be exactly the command line the
+-- fragments were reconciled with (as confirmed, as switched here and read back, or as confirmed
+-- once registered again), not only one that runs KeelHost.exe. The reviewer's cases: the same
+-- KeelHost.exe given or losing --module-dir "D:\Site Mods" at the read right before the start
+-- (keelhostPlain -> keelhostSite, keelhostSite -> keelhostPlain), running or stopped: left as found,
+-- never started, also not by the restore, the legacy host kept, the fragments as reconciled.
+----------------------------------------------------------------------------------------------------
+-- installx.RegGetValue with the HostVM ImagePath set to `image` at the `nth` read of it once
+-- `armed()` says so; the function returned undoes that and returns whether it was set.
+local function imageAtRead(image, nth, armed)
+    local origGet = installx.RegGetValue
+    local reads, swapped = 0, false
+    installx.RegGetValue = function(root, path, name)
+        if not swapped and armed() and lower(path) == hostvmKey and lower(name) == "imagepath" then
+            reads = reads + 1
+            if reads == nth then
+                swapped = true
+                registry[hostvmKey].imagepath = image
+            end
+        end
+        return origGet(root, path, name)
+    end
+    return function()
+        installx.RegGetValue = origGet
+        return swapped
+    end
+end
+-- Refused by the read right before the start, naming the command line read and the one expected.
+local function refusedBeforeStart(found, expected)
+    return tostring(errors[#errors]):find("changed before the service was started；当前 " .. found .. "，期望 "
+                                          .. expected .. "）", 1, true) ~= nil
+end
+-- 300-site.xml as reconciled for `image`: active with --module-dir "D:\Site Mods", disabled without.
+local function siteFragmentFor(image)
+    if image == keelhostSite then
+        return files[siteFragment] == true and files[siteFragment .. ".disabled"] ~= true
+    end
+    return files[siteFragment] ~= true and files[siteFragment .. ".disabled"] == true
+end
+local r10Changes = {{keelhostPlain, keelhostSite}, {keelhostSite, keelhostPlain}}
+local function r10Label(case)
+    return (case[1] == keelhostPlain and "keelhostPlain -> keelhostSite" or "keelhostSite -> keelhostPlain")
+end
+
+-- (1) Started as it is: KeelHost.exe confirmed once, the read right before the start finds the
+-- other command line.
+for _, case in ipairs(r10Changes) do
+    for _, initial in ipairs({"running", "stopped"}) do
+        setupModuleDirUpgrade(case[1], nil, nil, nil, initial)
+        local recorded = #PendingPausedServices()
+        local confirmed = false
+        local undoConfirm = confirmingThen(function() confirmed = true end)
+        local undoRead = imageAtRead(case[2], 1, function() return confirmed end)
+        local ok = PostSetup()
+        local swapped, calls = undoRead(), undoConfirm()
+        local label = "PR35 R10 P1 (started as it is, " .. r10Label(case) .. " right before the start, was " .. initial .. ")"
+        check(ok == false and swapped and calls == 1 and heldNotStarted(recorded, initial)
+              and registry[hostvmKey].imagepath == case[2] and not hasCommand("setbinpath") and siteFragmentFor(case[1]),
+              label .. ": not started, also not by the restore, legacy host kept: " .. table.concat(commands, " ; "))
+        check(refusedBeforeStart(case[2], case[1]), label .. ": reported: " .. tostring(errors[#errors]))
+    end
+end
+
+-- (2) Switched here from the legacy HostVM.exe: the command line written and read back, then the
+-- other one at the read right before the start.
+for _, case in ipairs(r10Changes) do
+    for _, initial in ipairs({"running", "stopped"}) do
+        local legacyImage = case[1] == keelhostSite and '"' .. legacyHostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'
+                            or '"' .. legacyHostExe .. '" daemon HostVM'
+        setupModuleDirUpgrade(legacyImage, nil, nil, nil, initial)
+        local recorded = #PendingPausedServices()
+        local origSet = installx.ServiceSetBinaryPath
+        local written = false
+        installx.ServiceSetBinaryPath = function(...)
+            local a, b = origSet(...)
+            written = true
+            return a, b
+        end
+        local undoRead = imageAtRead(case[2], 2, function() return written end)
+        local ok = PostSetup()
+        local swapped = undoRead()
+        installx.ServiceSetBinaryPath = origSet
+        local label = "PR35 R10 P1 (switched from " .. legacyImage .. ", " .. r10Label(case) .. " right before the start, was "
+                      .. initial .. ")"
+        check(ok == false and swapped and heldNotStarted(recorded, initial) and registry[hostvmKey].imagepath == case[2]
+              and countCommand("setbinpath") == 1 and hasCommand("setbinpath HostVM " .. case[1]) and siteFragmentFor(case[1]),
+              label .. ": not started, also not by the restore, legacy host kept: " .. table.concat(commands, " ; "))
+        check(refusedBeforeStart(case[2], case[1]), label .. ": reported: " .. tostring(errors[#errors]))
+    end
+end
+
+-- (3) Registered again here (with --module-dir "D:\Site Mods" carried over, or without arguments):
+-- confirmed after the registration, then the other command line at the read right before the start.
+for _, case in ipairs(r10Changes) do
+    for _, initial in ipairs({"running", "stopped"}) do
+        setupModuleDirUpgrade(case[1], nil, nil, nil, initial)
+        local recorded = #PendingPausedServices()
+        local confirmedHere = false
+        local undoConfirm = confirmingThen(function(n) if n == 2 then confirmedHere = true end end)
+        local undoRead = imageAtRead(case[2], 1, function() return confirmedHere end)
+        local ok = postSetupRegisteringAgain(nil)
+        local swapped, calls = undoRead(), undoConfirm()
+        local label = "PR35 R10 P1 (registered again, " .. r10Label(case) .. " right before the start, was " .. initial .. ")"
+        check(ok == false and swapped and calls == 2 and hasCommand("service install HostVM")
+              and heldNotStarted(recorded, initial) and registry[hostvmKey].imagepath == case[2]
+              and countCommand("setbinpath") == (case[1] == keelhostSite and 1 or 0) and siteFragmentFor(case[1]),
+              label .. ": not started, also not by the restore, legacy host kept: " .. table.concat(commands, " ; "))
+        check(refusedBeforeStart(case[2], case[1]), label .. ": reported: " .. tostring(errors[#errors]))
+    end
+end
 
 print("Component selection: " .. count .. " cases passed")

@@ -23,6 +23,9 @@ local DEFAULT_INFO = {projects_dir = "../TaiJiMPC_Projects", metadb_path = "../T
 
 local root, installed, missing, args, files, registry, commands, logs, errors, failed, unzipped, unzipDir
 local rootExists, unsafe, hostInfo, chosenPath
+-- The state of each service this setup started or stopped (nil: never; read as no such service).
+-- PostSetup confirms a host service it switched to KeelHost.exe runs before the legacy files go.
+local serviceStates = {}
 
 local function lower(path) return path:lower() end
 local function startsWith(text, prefix) return text:sub(1, #prefix):lower() == prefix:lower() end
@@ -99,7 +102,7 @@ installx = {
     SysACP = function() return 936 end,
     SysGetArg = function(name) return args[name] end,
     SetupFailed = function(reason) failed = reason return true end,
-    ServiceState = function() return nil end,
+    ServiceState = function(name) return serviceStates[lower(name)] end,
     RunAsAdmin = function() return true end,
     DiskFreeSpace = function() return 100 * 1024 * MB end,
     DuiVisible = function(_, visible) if visible == nil then return false end return true end,
@@ -119,20 +122,24 @@ installx = {
     DuiMessage = function() return true end,
     ProcessExecute = function(command)
         table.insert(commands, "exec " .. command)
+        local action, name = command:match('service%s+(st%a+)%s+(%S+)$')
+        if not action then action, name = command:match('^net%.exe%s+(st%a+)%s+(%S+)') end
+        if action == "start" then serviceStates[lower(name)] = "running" end
+        if action == "stop" then serviceStates[lower(name)] = "stopped" end
         local exe, svc = command:match('^"([^"]+)"%s+service%s+install%s+(%S+)')
         if exe and svc then
             registry["system\\currentcontrolset\\services\\" .. lower(svc)] = {
                 imagepath = '"' .. exe .. '" daemon ' .. svc,
             }
-        else
-            local scSvc, scBin = command:match('^sc%.exe%s+config%s+(%S+)%s+binPath=%s+"(.+)"$')
-            if scSvc and scBin then
-                scBin = scBin:gsub('\\"', '"')
-                registry["system\\currentcontrolset\\services\\" .. lower(scSvc)] = {
-                    imagepath = scBin,
-                }
-            end
         end
+        return true
+    end,
+    -- ChangeServiceConfigW: the command line is stored as given.
+    ServiceSetBinaryPath = function(name, binPath)
+        table.insert(commands, "setbinpath " .. name .. " " .. binPath)
+        local values = registry["system\\currentcontrolset\\services\\" .. lower(name)]
+        if values == nil then return false, 1060 end
+        values.imagepath = binPath
         return true
     end,
     ProcessKill = function(name) table.insert(commands, "kill " .. name) return true end,
@@ -172,6 +179,7 @@ local function scenario(options)
     root = ROOT
     installed, missing, args, files, registry = {}, {}, options.args or {}, {}, {}
     commands, logs, errors, failed, unzipped, unzipDir = {}, {}, {}, nil, nil, nil
+    serviceStates = {}
     rootExists = options.rootExists ~= false
     unsafe = {}
     hostInfo = DEFAULT_INFO

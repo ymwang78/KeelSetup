@@ -8,8 +8,11 @@
 #include "HostVMConfig.h"
 #include "RegistryValue.h"
 #include "FileSecurity.h"
+#include "PathProbe.h"
+#include "ProcessOutput.h"
 #include "ProcessPath.h"
 #include "ServiceState.h"
+#include "ServiceConfig.h"
 #include <ShlObj_core.h>
 #include <sstream>
 #include <iostream>
@@ -718,6 +721,30 @@ static int l_FilePathExists(lua_State * L)
     return 1;
 }
 
+// FilePathProbe(path): "file" or "dir" when the path is there; false and the Win32 error when it
+// is not (ERROR_FILE_NOT_FOUND or ERROR_PATH_NOT_FOUND only); nil and the Win32 error when its
+// attributes cannot be read (ERROR_ACCESS_DENIED, ...), so it may be there. See PathProbe.h.
+static int l_FilePathProbe(lua_State* L)
+{
+    const PathProbeResult probe = probePath(Utf82Unicode(luaL_checkstring(L, 1)));
+    switch (probe.kind) {
+    case PathProbeResult::File:
+        lua_pushstring(L, "file");
+        return 1;
+    case PathProbeResult::Directory:
+        lua_pushstring(L, "dir");
+        return 1;
+    case PathProbeResult::Missing:
+        lua_pushboolean(L, false);
+        lua_pushinteger(L, probe.error);
+        return 2;
+    default:
+        lua_pushnil(L);
+        lua_pushinteger(L, probe.error);
+        return 2;
+    }
+}
+
 static int l_HostVMSubvmNames(lua_State* L)
 {
     std::wstring path = Utf82Unicode(luaL_checkstring(L, 1));
@@ -1182,6 +1209,42 @@ static int l_ProcessExecute(lua_State * L)
     return 1;
 }
 
+// ProcessCaptureOutput(cmd[, waitSec]): runs cmd exactly as given (unlike ProcessExecute, %VAR% is
+// not expanded), hidden, and allows it waitSec seconds in all (default 10, at most 600), reading
+// its output included. Returns the exit code, what it printed on stdout/stderr (at most 64 KiB),
+// and whether that output is incomplete: truncated (it printed more), readError (a Win32 error
+// reading the pipe, 0 when none) and timedOut (the pipe was still open, held by something the
+// program started, when the time was up). Returns nil and a Win32 error when it could not be
+// started, or nil and WAIT_TIMEOUT (258) when it did not exit in time and was ended.
+// See ProcessOutput.h.
+extern "C"
+static int l_ProcessCaptureOutput(lua_State* L)
+{
+    const char* cmd = luaL_checkstring(L, 1);
+    lua_Integer waitSec = lua_isinteger(L, 2) ? lua_tointeger(L, 2) : 10;
+    if (waitSec < 1) waitSec = 1;
+    if (waitSec > 600) waitSec = 600;
+    APPLOG(LOG_TRACE)("%s: %s\n", "ProcessCaptureOutput", cmd);
+    const ProcessOutputResult result =
+        runProcessCaptureOutput(Utf82Unicode(cmd), static_cast<DWORD>(waitSec * 1000));
+    if (!result.started || !result.finished) {
+        APPLOG(LOG_ERROR)("ProcessCaptureOutput failed: %s (error %lu)\n", cmd, result.error);
+        lua_pushnil(L);
+        lua_pushinteger(L, result.error);
+        return 2;
+    }
+    if (!result.complete()) {
+        APPLOG(LOG_ERROR)("ProcessCaptureOutput output incomplete: %s (truncated %d, read error %lu, timed out %d)\n",
+                          cmd, result.truncated ? 1 : 0, result.readError, result.timedOut ? 1 : 0);
+    }
+    lua_pushinteger(L, result.exitCode);
+    lua_pushlstring(L, result.output.data(), result.output.size());
+    lua_pushboolean(L, result.truncated);
+    lua_pushinteger(L, result.readError);
+    lua_pushboolean(L, result.timedOut);
+    return 5;
+}
+
 extern "C"
 static int l_ProcessKill(lua_State * L)
 {
@@ -1269,6 +1332,58 @@ static int l_RegGetValue(lua_State* L)
     PushRegistryValue(L, hKey, Utf82Unicode(key));
     RegCloseKey(hKey);
     return 1;
+}
+
+// RegQueryValue(root, path, name): the value and its type ("dword" with a number, "sz" or
+// "expand_sz" with the unexpanded string, "multi_sz" with a table of strings, or "type<N>" with
+// false for any other type); nil, the Win32 error and "key" or "value" (which of the two could not
+// be read) when it cannot be read. ERROR_FILE_NOT_FOUND (2) means it is not there; any other error,
+// ERROR_ACCESS_DENIED (5) for one, that it may be. See queryRegistryValue() in RegistryValue.h.
+extern "C"
+static int l_RegQueryValue(lua_State* L)
+{
+    lua_Integer rootKeyID = lua_tointeger(L, 1);
+    const char* path = luaL_checkstring(L, 2);
+    const char* name = luaL_checkstring(L, 3);
+    if (rootKeyID < 0 || rootKeyID >= sizeof(_hRootKeyID) / sizeof(_hRootKeyID[0])) {
+        lua_pushnil(L);
+        lua_pushinteger(L, ERROR_INVALID_PARAMETER);
+        lua_pushstring(L, "key");
+        return 3;
+    }
+    const RegistryQuery query = queryRegistryValue(_hRootKeyID[rootKeyID], Utf82Unicode(path), Utf82Unicode(name));
+    if (query.status != ERROR_SUCCESS) {
+        lua_pushnil(L);
+        lua_pushinteger(L, query.status);
+        lua_pushstring(L, query.keyOpened ? "value" : "key");
+        return 3;
+    }
+    switch (query.type) {
+    case REG_DWORD:
+        lua_pushinteger(L, query.number);
+        lua_pushstring(L, "dword");
+        break;
+    case REG_SZ:
+    case REG_EXPAND_SZ:
+        lua_pushstring(L, UnicodeToUtf8(query.text).c_str());
+        lua_pushstring(L, query.type == REG_SZ ? "sz" : "expand_sz");
+        break;
+    case REG_MULTI_SZ: {
+        lua_newtable(L);
+        int index = 1;
+        for (const auto& text : query.strings) {
+            lua_pushstring(L, UnicodeToUtf8(text).c_str());
+            lua_rawseti(L, -2, index++);
+        }
+        lua_pushstring(L, "multi_sz");
+        break;
+    }
+    default:
+        lua_pushboolean(L, false);
+        lua_pushfstring(L, "type%d", static_cast<int>(query.type));
+        break;
+    }
+    return 2;
 }
 
 // RegGetDefaultValue(root, path): the key's default value, or nil when the key or its default value
@@ -1538,6 +1653,37 @@ static int l_ServiceState(lua_State* L)
         lua_pushinteger(L, (lua_Integer)result.error);
         return 2;
     }
+}
+
+// ServiceSetBinaryPath(name, binPath): points service `name` at the command line `binPath`, stored
+// exactly as given through the service control manager (ChangeServiceConfigW), never through a
+// command line: unlike `sc.exe config` run by ProcessExecute, %VAR% is not expanded in this
+// installer's environment, and the service control manager expands it in its own when it starts
+// the service. Every other setting of the service stays. Returns true once the service control
+// manager reads back exactly `binPath`; false and a Win32 error otherwise (87 for an empty name
+// or path, one with a NUL or invalid UTF-8 (1113), 1060 for a service that does not exist, 13 when
+// it reads back differently). See ServiceConfig.h.
+extern "C"
+static int l_ServiceSetBinaryPath(lua_State* L)
+{
+    size_t nameLength = 0;
+    size_t pathLength = 0;
+    const char* name = luaL_checklstring(L, 1, &nameLength);
+    const char* binPath = luaL_checklstring(L, 2, &pathLength);
+    std::wstring wideName;
+    std::wstring widePath;
+    DWORD error = utf8ToWideStrict(name, nameLength, wideName);
+    if (error == ERROR_SUCCESS) error = utf8ToWideStrict(binPath, pathLength, widePath);
+    if (error == ERROR_SUCCESS) error = setServiceBinaryPath(wideName, widePath);
+    if (error != ERROR_SUCCESS) {
+        APPLOG(LOG_ERROR)("ServiceSetBinaryPath: %s -> %s failed (error %lu)\n", name, binPath, error);
+        lua_pushboolean(L, false);
+        lua_pushinteger(L, (lua_Integer)error);
+        return 2;
+    }
+    APPLOG(LOG_TRACE)("ServiceSetBinaryPath: %s -> %s\n", name, binPath);
+    lua_pushboolean(L, true);
+    return 1;
 }
 
 // SetupFailed(reason): setup cannot start or go on. Records the failure for the exit code,
@@ -1868,6 +2014,7 @@ static const luaL_Reg reglib[] = {
     {"FilePathCopy", l_FilePathCopy},
     {"FilePathDelete", l_FilePathDelete},
     {"FilePathExists", l_FilePathExists},
+    {"FilePathProbe", l_FilePathProbe},
     {"FilePathListFiles", l_FilePathListFiles},
     {"FilePathListDirs", l_FilePathListDirs},
     {"FilePathMove", l_FilePathMove},
@@ -1887,16 +2034,19 @@ static const luaL_Reg reglib[] = {
     {"LogPrint", l_LogPrint},
 
     {"ProcessExecute", l_ProcessExecute},
+    {"ProcessCaptureOutput", l_ProcessCaptureOutput},
     {"ProcessKill", l_ProcessKill},
     {"ProcessStopAtPath", l_ProcessStopAtPath},
 
     {"RunAsAdmin", l_RunAsAdmin},
     {"RunAsyncPrepare", l_RunAsyncPrepare},
+    {"ServiceSetBinaryPath", l_ServiceSetBinaryPath},
     {"ServiceState", l_ServiceState},
     {"Sleep", l_Sleep},
     {"SetupFailed", l_SetupFailed},
 
     {"RegGetValue", l_RegGetValue},
+    {"RegQueryValue", l_RegQueryValue},
     {"RegGetDefaultValue", l_RegGetDefaultValue},
     {"RegSetValue", l_RegSetValue},
     {"RegDeleteValue", l_RegDeleteValue},

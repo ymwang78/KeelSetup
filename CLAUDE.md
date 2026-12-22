@@ -80,6 +80,7 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 | Function | Description |
 |----------|-------------|
 | `FilePathExists(path)` | Check file/dir exists |
+| `FilePathProbe(path)` | `"file"` or `"dir"` when the path is there; `false, win32Error` when it is not (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` only); `nil, win32Error` when its attributes cannot be read (e.g. `ERROR_ACCESS_DENIED`), so it may be there |
 | `FilePathMkdir(path)` | Create directories recursively |
 | `FilePathDelete(path)` | Delete file or directory; read-only files are deleted too; a junction or link in the tree is removed itself, never followed |
 | `FilePathSecure(path, usersCanRead[, privateSubdirs])` | Create `path` as needed and make it a directory only SYSTEM and Administrators can change (owner Administrators, protected DACL, Users read & execute when `usersCanRead`), for a LocalSystem service to run from; the names in `privateSubdirs` (e.g. `{"Data"}`) give Users no access at any point; refuses a junction on the way or inside, a directory another user owns, and in an existing path any file or directory another user owns: `false, path, win32Error` |
@@ -102,10 +103,12 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 ### Process
 | Function | Description |
 |----------|-------------|
-| `ProcessExecute(cmd, hidden, waitSec)` | Run process (MSI-aware) |
+| `ProcessExecute(cmd, hidden, waitSec)` | Run process (MSI-aware). `%VAR%` in `cmd` is expanded in the installer's own environment first, so never use it to write a command line meant to keep `%VAR%` (see `ServiceSetBinaryPath`) |
+| `ProcessCaptureOutput(cmd[, waitSec])` | Run `cmd` exactly as given (no `%VAR%` expansion), hidden, in `waitSec` seconds in all, reading its output included (default 10, at most 600; the process tree is ended after that, and also once the program exits, so nothing it left behind keeps the pipe open). Returns `exitCode, output, truncated, readError, timedOut`: stdout/stderr (at most 64 KiB), whether it printed more, a Win32 error reading the pipe (0 when none), and whether the pipe was still open when the time was up; output is complete only when those are `false, 0, false`. Returns `nil, win32Error` when it could not be started, or `nil, 258` (`WAIT_TIMEOUT`) when it did not exit in time |
 | `ProcessKill(name)` | Kill process by name |
 | `RunAsAdmin()` | UAC elevation |
 | `SetupFailed(reason)` | Mark setup as failed (non-zero exit code); a silent `/s` install closes |
+| `ServiceSetBinaryPath(name, binPath)` | Point service `name` at the command line `binPath`, stored exactly as given (`ChangeServiceConfigW`, REG_EXPAND_SZ ImagePath): `%VAR%` stays for the service control manager to expand when it starts the service. Every other setting stays. Returns `true` once it reads back exactly `binPath`, else `false, win32Error` (87 empty or NUL, 1113 invalid UTF-8, 1060 no such service, 13 read back differently) |
 | `ServiceState(name)` | Windows service state: "running", "stopped", "start_pending", ... ; nil if no such service; `"unknown", win32Error` when it cannot be queried, which is neither stopped nor absent |
 | `Sleep(ms)` | Wait `ms` milliseconds (at most 60000), e.g. between two `ServiceState` reads |
 
@@ -114,6 +117,7 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 |----------|-------------|
 | `RegGetValue(root, path, key)` | Read registry value: REG_DWORD as a number, REG_SZ and REG_EXPAND_SZ (unexpanded) as a string of any length, nil otherwise; `key=""` only tests that the key exists |
 | `RegGetDefaultValue(root, path)` | Read a key's default value (like RegGetValue), nil if missing |
+| `RegQueryValue(root, path, name)` | Read a value with its type: `value, "dword"\|"sz"\|"expand_sz"` (unexpanded), `{strings}, "multi_sz"`, `false, "type<N>"` for other types; `nil, win32Error, "key"\|"value"` when it cannot be read (`ERROR_FILE_NOT_FOUND` means not there, any other error that it may be) |
 | `RegSetValue(root, path, key, value)` | Write registry value: an integer as REG_DWORD, a string as REG_SZ, or REG_EXPAND_SZ when the value already is one (the system PATH) |
 | `RegDeleteValue(root, path, key)` | Delete value |
 | `RegDeleteKey(root, path, key)` | Delete key tree |
