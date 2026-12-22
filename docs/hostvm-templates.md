@@ -98,7 +98,10 @@ therefore never compares equal to one that is not there.
   migrated, kept or disabled gets the state the new scan calls for. One it disabled is put back
   when the new scan finds its modules or cannot settle them; one it left active is disabled when
   the new scan finds a vmtype of it missing. The finish page lists the fragments disabled after
-  that. A fragment that cannot be put back or disabled fails setup.
+  that. A fragment that cannot be put back or disabled fails setup, and so does a value that keeps
+  changing while the modules are scanned again. The fragments may then not match what the service
+  is started with, so it is left as found: not started, by setup or by the restore of the paused
+  services, whatever executable it runs. The other paused services are restored as usual.
 - Another executable: setup fails, and the service is left exactly as found: neither changed nor
   started, by setup or by the restore of the paused services.
 - A registration gone since the scan (the legacy `HostVM` one, removed after setup stopped it),
@@ -143,9 +146,14 @@ the confirmation returns, the service is read once more:
   or gone: it is confirmed again, so the modules are scanned again and the fragments follow (or
   the registration is taken as gone), and it is read once more. The service never starts with
   fragments decided for another command line. Still changing after the third confirmation, setup
-  fails.
+  fails, with the service left as found as above.
 
-A service registered again here is read once more in the same way after its own confirmation.
+A service registered again here is read once more in the same way after its own confirmation. That
+read must find it registered, with an ImagePath that can be read and runs the `KeelHost.exe` that
+`service install` registered, whether or not there was a scan to confirm. Right before the start,
+whichever way the service got there (started as it is, switched, or registered again), its
+ImagePath is read once more and must still run `KeelHost.exe`. Otherwise it is left as found and
+setup fails.
 
 To register the service again, setup runs `KeelHost.exe service install` and checks its result,
 then reads the ImagePath back. It must be the command line `service install` registers:

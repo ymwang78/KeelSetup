@@ -5861,23 +5861,31 @@ local function RunPostSetupBody()
         --     keelhost.xml, or gone: confirmed again (the modules are scanned again and the
         --     fragments follow, or the registration is taken as gone), and read once more, as
         --     above. Still changing after the third confirmation, setup fails.
-        -- With no scan to confirm, the read as the confirmation returns is what PostSetup goes by.
-        -- `registeredHere` as for ConfirmHostModuleScan. Returns the registration read, or false
-        -- after FailServices.
+        -- With no scan to confirm, the read as the confirmation returns is what PostSetup goes by;
+        -- registered here (`registeredHere`, as for ConfirmHostModuleScan), with a scan or without
+        -- one, that read must find the service registered, its ImagePath readable and running
+        -- keelhostExe, the executable `service install` registered.
+        -- Whenever it fails (not the service scanned, a fragment that could not be put back or
+        -- disabled, a value that kept changing while the modules were scanned again, the third
+        -- confirmation still finding it changed), the fragments may not match what the service is
+        -- started with: it is left as found, never started on them, also not by the restore, whatever
+        -- executable it runs (FailLeftAsFound); the other paused services are restored as usual.
+        -- Returns the registration read, or false after FailServices.
         local function ConfirmRegistration(registeredHere)
             for _ = 1, 3 do
-                local confirmedOk, confirmErr, _, leftAsFound = ConfirmHostModuleScan(svcName, keelhostExe, registeredHere)
+                local confirmedOk, confirmErr = ConfirmHostModuleScan(svcName, keelhostExe, registeredHere)
                 if not confirmedOk then
-                    if leftAsFound or registeredHere then
-                        return FailLeftAsFound(confirmErr)
-                    end
-                    return FailServices(confirmErr)
+                    return FailLeftAsFound(confirmErr)
                 end
                 local confirmed = _hostConfirmedRegistration
                 if confirmed and tostring(confirmed.name):lower() ~= svcName:lower() then confirmed = nil end
                 local current = ReadRegistration(confirmed)
-                confirmed = confirmed or current
                 local shown = current.exists and (current.imagePath or "(ImagePath unreadable)") or "(not registered)"
+                if registeredHere and not (current.exists and SamePath(current.exe, keelhostExe)) then
+                    return FailLeftAsFound(string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName,
+                                                         keelhostExe, shown))
+                end
+                confirmed = confirmed or current
                 if not confirmed.exists then
                     if current.exists then
                         -- Registered by someone else as the scan was confirmed: not the service
@@ -5897,10 +5905,8 @@ local function RunPostSetupBody()
                 installx.LogPrint("WARNING: service " .. svcName .. " changed as the module scan was confirmed (ImagePath "
                                   .. tostring(confirmed.imagePath) .. " -> " .. shown .. "); confirming it again")
             end
-            local msg = string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName,
-                                      "its registration kept changing while setup confirmed the module scan")
-            installx.LogPrint("ERROR: " .. msg)
-            return FailServices(msg)
+            return FailLeftAsFound(string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName,
+                                                 "its registration kept changing while setup confirmed the module scan"))
         end
         local registration = ConfirmRegistration(false)
         if not registration then
@@ -6004,6 +6010,16 @@ local function RunPostSetupBody()
         -- the paused service follows this setup's own switch before the service starts: a failure
         -- from here on restores the service as it is configured now, instead of refusing it as
         -- changed by someone else (which stays the answer to any change this setup did not make).
+        -- Right before that and the start, whichever way the service got here (started as it is,
+        -- switched here, or registered again), it is read once more: still registered, its
+        -- ImagePath readable and running keelhostExe. Anything else is not this setup's to start: it
+        -- is left as found, never started, also not by the restore.
+        local startImage, startRegistered = ReadImagePath(), ServiceExists(svcName)
+        if not startRegistered or not OwnsImagePath(startImage) then
+            return FailLeftAsFound(startRegistered and IdentityChanged(startImage)
+                                   or string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName, keelhostExe,
+                                                    "(not registered)"))
+        end
         local previousExe = RetargetSelectedService(svcName, keelhostExe)
         local commandOk = KeelHost("service start " .. svcName)
         -- What HandOverSelectedService says of the service when there is no record to hand over (it
