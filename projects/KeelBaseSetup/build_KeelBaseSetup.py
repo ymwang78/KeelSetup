@@ -1081,6 +1081,9 @@ def check_protected_engine_imports(engine_path, guard_root_dir, crt_dlls=frozens
 
 def validate_guard_inputs(args):
     """Preflight all Guard MSBuild project, library, vcpkg triplet, and app-local CRT inputs."""
+    _, host_libs = validate_openssl_source_dirs(
+        args.host_dir, release_dir=getattr(args, "guard_host_lib_dir", None)
+    )
     tools = (args.workspace / "modules" / "KeelBase" / "tools" / "keelbase_guard").resolve()
     project = tools / "KeelBaseGuard.vcxproj"
     pack_script = tools / "pack-online.cjs"
@@ -1089,11 +1092,6 @@ def validate_guard_inputs(args):
     if not pack_script.is_file():
         raise SystemExit(f"Guard packaging script does not exist: {pack_script}")
 
-    host_libs = _abspath_no_deref(args.guard_host_lib_dir or (args.host_dir.parent / "Release"))
-    if _is_link_or_junction(host_libs):
-        raise SystemExit(
-            f"KeelHost Release library directory must not be a symlink/junction: {host_libs}"
-        )
     if not host_libs.is_dir():
         raise SystemExit(f"KeelHost Release library directory does not exist: {host_libs}")
     zce_lib = host_libs / "zce.lib"
@@ -1227,16 +1225,10 @@ def _format_pe_version(version_tuple):
     return ".".join(str(part) for part in version_tuple)
 
 
-def resolve_openssl_runtime_sources(host_dir, release_dir=None, fallback_dirs=()):
-    """Resolve paired libcrypto-3-x64.dll and libssl-3-x64.dll from a single directory.
-
-    Prefers release_dir (default: <host_dir>/../Release) and host_dir. Checks both raw
-    un-dereferenced source directories for symlinks/junctions BEFORE deriving sibling
-    directories or deduplicating identical targets. When both release_dir and host_dir
-    contain OpenSSL DLLs, verifies SHA-256 parity across both to reject stale staging
-    copies. Refuses symlinks/junctions, non-files, and partial single-DLL directories so
-    paired DLLs are never mixed across directories.
-    """
+def validate_openssl_source_dirs(host_dir, release_dir=None):
+    """Validate raw un-dereferenced host_dir and release_dir (derived sibling Release when
+    release_dir is None) for symlinks/junctions BEFORE any dereference, sibling derivation,
+    manifest read, or external build tool invocation."""
     host_dir = _abspath_no_deref(host_dir)
     if _is_link_or_junction(host_dir):
         raise SystemExit(
@@ -1250,6 +1242,20 @@ def resolve_openssl_runtime_sources(host_dir, release_dir=None, fallback_dirs=()
         raise SystemExit(
             f"KeelHost Release: symlink/junction is not allowed for OpenSSL lookup: {release_dir}"
         )
+    return host_dir, release_dir
+
+
+def resolve_openssl_runtime_sources(host_dir, release_dir=None, fallback_dirs=()):
+    """Resolve paired libcrypto-3-x64.dll and libssl-3-x64.dll from a single directory.
+
+    Prefers release_dir (default: <host_dir>/../Release) and host_dir. Checks both raw
+    un-dereferenced source directories for symlinks/junctions BEFORE deriving sibling
+    directories or deduplicating identical targets. When both release_dir and host_dir
+    contain OpenSSL DLLs, verifies SHA-256 parity across both to reject stale staging
+    copies. Refuses symlinks/junctions, non-files, and partial single-DLL directories so
+    paired DLLs are never mixed across directories.
+    """
+    host_dir, release_dir = validate_openssl_source_dirs(host_dir, release_dir=release_dir)
 
     def inspect_dir(directory, label):
         if directory is None:
@@ -2025,8 +2031,10 @@ def collect_components(args, guarded_files=None):
     """The archives and what goes into each, with the paths they get under the install path
     (default C:\\KeelCon\\KeelBase): Host\\ is KeelBase's own KeelHost, Tools\\ the command-line
     tools, Redist\\ the runtime installers, Uninstall\\ the uninstaller."""
-    host_dir, module_dir, kbase_bin = args.host_dir, args.module_dir, args.kbase_bin
-    release_dir = getattr(args, "guard_host_lib_dir", None) or (host_dir.parent / "Release")
+    host_dir, release_dir = validate_openssl_source_dirs(
+        args.host_dir, release_dir=getattr(args, "guard_host_lib_dir", None)
+    )
+    module_dir, kbase_bin = args.module_dir, args.kbase_bin
     openssl_sources = resolve_openssl_runtime_sources(host_dir, release_dir=release_dir)
     common = {
         "Redist/vc_redist.x64.exe": args.vc_redist,
@@ -2413,6 +2421,11 @@ def parse_args(argv=None):
         args.guard_verify_dir = Path(os.environ["KEELBASE_PACKAGE_VERIFY_DIR"])
     args.guard_verify_dir = resolve_opt(args.guard_verify_dir)
 
+    if args.guard_host_lib_dir is not None and _is_link_or_junction(args.guard_host_lib_dir):
+        raise SystemExit(
+            f"KeelHost Release: symlink/junction is not allowed for OpenSSL lookup: {args.guard_host_lib_dir}"
+        )
+
     if args.guard_root_der is not None:
         if args.workspace is None:
             parser.error("protected packaging requires --workspace")
@@ -2435,6 +2448,7 @@ def parse_args(argv=None):
         parser.error("cannot find the cxxproj workspace above this script; pass --workspace")
     ws = args.workspace
     args.host_dir = _abspath_no_deref(args.host_dir or ws / "hosts" / "KeelHost" / "bin" / "x64" / "KeelHost")
+    validate_openssl_source_dirs(args.host_dir, release_dir=args.guard_host_lib_dir)
     args.module_dir = _abspath_no_deref(args.module_dir or args.host_dir / "modules" / "KeelBase")
     args.keelsim_dir = _abspath_no_deref(args.keelsim_dir or args.host_dir / "modules" / "KeelSim")
     args.keeltrace_dir = _abspath_no_deref(args.keeltrace_dir or args.host_dir / "modules" / "KeelTrace")
@@ -2455,6 +2469,7 @@ def main():
     # Keep this script's lines in order with MSBuild's output.
     sys.stdout.reconfigure(line_buffering=True)
     args = parse_args()
+    validate_openssl_source_dirs(args.host_dir, release_dir=args.guard_host_lib_dir)
     msbuild_exe = find_msbuild()
     seven_zip = find_seven_zip()
     if msbuild_exe is None or seven_zip is None:

@@ -1148,10 +1148,16 @@ class OpenSslSourceResolutionTest(unittest.TestCase):
             _write_valid_openssl_pair(other_host, version=(3, 6, 1, 0))
             vc_redist = root / "vc_redist.x64.exe"
             vc_redist.write_bytes(b"MZ")
+            root_der = root / "root.der"
+            root_der.write_bytes(b"\x30\x00")
 
-            link_host = x64_dir / "KeelHost"
-
-            def make_dir_link(link_path, target_path):
+            def make_link(link_path, target_path, kind):
+                if kind == "junction" and os.name == "nt":
+                    res = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+                        capture_output=True, encoding="utf-8", errors="replace",
+                    )
+                    return res.returncode == 0
                 try:
                     os.symlink(target_path, link_path, target_is_directory=True)
                     return True
@@ -1161,61 +1167,214 @@ class OpenSslSourceResolutionTest(unittest.TestCase):
                             ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
                             capture_output=True, encoding="utf-8", errors="replace",
                         )
-                        if res.returncode == 0:
-                            return True
+                        return res.returncode == 0
                     return False
 
-            created_real_link = make_dir_link(link_host, other_host)
-            self.assertTrue(created_real_link, "expected symlink or NTFS junction creation to succeed")
+            link_kinds = ("symlink", "junction") if os.name == "nt" else ("symlink",)
+            for kind in link_kinds:
+                with self.subTest(kind=kind):
+                    link_host = x64_dir / "KeelHost"
+                    if link_host.exists() or builder._is_link_or_junction(link_host):
+                        os.rmdir(link_host)
+                    self.assertTrue(make_link(link_host, other_host, kind))
 
-            # 1. Default <ws>/hosts/KeelHost/bin/x64/KeelHost is a link to other/KeelHost (3.6.1.0),
-            # while sibling Release has 3.0.10.0. parse_args must NOT dereference args.host_dir.
-            args = builder.parse_args([
-                "--development-no-guard",
-                "--workspace", str(ws),
-                "--vc-redist", str(vc_redist),
-            ])
-            self.assertEqual(args.host_dir, link_host)
-            with self.assertRaises(SystemExit) as ctx:
-                builder.resolve_openssl_runtime_sources(args.host_dir)
-            self.assertIn("symlink/junction", str(ctx.exception))
+                    # 1. Default <ws>/hosts/KeelHost/bin/x64/KeelHost link/junction is rejected in parse_args
+                    # before dereferencing or deriving sibling Release.
+                    with self.assertRaises(SystemExit) as ctx:
+                        builder.parse_args([
+                            "--development-no-guard",
+                            "--workspace", str(ws),
+                            "--vc-redist", str(vc_redist),
+                        ])
+                    self.assertIn("symlink/junction", str(ctx.exception))
 
-            # 2. CLI --host-dir override pointing to a link must be rejected before sibling derivation.
-            args_cli_host = builder.parse_args([
-                "--development-no-guard",
-                "--workspace", str(ws),
-                "--host-dir", str(link_host),
-                "--vc-redist", str(vc_redist),
-            ])
-            self.assertEqual(args_cli_host.host_dir, link_host)
-            with self.assertRaises(SystemExit) as ctx2:
-                builder.resolve_openssl_runtime_sources(args_cli_host.host_dir)
-            self.assertIn("symlink/junction", str(ctx2.exception))
+                    # 2. CLI --host-dir override pointing to a link/junction is rejected in parse_args.
+                    with self.assertRaises(SystemExit) as ctx2:
+                        builder.parse_args([
+                            "--development-no-guard",
+                            "--workspace", str(ws),
+                            "--host-dir", str(link_host),
+                            "--vc-redist", str(vc_redist),
+                        ])
+                    self.assertIn("symlink/junction", str(ctx2.exception))
 
-            # 3. CLI --guard-host-lib-dir override pointing to a link must be rejected.
-            link_rel = root / "link_release"
-            self.assertTrue(make_dir_link(link_rel, other_host))
+                    # 3. CLI --guard-host-lib-dir link/junction (even dangling) is rejected before is_dir().
+                    link_rel = root / f"link_release_{kind}"
+                    self.assertTrue(make_link(link_rel, other_host, kind))
+                    with self.assertRaises(SystemExit) as ctx3:
+                        builder.parse_args([
+                            "--workspace", str(ws),
+                            "--guard-root-der", str(root_der),
+                            "--guard-host-lib-dir", str(link_rel),
+                            "--vc-redist", str(vc_redist),
+                        ])
+                    self.assertIn("symlink/junction", str(ctx3.exception))
+
+                    # Dangling --guard-host-lib-dir link must report symlink/junction, not "does not exist".
+                    dangling_rel = root / f"dangling_release_{kind}"
+                    self.assertTrue(make_link(dangling_rel, root / "nonexistent_target", kind))
+                    with self.assertRaises(SystemExit) as ctx_dang:
+                        builder.parse_args([
+                            "--workspace", str(ws),
+                            "--guard-root-der", str(root_der),
+                            "--guard-host-lib-dir", str(dangling_rel),
+                            "--vc-redist", str(vc_redist),
+                        ])
+                    self.assertIn("symlink/junction", str(ctx_dang.exception))
+
+                    # 4. Same-target deduplication boundary: link pointing directly to the other source dir
+                    # must STILL be rejected instead of skipped by same_primary.
+                    with self.assertRaises(SystemExit) as ctx4:
+                        builder.resolve_openssl_runtime_sources(link_host, release_dir=other_host)
+                    self.assertIn("symlink/junction", str(ctx4.exception))
+                    with self.assertRaises(SystemExit) as ctx5:
+                        builder.resolve_openssl_runtime_sources(other_host, release_dir=link_rel)
+                    self.assertIn("symlink/junction", str(ctx5.exception))
+
+                    os.rmdir(link_host)
+
+            # 5. Default sibling Release being a link/junction while KeelHost is a real dir -> rejected.
+            real_host = x64_dir / "KeelHost"
+            real_host.mkdir()
+            alt_ws = root / "ws_linked_rel"
+            alt_x64 = alt_ws / "hosts" / "KeelHost" / "bin" / "x64"
+            (alt_x64 / "KeelHost").mkdir(parents=True)
+            self.assertTrue(make_link(alt_x64 / "Release", rel_3010, "symlink"))
+            with self.assertRaises(SystemExit) as ctx_sib:
+                builder.parse_args([
+                    "--development-no-guard",
+                    "--workspace", str(alt_ws),
+                    "--vc-redist", str(vc_redist),
+                ])
+            self.assertIn("symlink/junction", str(ctx_sib.exception))
+
+    def test_link_and_junction_rejected_before_manifest_read_and_build_tools(self):
+        with tempfile.TemporaryDirectory(prefix="keelsetup-ssl-order-") as tmp:
+            root = Path(tmp).resolve()
+            args_template = ValidateGuardInputsTest()._make_valid_guard_workspace(root)
+            orig_host = args_template.host_dir
+            rel_dir = root / "hosts" / "KeelHost" / "bin" / "x64" / "Release"
+            _write_valid_openssl_pair(rel_dir, version=(3, 6, 1, 0))
+            other_host = root / "other" / "KeelHost"
+            _write_valid_openssl_pair(other_host, version=(3, 6, 1, 0))
+            other_mod = other_host / "modules" / "KeelBase"
+            other_mod.mkdir(parents=True)
+            (other_mod / "module.xml").write_text(
+                '<module name="KeelBase" version="3.0.1">'
+                '<library windows="kh_keelbase.dll" /><vmtype name="KeelBase" /></module>',
+                encoding="utf-8",
+            )
             root_der = root / "root.der"
             root_der.write_bytes(b"\x30\x00")
-            args_cli_rel = builder.parse_args([
-                "--workspace", str(ws),
-                "--guard-root-der", str(root_der),
-                "--guard-host-lib-dir", str(link_rel),
-                "--vc-redist", str(vc_redist),
-            ])
-            self.assertEqual(args_cli_rel.guard_host_lib_dir, link_rel)
-            with self.assertRaises(SystemExit) as ctx3:
-                builder.resolve_openssl_runtime_sources(other_host, release_dir=args_cli_rel.guard_host_lib_dir)
-            self.assertIn("symlink/junction", str(ctx3.exception))
+            orig_host.rmdir()
 
-            # 4. Same-target deduplication boundary: link pointing directly to the other source dir
-            # must STILL be rejected instead of skipped by same_primary.
-            with self.assertRaises(SystemExit) as ctx4:
-                builder.resolve_openssl_runtime_sources(link_host, release_dir=other_host)
-            self.assertIn("symlink/junction", str(ctx4.exception))
-            with self.assertRaises(SystemExit) as ctx5:
-                builder.resolve_openssl_runtime_sources(other_host, release_dir=link_rel)
-            self.assertIn("symlink/junction", str(ctx5.exception))
+            link_kinds = ("symlink", "junction") if os.name == "nt" else ("symlink",)
+            for kind in link_kinds:
+                with self.subTest(kind=kind):
+                    if orig_host.exists() or builder._is_link_or_junction(orig_host):
+                        os.rmdir(orig_host)
+                    if kind == "junction" and os.name == "nt":
+                        res = subprocess.run(
+                            ["cmd", "/c", "mklink", "/J", str(orig_host), str(other_host)],
+                            capture_output=True, encoding="utf-8", errors="replace",
+                        )
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                    else:
+                        os.symlink(other_host, orig_host, target_is_directory=True)
+
+                    direct_args = types.SimpleNamespace(
+                        workspace=root,
+                        host_dir=orig_host,
+                        module_dir=orig_host / "modules" / "KeelBase",
+                        keelsim_dir=orig_host / "modules" / "KeelSim",
+                        keeltrace_dir=orig_host / "modules" / "KeelTrace",
+                        kbase_bin=root / "kbase_bin",
+                        kbasecli=None,
+                        deck_dir=root / "deck",
+                        host_config=root / "keelhost.xml",
+                        opc_dir=root / "opc",
+                        python_dir=root / "py313",
+                        guard_root_der=root_der,
+                        guard_host_lib_dir=None,
+                        guard_lock_build=None,
+                        guard_vcpkg_root=args_template.guard_vcpkg_root,
+                        vc_redist=args_template.vc_redist,
+                        platform_toolset=None,
+                        version="3.26.11.12",
+                        stage_only=True,
+                        development_no_guard=False,
+                        output_dir=root / "out",
+                        guard_verify_dir=None,
+                    )
+
+                    # 1. validate_guard_inputs rejects linked host_dir before returning Release.
+                    with self.assertRaises(SystemExit) as ctx_vg:
+                        builder.validate_guard_inputs(direct_args)
+                    self.assertIn("symlink/junction", str(ctx_vg.exception))
+
+                    # 2. protect_keelbase rejects linked host_dir BEFORE reading module.xml or running node/MSBuild.
+                    with mock.patch.object(builder.ElementTree, "parse") as parse_mock, \
+                         mock.patch.object(builder.shutil, "which") as which_mock, \
+                         mock.patch.object(builder.subprocess, "run") as run_mock:
+                        with self.assertRaises(SystemExit) as ctx_prot:
+                            builder.protect_keelbase(direct_args, Path("MSBuild.exe"), root / "guard_work")
+                    self.assertIn("symlink/junction", str(ctx_prot.exception))
+                    self.assertEqual(parse_mock.call_count, 0)
+                    self.assertEqual(which_mock.call_count, 0)
+                    self.assertEqual(run_mock.call_count, 0)
+
+                    # 3. collect_components (dev mode) rejects linked host_dir before touching files.
+                    with self.assertRaises(SystemExit) as ctx_cc:
+                        builder.collect_components(direct_args)
+                    self.assertIn("symlink/junction", str(ctx_cc.exception))
+
+                    # 4. main() rejects linked host_dir BEFORE check_module_xml, msbuild, or protect_keelbase.
+                    with mock.patch.object(builder, "parse_args", return_value=direct_args), \
+                         mock.patch.object(builder, "check_module_xml") as xml_mock, \
+                         mock.patch.object(builder, "msbuild") as msbuild_mock, \
+                         mock.patch.object(builder, "protect_keelbase") as prot_mock, \
+                         mock.patch.object(builder, "collect_components") as cc_mock:
+                        with self.assertRaises(SystemExit) as ctx_main:
+                            builder.main()
+                    self.assertIn("symlink/junction", str(ctx_main.exception))
+                    self.assertEqual(xml_mock.call_count, 0)
+                    self.assertEqual(msbuild_mock.call_count, 0)
+                    self.assertEqual(prot_mock.call_count, 0)
+                    self.assertEqual(cc_mock.call_count, 0)
+
+                    # 5. Explicit linked --guard-host-lib-dir is ALSO rejected before manifest read & build tools.
+                    link_rel = root / f"linked_guard_rel_{kind}"
+                    if kind == "junction" and os.name == "nt":
+                        res2 = subprocess.run(
+                            ["cmd", "/c", "mklink", "/J", str(link_rel), str(rel_dir)],
+                            capture_output=True, encoding="utf-8", errors="replace",
+                        )
+                        self.assertEqual(res2.returncode, 0, res2.stderr)
+                    else:
+                        os.symlink(rel_dir, link_rel, target_is_directory=True)
+                    rel_args = types.SimpleNamespace(**vars(direct_args))
+                    rel_args.host_dir = other_host
+                    rel_args.module_dir = other_mod
+                    rel_args.guard_host_lib_dir = link_rel
+
+                    with mock.patch.object(builder.ElementTree, "parse") as parse_mock2, \
+                         mock.patch.object(builder.subprocess, "run") as run_mock2:
+                        with self.assertRaises(SystemExit) as ctx_rel:
+                            builder.protect_keelbase(rel_args, Path("MSBuild.exe"), root / "guard_work2")
+                    self.assertIn("symlink/junction", str(ctx_rel.exception))
+                    self.assertEqual(parse_mock2.call_count, 0)
+                    self.assertEqual(run_mock2.call_count, 0)
+
+                    with mock.patch.object(builder, "parse_args", return_value=rel_args), \
+                         mock.patch.object(builder, "check_module_xml") as xml_mock2, \
+                         mock.patch.object(builder, "msbuild") as msbuild_mock2:
+                        with self.assertRaises(SystemExit) as ctx_main2:
+                            builder.main()
+                    self.assertIn("symlink/junction", str(ctx_main2.exception))
+                    self.assertEqual(xml_mock2.call_count, 0)
+                    self.assertEqual(msbuild_mock2.call_count, 0)
+
+                    os.rmdir(orig_host)
 
 
 class OpenSslRuntimeGateTest(unittest.TestCase):
