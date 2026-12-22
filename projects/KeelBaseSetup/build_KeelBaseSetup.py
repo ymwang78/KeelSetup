@@ -25,6 +25,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -96,6 +97,8 @@ OPENSSL_DLLS = (
     "libcrypto-3-x64.dll",
     "libssl-3-x64.dll",
 )
+OPENSSL_X64_DLLS = frozenset(dll.lower() for dll in OPENSSL_DLLS)
+OPENSSL_STOCK_PYTHON_DLLS = frozenset({"libcrypto-3.dll", "libssl-3.dll"})
 MIN_OPENSSL_VERSION = (3, 5, 6)
 OPENSSL_ALLOWED_DATA_EXPORTS = frozenset()
 # Core OpenSSL 3.5.6+ function exports required by embedded Python 3.13 (_ssl.pyd / _hashlib.pyd)
@@ -116,10 +119,7 @@ OPENSSL_REQUIRED_EXPORTS = {
         "TLS_client_method",
     ),
 }
-WINPY313_OPENSSL_CONSUMER_PYDS = (
-    ("DLLs/_ssl.pyd", ("libcrypto-3-x64.dll", "libssl-3-x64.dll"), ("libcrypto-3.dll", "libssl-3.dll")),
-    ("DLLs/_hashlib.pyd", ("libcrypto-3-x64.dll",), ("libcrypto-3.dll",)),
-)
+WINPY313_CORE_OPENSSL_PYDS = frozenset({"dlls/_ssl.pyd", "dlls/_hashlib.pyd"})
 FORBIDDEN_LEGACY_SEGMENT_RE = re.compile(r"(?:py)?hostvm|hostctrl", re.I)
 FORBIDDEN_LEGACY_EXACT_SEGMENTS = frozenset({
     "install_python_env.bat",
@@ -1089,7 +1089,11 @@ def validate_guard_inputs(args):
     if not pack_script.is_file():
         raise SystemExit(f"Guard packaging script does not exist: {pack_script}")
 
-    host_libs = (args.guard_host_lib_dir or (args.host_dir.parent / "Release")).resolve()
+    host_libs = _abspath_no_deref(args.guard_host_lib_dir or (args.host_dir.parent / "Release"))
+    if _is_link_or_junction(host_libs):
+        raise SystemExit(
+            f"KeelHost Release library directory must not be a symlink/junction: {host_libs}"
+        )
     if not host_libs.is_dir():
         raise SystemExit(f"KeelHost Release library directory does not exist: {host_libs}")
     zce_lib = host_libs / "zce.lib"
@@ -1129,14 +1133,33 @@ def validate_guard_inputs(args):
     return project, pack_script, host_libs, lock_build, vcpkg_root, crt_dir
 
 
+def _abspath_no_deref(path):
+    """Normalize to an absolute Path without dereferencing symlinks or Windows junctions."""
+    return Path(os.path.abspath(os.fspath(path)))
+
+
+def _is_link_or_junction(path):
+    path = Path(path)
+    if path.is_symlink():
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def _is_regular_file(path):
     path = Path(path)
-    return not path.is_symlink() and path.is_file()
+    return not _is_link_or_junction(path) and path.is_file()
 
 
 def _resolve_regular_case_insensitive_file(directory, filename, context):
     directory = Path(directory)
-    if not directory.is_dir() or directory.is_symlink():
+    if _is_link_or_junction(directory) or not directory.is_dir():
         return None
     matches = [entry for entry in directory.iterdir() if entry.name.lower() == filename.lower()]
     if not matches:
@@ -1144,11 +1167,50 @@ def _resolve_regular_case_insensitive_file(directory, filename, context):
     if len(matches) > 1:
         raise SystemExit(f"{context}: multiple case-variant entries for {filename}: {[m.name for m in matches]}")
     entry = matches[0]
-    if entry.is_symlink():
-        raise SystemExit(f"{context}: symlink is not allowed for {entry}")
+    if _is_link_or_junction(entry):
+        raise SystemExit(f"{context}: symlink/junction is not allowed for {entry}")
     if not entry.is_file():
         raise SystemExit(f"{context}: expected regular file, got non-file entry {entry}")
     return entry
+
+
+def _walk_directory_fail_closed(root_dir, context):
+    """Walk root_dir without following links, rejecting symlinks/junctions and any scan error."""
+    root_dir = Path(root_dir)
+    try:
+        st = os.lstat(root_dir)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise SystemExit(f"{context}: failed to inspect directory {root_dir}: {exc}") from exc
+    if _is_link_or_junction(root_dir):
+        raise SystemExit(f"{context}: symlink/junction is not allowed for {root_dir}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"{context}: expected regular directory, got {root_dir}")
+
+    def _raise_walk_error(exc):
+        raise SystemExit(f"{context}: failed to scan directory {root_dir}: {exc}") from exc
+
+    entries = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(
+            root_dir, topdown=True, onerror=_raise_walk_error, followlinks=False
+        ):
+            base = Path(dirpath)
+            dirnames.sort()
+            for name in dirnames:
+                sub = base / name
+                if _is_link_or_junction(sub):
+                    raise SystemExit(f"{context}: symlink/junction is not allowed for {sub}")
+                entries.append(sub)
+            for name in sorted(filenames):
+                file_path = base / name
+                if _is_link_or_junction(file_path):
+                    raise SystemExit(f"{context}: symlink/junction is not allowed for {file_path}")
+                entries.append(file_path)
+    except OSError as exc:
+        raise SystemExit(f"{context}: failed to scan directory {root_dir}: {exc}") from exc
+    return entries
 
 
 def _sha256_file(path):
@@ -1168,21 +1230,36 @@ def _format_pe_version(version_tuple):
 def resolve_openssl_runtime_sources(host_dir, release_dir=None, fallback_dirs=()):
     """Resolve paired libcrypto-3-x64.dll and libssl-3-x64.dll from a single directory.
 
-    Prefers release_dir (default: <host_dir>/../Release) and host_dir. When both release_dir
-    and host_dir contain OpenSSL DLLs, verifies SHA-256 parity across both to reject stale
-    staging copies. Refuses symlinks, non-files, and partial single-DLL directories so paired
-    DLLs are never mixed across directories.
+    Prefers release_dir (default: <host_dir>/../Release) and host_dir. Checks both raw
+    un-dereferenced source directories for symlinks/junctions BEFORE deriving sibling
+    directories or deduplicating identical targets. When both release_dir and host_dir
+    contain OpenSSL DLLs, verifies SHA-256 parity across both to reject stale staging
+    copies. Refuses symlinks/junctions, non-files, and partial single-DLL directories so
+    paired DLLs are never mixed across directories.
     """
-    host_dir = Path(host_dir)
+    host_dir = _abspath_no_deref(host_dir)
+    if _is_link_or_junction(host_dir):
+        raise SystemExit(
+            f"KeelHost stage: symlink/junction is not allowed for OpenSSL lookup: {host_dir}"
+        )
     if release_dir is None:
         release_dir = host_dir.parent / "Release"
     else:
-        release_dir = Path(release_dir)
+        release_dir = _abspath_no_deref(release_dir)
+    if _is_link_or_junction(release_dir):
+        raise SystemExit(
+            f"KeelHost Release: symlink/junction is not allowed for OpenSSL lookup: {release_dir}"
+        )
 
     def inspect_dir(directory, label):
-        if directory is None or not directory.exists():
+        if directory is None:
             return None
-        if directory.is_symlink() or not directory.is_dir():
+        directory = _abspath_no_deref(directory)
+        if _is_link_or_junction(directory):
+            raise SystemExit(f"{label}: symlink/junction is not allowed for OpenSSL lookup: {directory}")
+        if not directory.exists():
+            return None
+        if not directory.is_dir():
             raise SystemExit(f"{label}: expected regular directory for OpenSSL lookup: {directory}")
         found = {}
         for dll in OPENSSL_DLLS:
@@ -1382,8 +1459,8 @@ def verify_openssl_dir_runtime(
        normal, delay-load, and ordinal imports) resolve cleanly against the packaged OpenSSL exports.
     """
     host_dir = Path(host_dir)
-    if host_dir.is_symlink() or not host_dir.is_dir():
-        raise SystemExit(f"{label}: OpenSSL target directory is missing or symlink: {host_dir}")
+    if _is_link_or_junction(host_dir) or not host_dir.is_dir():
+        raise SystemExit(f"{label}: OpenSSL target directory is missing or symlink/junction: {host_dir}")
 
     versions = {}
     openssl_meta = {}
@@ -1464,8 +1541,8 @@ def verify_openssl_dir_runtime(
         for entry in sorted(host_dir.iterdir(), key=lambda p: p.name.lower()):
             if entry.suffix.lower() not in (".exe", ".dll"):
                 continue
-            if entry.is_symlink():
-                raise ValueError(f"{label}/{entry.name} is a symlink (not allowed)")
+            if _is_link_or_junction(entry):
+                raise ValueError(f"{label}/{entry.name} is a symlink/junction (not allowed)")
             if not entry.is_file():
                 continue
             key = entry.name.lower()
@@ -1478,7 +1555,7 @@ def verify_openssl_dir_runtime(
 
         for consumer_label, path in sorted((consumer_files or {}).items()):
             path = Path(path)
-            if path.is_symlink() or not path.is_file():
+            if _is_link_or_junction(path) or not path.is_file():
                 raise ValueError(f"{consumer_label}: expected regular consumer binary: {path}")
             all_consumers[consumer_label] = _read_pe_metadata(path, with_import_symbols=True)
 
@@ -1551,7 +1628,12 @@ def verify_openssl_dir_runtime(
 
 def check_forbidden_module_openssl_members(members, context="KeelBaseServer.7z"):
     """Fail closed if any KeelHost module directory carries duplicate/stray libcrypto-3-x64.dll
-    or libssl-3-x64.dll outside the self-contained protected worker directory or WinPy313 DLLs."""
+    or libssl-3-x64.dll outside the two explicitly gated exceptions:
+      1. Host/modules/KeelBase/guarded/release/ (self-contained protected worker payload, must
+         match Host/ OpenSSL 4-part version >= 3.5.6);
+      2. Host/modules/WinPy313/python/DLLs/ (optional paired x64 OpenSSL carried by a WinPython
+         --python-dir, independently verified >= 3.5.6 with all WinPy313 PE consumers).
+    """
     allowed_paths = {
         f"{GUARD_PREFIX.lower()}{dll}" for dll in OPENSSL_DLLS
     } | {
@@ -1573,46 +1655,53 @@ def check_forbidden_module_openssl_members(members, context="KeelBaseServer.7z")
 
 
 def _collect_staged_winpy_openssl_consumers(stage_root):
-    """Inspect staged KeelSim Python 3.13 _ssl.pyd / _hashlib.pyd if present.
+    """Fail-closed scan of ALL regular EXE/DLL/PYD binaries under staged WinPy313/python/.
 
-    Note: Stock python.org CPython 3.13 (bundled by KeelSim) ships OpenSSL as libcrypto-3.dll /
-    libssl-3.dll (no '-x64' suffix), which does not share filenames with Host/libcrypto-3-x64.dll.
-    When _ssl.pyd / _hashlib.pyd link against libcrypto-3-x64.dll / libssl-3-x64.dll (WinPython
-    naming), their full PE import tables are returned for validation against Host/'s OpenSSL pair.
-    When they link against stock libcrypto-3.dll / libssl-3.dll, their imports are validated
-    directly against the sibling DLLs under Host/modules/WinPy313/python/DLLs/.
+    - Binaries importing libcrypto-3-x64.dll / libssl-3-x64.dll (WinPython naming) are collected
+      and returned for validation against Host/'s paired x64 OpenSSL (and against WinPy313/DLLs
+      when WinPython also bundles paired x64 OpenSSL there).
+    - Binaries importing stock python.org libcrypto-3.dll / libssl-3.dll (no '-x64' suffix) are
+      validated directly against sibling DLLs under Host/modules/WinPy313/python/DLLs/.
+    - Unrelated binaries (or non-OpenSSL-3-named libraries such as libcrypto-1_1-x64.dll or
+      delvewheel hash-mangled libraries) are ignored once parsed cleanly.
     """
     python_home = Path(stage_root) / "KeelSim" / "Host" / "modules" / "WinPy313" / "python"
-    if not python_home.exists():
+    entries = _walk_directory_fail_closed(python_home, context="KeelSim/WinPy313/python")
+    if not entries:
         return {}
+
     host_consumers = {}
     dlls_dir = python_home / "DLLs"
     stock_cache = {}
-    for rel_pyd, x64_targets, stock_targets in WINPY313_OPENSSL_CONSUMER_PYDS:
-        pyd_path = python_home / PureWindowsPath(rel_pyd)
-        if not pyd_path.exists() and not pyd_path.is_symlink():
+    for path in entries:
+        if path.suffix.lower() not in (".exe", ".dll", ".pyd"):
             continue
-        if pyd_path.is_symlink() or not pyd_path.is_file():
-            raise SystemExit(f"OpenSSL runtime gate failed: staged {pyd_path} is not a regular file")
+        if not path.is_file():
+            continue
+        rel = path.relative_to(python_home).as_posix()
+        label = f"KeelSim/WinPy313/python/{rel}"
         try:
-            meta = _read_pe_metadata(pyd_path, with_import_symbols=True)
+            meta = _read_pe_metadata(path, with_import_symbols=True)
         except ValueError as exc:
-            raise SystemExit(f"OpenSSL runtime gate failed: cannot parse {pyd_path}: {exc}") from exc
-        if meta["machine"] != PE_MACHINE_AMD64 or meta.get("magic") != PE_MAGIC_PE32_PLUS:
-            raise SystemExit(
-                f"OpenSSL runtime gate failed: {pyd_path} is not AMD64 PE32+"
-            )
+            raise SystemExit(f"OpenSSL runtime gate failed: cannot parse {path}: {exc}") from exc
+
         imported = {d.lower() for d in (meta.get("imports") or [])} | {
             d.lower() for d in (meta.get("delay_imports") or [])
         }
-        label = f"KeelSim/WinPy313/python/{rel_pyd}"
-        if any(t in imported for t in x64_targets):
+        uses_x64 = any(t in imported for t in OPENSSL_X64_DLLS)
+        uses_stock = any(t in imported for t in OPENSSL_STOCK_PYTHON_DLLS)
+        if uses_x64 or uses_stock or rel.lower() in WINPY313_CORE_OPENSSL_PYDS:
+            if meta["machine"] != PE_MACHINE_AMD64 or meta.get("magic") != PE_MAGIC_PE32_PLUS:
+                raise SystemExit(
+                    f"OpenSSL runtime gate failed: {path} is not AMD64 PE32+"
+                )
+        if uses_x64:
             host_consumers[label] = meta
-        if any(t in imported for t in stock_targets):
+        if uses_stock:
             imp_syms = meta.get("import_symbols") or {}
             imp_ords = meta.get("import_ordinals") or {}
             imp_errs = meta.get("import_symbol_errors") or {}
-            for stock_dll in stock_targets:
+            for stock_dll in sorted(OPENSSL_STOCK_PYTHON_DLLS):
                 if stock_dll not in imported:
                     continue
                 if stock_dll in imp_errs:
@@ -1657,13 +1746,12 @@ def verify_staged_openssl_runtime(components, stage_root=STAGE_ROOT):
     stage_root = Path(stage_root)
     for component in components:
         check_forbidden_module_openssl_members(component.files.keys(), context=component.archive)
-        # Also scan actual staged Host/modules/ trees on disk to catch any stray/hidden copies.
-        mod_root = stage_root / Path(component.archive).stem / "Host" / "modules"
-        if mod_root.is_dir():
-            disk_members = []
-            for path in mod_root.rglob("*"):
-                rel = path.relative_to(stage_root / Path(component.archive).stem).as_posix()
-                disk_members.append(rel)
+        # Also scan actual staged Host/modules/ trees on disk with fail-closed error handling.
+        comp_root = stage_root / Path(component.archive).stem
+        mod_root = comp_root / "Host" / "modules"
+        disk_entries = _walk_directory_fail_closed(mod_root, context=f"{component.archive} (staged disk)")
+        if disk_entries:
+            disk_members = [path.relative_to(comp_root).as_posix() for path in disk_entries]
             check_forbidden_module_openssl_members(disk_members, context=f"{component.archive} (staged disk)")
 
     host_dir = stage_root / "KeelBaseServer" / "Host"
@@ -1690,14 +1778,18 @@ def verify_staged_openssl_runtime(components, stage_root=STAGE_ROOT):
     )
 
     winpy_dlls_dir = stage_root / "KeelSim" / "Host" / "modules" / "WinPy313" / "python" / "DLLs"
-    if winpy_dlls_dir.is_dir() and not winpy_dlls_dir.is_symlink():
-        openssl_lower = {dll.lower() for dll in OPENSSL_DLLS}
-        if any(entry.name.lower() in openssl_lower for entry in winpy_dlls_dir.iterdir()):
-            verify_openssl_dir_runtime(
-                winpy_dlls_dir,
-                label="KeelSim/Host/modules/WinPy313/python/DLLs",
-                extra_consumers=winpy_consumers,
-            )
+    winpy_dlls_entries = _walk_directory_fail_closed(
+        winpy_dlls_dir, context="KeelSim/Host/modules/WinPy313/python/DLLs"
+    )
+    if any(
+        entry.parent == winpy_dlls_dir and entry.name.lower() in OPENSSL_X64_DLLS
+        for entry in winpy_dlls_entries
+    ):
+        verify_openssl_dir_runtime(
+            winpy_dlls_dir,
+            label="KeelSim/Host/modules/WinPy313/python/DLLs",
+            extra_consumers=winpy_consumers,
+        )
 
     guard_dir = stage_root / "KeelBaseServer" / PureWindowsPath(GUARD_PREFIX)
     if guard_dir.is_dir():
@@ -1972,7 +2064,11 @@ def collect_components(args, guarded_files=None):
               "(pass --kbasecli, or build kbasecli in kbase.sln, to add it)")
     # kh_keelsim.dll imports zlib1.dll (vcpkg, dynamic); the KeelSim module build puts it in
     # modules\KeelSim\ (KeelHostModuleFiles), and the import check below needs it there.
-    # OpenSSL DLLs (libcrypto-3-x64.dll / libssl-3-x64.dll) live solely in Host/ (and guarded/release/).
+    # OpenSSL x64 DLLs (libcrypto-3-x64.dll / libssl-3-x64.dll) live in Host/, with only two
+    # explicitly gated module exceptions: Host/modules/KeelBase/guarded/release/ (protected worker)
+    # and Host/modules/WinPy313/python/DLLs/ (optional paired WinPython x64 OpenSSL, verified
+    # independently in verify_staged_openssl_runtime()). Stock python.org KeelSim Python uses
+    # suffix-free libcrypto-3.dll / libssl-3.dll under Host/modules/WinPy313/python/DLLs/.
     sim = collect_module_files(args.keelsim_dir, "KeelSim", "keelsim_pyhost.exe", "zlib1.dll")
     sim.update(collect_python_files(args.python_dir))
     check_forbidden_module_openssl_members(sim.keys(), context="KeelSim.7z")
@@ -2293,11 +2389,14 @@ def parse_args(argv=None):
     def resolve_opt(path):
         return path.resolve() if path is not None else None
 
-    args.workspace = resolve_opt(args.workspace)
-    args.host_dir = resolve_opt(args.host_dir)
-    args.module_dir = resolve_opt(args.module_dir)
-    args.keelsim_dir = resolve_opt(args.keelsim_dir)
-    args.keeltrace_dir = resolve_opt(args.keeltrace_dir)
+    def abspath_opt(path):
+        return _abspath_no_deref(path) if path is not None else None
+
+    args.workspace = abspath_opt(args.workspace)
+    args.host_dir = abspath_opt(args.host_dir)
+    args.module_dir = abspath_opt(args.module_dir)
+    args.keelsim_dir = abspath_opt(args.keelsim_dir)
+    args.keeltrace_dir = abspath_opt(args.keeltrace_dir)
     args.python_dir = resolve_opt(args.python_dir)
     args.kbase_bin = resolve_opt(args.kbase_bin)
     args.kbasecli = resolve_opt(args.kbasecli)
@@ -2307,7 +2406,7 @@ def parse_args(argv=None):
     args.vc_redist = resolve_opt(args.vc_redist)
     args.output_dir = resolve_opt(args.output_dir)
     args.guard_root_der = resolve_opt(args.guard_root_der)
-    args.guard_host_lib_dir = resolve_opt(args.guard_host_lib_dir)
+    args.guard_host_lib_dir = abspath_opt(args.guard_host_lib_dir)
     args.guard_lock_build = resolve_opt(args.guard_lock_build)
     args.guard_vcpkg_root = resolve_opt(args.guard_vcpkg_root)
     if args.guard_verify_dir is None and os.environ.get("KEELBASE_PACKAGE_VERIFY_DIR"):
@@ -2335,10 +2434,10 @@ def parse_args(argv=None):
     if args.workspace is None and not all((args.host_dir, args.kbase_bin, args.opc_dir, args.deck_dir)):
         parser.error("cannot find the cxxproj workspace above this script; pass --workspace")
     ws = args.workspace
-    args.host_dir = (args.host_dir or ws / "hosts" / "KeelHost" / "bin" / "x64" / "KeelHost").resolve()
-    args.module_dir = (args.module_dir or args.host_dir / "modules" / "KeelBase").resolve()
-    args.keelsim_dir = (args.keelsim_dir or args.host_dir / "modules" / "KeelSim").resolve()
-    args.keeltrace_dir = (args.keeltrace_dir or args.host_dir / "modules" / "KeelTrace").resolve()
+    args.host_dir = _abspath_no_deref(args.host_dir or ws / "hosts" / "KeelHost" / "bin" / "x64" / "KeelHost")
+    args.module_dir = _abspath_no_deref(args.module_dir or args.host_dir / "modules" / "KeelBase")
+    args.keelsim_dir = _abspath_no_deref(args.keelsim_dir or args.host_dir / "modules" / "KeelSim")
+    args.keeltrace_dir = _abspath_no_deref(args.keeltrace_dir or args.host_dir / "modules" / "KeelTrace")
     args.kbase_bin = (args.kbase_bin or ws / "modules" / "KeelBase" / "bin" / "x64" / "Release").resolve()
     args.deck_dir = (args.deck_dir or ws / "apps" / "KeelDeck" / "dist" / "package" / "KeelBase").resolve()
     args.opc_dir = (args.opc_dir or ws / "apps" / "KeelDeck" / "bin" / "x64" / "Common" / "opc").resolve()

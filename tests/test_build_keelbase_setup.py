@@ -1137,6 +1137,86 @@ class OpenSslSourceResolutionTest(unittest.TestCase):
                         builder.resolve_openssl_runtime_sources(sym_dir, release_dir=sym_dir)
                 self.assertIn("symlink", str(ctx3.exception))
 
+    def test_parse_args_and_resolve_reject_default_keelhost_link_cli_overrides_and_same_target_links(self):
+        with tempfile.TemporaryDirectory(prefix="keelsetup-ssl-link-") as tmp:
+            root = Path(tmp).resolve()
+            ws = root / "ws"
+            x64_dir = ws / "hosts" / "KeelHost" / "bin" / "x64"
+            rel_3010 = x64_dir / "Release"
+            other_host = root / "other" / "KeelHost"
+            _write_valid_openssl_pair(rel_3010, version=(3, 0, 10, 0))
+            _write_valid_openssl_pair(other_host, version=(3, 6, 1, 0))
+            vc_redist = root / "vc_redist.x64.exe"
+            vc_redist.write_bytes(b"MZ")
+
+            link_host = x64_dir / "KeelHost"
+
+            def make_dir_link(link_path, target_path):
+                try:
+                    os.symlink(target_path, link_path, target_is_directory=True)
+                    return True
+                except OSError:
+                    if os.name == "nt":
+                        res = subprocess.run(
+                            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+                            capture_output=True, encoding="utf-8", errors="replace",
+                        )
+                        if res.returncode == 0:
+                            return True
+                    return False
+
+            created_real_link = make_dir_link(link_host, other_host)
+            self.assertTrue(created_real_link, "expected symlink or NTFS junction creation to succeed")
+
+            # 1. Default <ws>/hosts/KeelHost/bin/x64/KeelHost is a link to other/KeelHost (3.6.1.0),
+            # while sibling Release has 3.0.10.0. parse_args must NOT dereference args.host_dir.
+            args = builder.parse_args([
+                "--development-no-guard",
+                "--workspace", str(ws),
+                "--vc-redist", str(vc_redist),
+            ])
+            self.assertEqual(args.host_dir, link_host)
+            with self.assertRaises(SystemExit) as ctx:
+                builder.resolve_openssl_runtime_sources(args.host_dir)
+            self.assertIn("symlink/junction", str(ctx.exception))
+
+            # 2. CLI --host-dir override pointing to a link must be rejected before sibling derivation.
+            args_cli_host = builder.parse_args([
+                "--development-no-guard",
+                "--workspace", str(ws),
+                "--host-dir", str(link_host),
+                "--vc-redist", str(vc_redist),
+            ])
+            self.assertEqual(args_cli_host.host_dir, link_host)
+            with self.assertRaises(SystemExit) as ctx2:
+                builder.resolve_openssl_runtime_sources(args_cli_host.host_dir)
+            self.assertIn("symlink/junction", str(ctx2.exception))
+
+            # 3. CLI --guard-host-lib-dir override pointing to a link must be rejected.
+            link_rel = root / "link_release"
+            self.assertTrue(make_dir_link(link_rel, other_host))
+            root_der = root / "root.der"
+            root_der.write_bytes(b"\x30\x00")
+            args_cli_rel = builder.parse_args([
+                "--workspace", str(ws),
+                "--guard-root-der", str(root_der),
+                "--guard-host-lib-dir", str(link_rel),
+                "--vc-redist", str(vc_redist),
+            ])
+            self.assertEqual(args_cli_rel.guard_host_lib_dir, link_rel)
+            with self.assertRaises(SystemExit) as ctx3:
+                builder.resolve_openssl_runtime_sources(other_host, release_dir=args_cli_rel.guard_host_lib_dir)
+            self.assertIn("symlink/junction", str(ctx3.exception))
+
+            # 4. Same-target deduplication boundary: link pointing directly to the other source dir
+            # must STILL be rejected instead of skipped by same_primary.
+            with self.assertRaises(SystemExit) as ctx4:
+                builder.resolve_openssl_runtime_sources(link_host, release_dir=other_host)
+            self.assertIn("symlink/junction", str(ctx4.exception))
+            with self.assertRaises(SystemExit) as ctx5:
+                builder.resolve_openssl_runtime_sources(other_host, release_dir=link_rel)
+            self.assertIn("symlink/junction", str(ctx5.exception))
+
 
 class OpenSslRuntimeGateTest(unittest.TestCase):
     def test_paired_361_and_356_pass_with_normal_delay_ordinal_and_data_exports(self):
@@ -1565,6 +1645,181 @@ class OpenSslRuntimeGateTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 builder.collect_components(args)
             self.assertIn("mismatch", str(ctx.exception))
+
+    def test_staged_module_disk_scan_fails_closed_on_root_and_subdir_permission_error(self):
+        with tempfile.TemporaryDirectory(prefix="keelsetup-scan-perm-") as tmp:
+            root = Path(tmp)
+            stage_root = root / "stage"
+            host_dir = stage_root / "KeelBaseServer" / "Host"
+            _write_valid_openssl_pair(host_dir, version=(3, 6, 1, 0))
+            sim_mod_dir = stage_root / "KeelSim" / "Host" / "modules" / "KeelSim"
+            sim_mod_dir.mkdir(parents=True)
+            # Stray OpenSSL DLL hidden inside KeelSim module dir on disk.
+            (sim_mod_dir / "libcrypto-3-x64.dll").write_bytes((host_dir / "libcrypto-3-x64.dll").read_bytes())
+
+            comps = [
+                builder.Component(
+                    "KeelBaseServer.7z",
+                    160,
+                    {
+                        "Host/libcrypto-3-x64.dll": host_dir / "libcrypto-3-x64.dll",
+                        "Host/libssl-3-x64.dll": host_dir / "libssl-3-x64.dll",
+                    },
+                ),
+                builder.Component("KeelSim.7z", 162, {}),
+            ]
+
+            orig_scandir = os.scandir
+            sim_modules_root = stage_root / "KeelSim" / "Host" / "modules"
+
+            # Subdirectory scan PermissionError must fail closed, never report passed.
+            def deny_subdir(path="."):
+                if Path(path) == sim_mod_dir:
+                    raise PermissionError("access denied on subdir")
+                return orig_scandir(path)
+
+            with mock.patch.object(os, "scandir", side_effect=deny_subdir):
+                with self.assertRaises(SystemExit) as ctx_sub:
+                    builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+            self.assertIn("failed to scan directory", str(ctx_sub.exception))
+
+            # Root modules directory scan PermissionError must also fail closed.
+            def deny_root(path="."):
+                if Path(path) == sim_modules_root:
+                    raise PermissionError("access denied on root")
+                return orig_scandir(path)
+
+            with mock.patch.object(os, "scandir", side_effect=deny_root):
+                with self.assertRaises(SystemExit) as ctx_root:
+                    builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+            self.assertIn("failed to scan directory", str(ctx_root.exception))
+
+            # Root lstat PermissionError must fail closed (distinct from FileNotFoundError).
+            orig_lstat = os.lstat
+
+            def deny_lstat(path, *a, **kw):
+                if Path(path) == sim_modules_root:
+                    raise PermissionError("lstat denied")
+                return orig_lstat(path, *a, **kw)
+
+            with mock.patch.object(os, "lstat", side_effect=deny_lstat):
+                with self.assertRaises(SystemExit) as ctx_lstat:
+                    builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+            self.assertIn("failed to inspect directory", str(ctx_lstat.exception))
+
+            # Once readable, stray DLL is caught by the duplicate-module check.
+            with self.assertRaises(SystemExit) as ctx_dup:
+                builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+            self.assertIn("duplicate or stray OpenSSL DLL", str(ctx_dup.exception))
+
+    def test_winpy313_scans_all_pe_consumers_including_extra_dll_and_ignores_non_openssl3(self):
+        with tempfile.TemporaryDirectory(prefix="keelsetup-winpy-extra-") as tmp:
+            root = Path(tmp)
+            stage_root = root / "stage"
+            host_dir = stage_root / "KeelBaseServer" / "Host"
+            _write_valid_openssl_pair(host_dir, version=(3, 6, 1, 0))
+            dlls_dir = stage_root / "KeelSim" / "Host" / "modules" / "WinPy313" / "python" / "DLLs"
+            dlls_dir.mkdir(parents=True)
+            extra_dll = dlls_dir / "extra.dll"
+            extra_dll.write_bytes(
+                build_rich_pe(normal_import_map={"libcrypto-3-x64.dll": ["MISSING_FUNCTION"]})
+            )
+            comps = [
+                builder.Component(
+                    "KeelBaseServer.7z",
+                    160,
+                    {
+                        "Host/libcrypto-3-x64.dll": host_dir / "libcrypto-3-x64.dll",
+                        "Host/libssl-3-x64.dll": host_dir / "libssl-3-x64.dll",
+                    },
+                ),
+                builder.Component(
+                    "KeelSim.7z",
+                    162,
+                    {"Host/modules/WinPy313/python/DLLs/extra.dll": extra_dll},
+                ),
+            ]
+
+            # Arbitrary extra.dll importing missing symbol from libcrypto-3-x64.dll MUST be rejected.
+            with self.assertRaises(SystemExit) as ctx:
+                builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+            self.assertIn("MISSING_FUNCTION", str(ctx.exception))
+
+            # Valid x64 import + unrelated non-OpenSSL-3 library names (1.1 / delvewheel hash) pass.
+            extra_dll.write_bytes(
+                build_rich_pe(normal_import_map={"libcrypto-3-x64.dll": ["EVP_MD_CTX_get_size_ex"]})
+            )
+            (dlls_dir / "thirdparty_v11.dll").write_bytes(
+                build_rich_pe(
+                    normal_import_map={
+                        "libcrypto-1_1-x64.dll": ["EVP_sha256"],
+                        "libcrypto-3-x64-deadbeef.dll": ["EVP_sha256"],
+                    }
+                )
+            )
+            builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+
+            # Arbitrary extra_stock.dll importing missing symbol from stock libcrypto-3.dll MUST be rejected.
+            (dlls_dir / "libcrypto-3.dll").write_bytes(
+                build_rich_pe(version=(3, 5, 6, 0), exports=["EVP_MD_CTX_get_size_ex"])
+            )
+            (dlls_dir / "extra_stock.dll").write_bytes(
+                build_rich_pe(normal_import_map={"libcrypto-3.dll": ["MISSING_STOCK_FUNC"]})
+            )
+            with self.assertRaises(SystemExit) as ctx_stock:
+                builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+            self.assertIn("MISSING_STOCK_FUNC", str(ctx_stock.exception))
+
+    def test_winpy313_dlls_local_paired_x64_openssl_passes_361_and_rejects_3010_or_partial(self):
+        with tempfile.TemporaryDirectory(prefix="keelsetup-winpy-x64-") as tmp:
+            root = Path(tmp)
+            stage_root = root / "stage"
+            host_dir = stage_root / "KeelBaseServer" / "Host"
+            dlls_dir = stage_root / "KeelSim" / "Host" / "modules" / "WinPy313" / "python" / "DLLs"
+            _write_valid_openssl_pair(host_dir, version=(3, 6, 1, 0))
+            _write_valid_openssl_pair(dlls_dir, version=(3, 6, 1, 0))
+            (dlls_dir / "_ssl.pyd").write_bytes(
+                build_rich_pe(
+                    normal_import_map={
+                        "libcrypto-3-x64.dll": ["EVP_MD_CTX_get_size_ex"],
+                        "libssl-3-x64.dll": ["SSL_SESSION_get_time_ex"],
+                    }
+                )
+            )
+            comps = [
+                builder.Component(
+                    "KeelBaseServer.7z",
+                    160,
+                    {
+                        "Host/libcrypto-3-x64.dll": host_dir / "libcrypto-3-x64.dll",
+                        "Host/libssl-3-x64.dll": host_dir / "libssl-3-x64.dll",
+                    },
+                ),
+                builder.Component(
+                    "KeelSim.7z",
+                    162,
+                    {
+                        "Host/modules/WinPy313/python/DLLs/libcrypto-3-x64.dll": dlls_dir / "libcrypto-3-x64.dll",
+                        "Host/modules/WinPy313/python/DLLs/libssl-3-x64.dll": dlls_dir / "libssl-3-x64.dll",
+                        "Host/modules/WinPy313/python/DLLs/_ssl.pyd": dlls_dir / "_ssl.pyd",
+                    },
+                ),
+            ]
+            # Paired valid 3.6.1.0 in BOTH Host/ and WinPy313/python/DLLs/ passes manifest + staged gate.
+            builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+
+            # Stale 3.0.10.0 inside WinPy313/python/DLLs/ while Host/ is 3.6.1.0 -> rejected.
+            _write_valid_openssl_pair(dlls_dir, version=(3, 0, 10, 0))
+            with self.assertRaises(SystemExit) as ctx_old:
+                builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+            self.assertIn("below minimum 3.5.6", str(ctx_old.exception))
+
+            # Single-sided x64 DLL inside WinPy313/python/DLLs/ (missing libssl-3-x64.dll) -> rejected.
+            _write_valid_openssl_pair(dlls_dir, version=(3, 6, 1, 0))
+            (dlls_dir / "libssl-3-x64.dll").unlink()
+            with self.assertRaises(SystemExit) as ctx_partial:
+                builder.verify_staged_openssl_runtime(comps, stage_root=stage_root)
+            self.assertIn("missing required OpenSSL runtime DLL", str(ctx_partial.exception))
 
 
 if __name__ == "__main__":
