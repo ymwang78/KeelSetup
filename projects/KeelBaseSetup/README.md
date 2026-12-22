@@ -120,9 +120,11 @@ UnInstall.exe /s                                               静默卸载
 
 ## 构建
 
-前提：KeelHost（`hosts/KeelHost/KeelHost.sln`，x64 Release，输出 `bin\x64\KeelHost\`，含
+前提：KeelHost（`hosts/KeelHost/KeelHost.sln`，x64 Release，输出 `bin\x64\KeelHost\` 及 `bin\x64\Release\`，含
 KeelBase、KeelSim、KeelTrace 模块）和 KeelBase 工具（`modules/KeelBase/kbase.sln`，x64 Release）已编好。
 KeelTrace 应使用支持 `kbase_client.dll` 的版本。打包机需要 Visual Studio、7-Zip 和 Windows x64 Python 3.13。
+
+> **OpenSSL 运行库同源成对门禁**：`build_KeelBaseSetup.py` 会从 `hosts\KeelHost\bin\x64\Release` / `bin\x64\KeelHost` 同一目录成对提取 `libcrypto-3-x64.dll` 与 `libssl-3-x64.dll`（双源均存在时强制 SHA-256 一致，拒绝符号链接、跨源拼凑与旧 3.0.x 残留），并在校验阶段强制检查两者为 AMD64 PE32+、四段文件版本严格相等且 `>= 3.5.6`、导出表与同目录转发链有效且满足宿主与模块全部 PE 消费者导入；严禁在 `Host\modules\*` 中重复分发 `libcrypto-3-x64.dll` / `libssl-3-x64.dll`（仅受保护工作进程私有目录 `Host\modules\KeelBase\guarded\release\` 例外且同样受该门禁约束）。注：`KeelSim` 随包的标准 python.org Python 3.13 使用无 `-x64` 后缀的 `libcrypto-3.dll` / `libssl-3.dll`，与 `Host\` 的 `libcrypto-3-x64.dll` / `libssl-3-x64.dll` 文件名隔离，门禁会对两种命名形态分别完成导入符号校验。
 
 按 `modules/KeelTrend/README.md` 构建 KeelTrend 的 Windows x64 Release 插件，使用随包的 KeelDeck
 SDK、`keeldeck_core.lib` 和相同的 Qt 版本。将 `KeelTrendPlugin.dll` 复制到
