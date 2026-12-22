@@ -3675,6 +3675,7 @@ local function HostModuleScopeSnapshot(svcName, scope)
         name = svcName,
         exists = scope.exists,
         imagePath = scope.imagePath,
+        imageKind = scope.imageKind,
         exe = scope.exists and ImagePathExecutable(scope.imagePath) or nil,
         unsettled = #errors > 0 or (site ~= nil and site:sub(1, 6) == "error "),
         states = "ImagePath " .. text(scope.imageState) .. ", service Environment " .. text(scope.serviceEnvState)
@@ -3684,6 +3685,16 @@ local function HostModuleScopeSnapshot(svcName, scope)
                             text(scope.systemEnvState), text(scope.serviceEnvValue), text(scope.systemEnvValue),
                             table.concat(errors, "\1"), text(site)}, "\0"),
     }
+end
+
+-- The host service `svcName` as a module scan reads it now (ReadHostServiceModuleScope, nothing
+-- recorded), with the keelhost.xml of `keelhostDir` when given: HostModuleScopeSnapshot.
+local function ReadHostModuleScopeNow(svcName, keelhostDir)
+    local scope = ReadHostServiceModuleScope(svcName, function() end)
+    if keelhostDir then
+        scope.siteConfigState = SiteConfigState(installx.FileReadText(keelhostDir .. "\\keelhost.xml"))
+    end
+    return HostModuleScopeSnapshot(svcName, scope)
 end
 
 -- KEELHOST_MODULE_PATH as the daemon reads it in loadModuleRegistry(): the environment it was
@@ -4025,19 +4036,46 @@ end
 -- The --module-dir arguments of the host service the last scan relied on ({name, args, imagePath,
 -- imageKind}: imagePath is the ImagePath they were read from, nil when the service was not
 -- registered), so that PostSetup gives the service exactly these when it points it at
--- KeelHost.exe, and nothing when the ImagePath changed since; nil when the scan could not read them.
+-- KeelHost.exe, and nothing when the ImagePath changed since; nil when the scan could not read them,
+-- and when the service ran an executable PostSetup may not configure (VerifiedHostExecutable).
 local _hostServiceModuleScope = nil
 -- What the host service was started with when the last module scan read it
 -- (HostModuleScopeSnapshot), whether or not the scan could settle it: ConfirmHostModuleScan
 -- compares it with the service before PostSetup starts the service. nil when no scan read it.
 local _hostModuleScanSnapshot = nil
--- The registration of the host service a module scan of this run found last ({name, readable,
--- imagePath, imageKind}; readable false when its ImagePath could not be read or parsed; imageKind
--- the registry type the ImagePath was stored as): a service registered again because that one went
--- inherits its --module-dir arguments, with the meaning that type gave them. Unlike
--- _hostServiceModuleScope it is kept when a later scan finds the service no longer registered. nil
--- when no scan of this run found it registered.
+-- The registration of the host service a module scan of this run found last ({name, verified,
+-- readable, imagePath, imageKind}; readable false when its ImagePath could not be read or parsed;
+-- imageKind the registry type the ImagePath was stored as): a service registered again because that
+-- one went inherits its --module-dir arguments, with the meaning that type gave them. Only those of
+-- an executable PostSetup may configure (VerifiedHostExecutable, `verified`) are kept: of any other
+-- one, and of one that cannot be read, nothing but the executable (`exe`) is kept, and nothing is
+-- inherited. Unlike _hostServiceModuleScope it is kept when a later scan finds the service no
+-- longer registered. nil when no scan of this run found it registered.
 local _hostInheritedModuleScope = nil
+-- What ConfirmHostModuleScan last accepted the host service as ({name, exists, exe, imagePath,
+-- imageKind, key, keelhostDir}: HostModuleScopeSnapshot as read then; exe the executable verified
+-- before anything was read again, nil when not registered): PostSetup reads the service once more
+-- after every confirmation and goes only by a registration that reads exactly so. nil until a
+-- confirmation accepts the service, and when there was no scan to confirm.
+local _hostConfirmedRegistration = nil
+
+-- `exe`, the executable of the host service `svcName` found registered, when PostSetup may
+-- configure and start the service running it: KeelHost.exe, or the legacy HostVM.exe of the legacy
+-- HostVM service, and the executable StopSelectedComponents paused the service running, when it
+-- paused it. nil otherwise, also for no executable (an ImagePath that cannot be read).
+local function VerifiedHostExecutable(svcName, exe, keelhostExe)
+    local legacy = tostring(svcName):lower() == LEGACY_HOSTVM_SERVICE:lower()
+                   and SamePath(exe, _dirCompany .. "\\HostVM\\HostVM.exe")
+    if not legacy and not SamePath(exe, keelhostExe) then
+        return nil
+    end
+    for _, entry in ipairs(_pausedServices) do
+        if tostring(entry.name):lower() == tostring(svcName):lower() and not SamePath(entry.exe, exe) then
+            return nil
+        end
+    end
+    return exe
+end
 
 -- Scans installed KeelHost modules the way the KeelHost.exe this setup installs would see them when
 -- the service control manager starts the host service: hostvm/hostvm_service.cpp
@@ -4066,6 +4104,10 @@ local _hostInheritedModuleScope = nil
 -- service whose ImagePath runs another one, or cannot be read, is not that service: the scan stops
 -- there with status "identity_conflict" (details.imagePath: the ImagePath read), and nothing it read
 -- is kept: what the last scan read stays what PostSetup compares with and writes from.
+-- Whatever the scan is for, the --module-dir arguments it reads are kept for PostSetup to write
+-- (_hostServiceModuleScope, _hostInheritedModuleScope) only when the service runs an executable
+-- PostSetup may configure (VerifiedHostExecutable): those of any other one never reach a command
+-- line this setup writes, also once its registration is gone.
 function CollectInstalledHostVmTypes(keelhostDir, expectExe)
     local scanErrors, recorded = {}, {}
     local details = {blocked = {}, incompatible = {}}
@@ -4155,14 +4197,20 @@ function CollectInstalledHostVmTypes(keelhostDir, expectExe)
     scope.siteConfigState = SiteConfigState(siteXml, readErr)
     _hostModuleScanSnapshot = HostModuleScopeSnapshot(svcName, scope)
     _hostModuleScanSnapshot.keelhostDir = keelhostDir
+    local verifiedExe = scope.exists
+                        and VerifiedHostExecutable(svcName, ImagePathExecutable(scope.imagePath), keelhostDir .. "\\KeelHost.exe")
+                        or nil
     _hostServiceModuleScope = nil
-    if scope.readable then
+    if scope.readable and verifiedExe then
         _hostServiceModuleScope = {name = svcName, args = scope.moduleArgs, imagePath = scope.imagePath,
                                    imageKind = scope.imageKind}
     end
-    if scope.exists then
-        _hostInheritedModuleScope = {name = svcName, readable = scope.readable, imagePath = scope.imagePath,
-                                     imageKind = scope.imageKind}
+    if scope.exists and verifiedExe then
+        _hostInheritedModuleScope = {name = svcName, verified = true, readable = scope.readable,
+                                     imagePath = scope.imagePath, imageKind = scope.imageKind}
+    elseif scope.exists then
+        _hostInheritedModuleScope = {name = svcName, verified = false, readable = scope.readable,
+                                     exe = ImagePathExecutable(scope.imagePath)}
     end
 
     local function evaluate(baseEnv)
@@ -4766,24 +4814,6 @@ function ReconcileHostFragments(expectExe)
     return true
 end
 
--- `exe`, the executable of the host service `svcName` found registered, when PostSetup may
--- configure and start the service running it: KeelHost.exe, or the legacy HostVM.exe of the legacy
--- HostVM service, and the executable StopSelectedComponents paused the service running, when it
--- paused it. nil otherwise.
-local function VerifiedHostExecutable(svcName, exe, keelhostExe)
-    local legacy = tostring(svcName):lower() == LEGACY_HOSTVM_SERVICE:lower()
-                   and SamePath(exe, _dirCompany .. "\\HostVM\\HostVM.exe")
-    if not legacy and not SamePath(exe, keelhostExe) then
-        return nil
-    end
-    for _, entry in ipairs(_pausedServices) do
-        if tostring(entry.name):lower() == tostring(svcName):lower() and not SamePath(entry.exe, exe) then
-            return nil
-        end
-    end
-    return exe
-end
-
 -- The module scan of InstallHostFragments read what the host service `svcName` is started with
 -- (_hostModuleScanSnapshot), and the fragments it kept or disabled follow from that. PostSetup reads
 -- it again before it configures and starts the service, whether the service runs the legacy
@@ -4798,8 +4828,9 @@ end
 --     page follows;
 --   * another executable: refused, the service is not the one scanned (nor is it started: the
 --     restore refuses it as changed, RestorePausedServices);
---   * a registration gone since the scan: what the service will be started with is known only
---     once PostSetup has registered it again (with the --module-dir arguments of the one that went,
+--   * a registration gone since the scan, one the scan read running an executable PostSetup may
+--     configure: what the service will be started with is known only once PostSetup has
+--     registered it again (with the --module-dir arguments of the one that went,
 --     _hostInheritedModuleScope). Nothing is settled before: PostSetup calls this again with
 --     `registeredHere` once it has, and the service is compared, and the fragments follow, as
 --     above, before it starts.
@@ -4813,7 +4844,11 @@ end
 -- scan repeated here (ReconcileHostFragments). A service that runs another executable, or whose
 -- ImagePath cannot be read, is not this setup's to configure or start: it is left as found at once
 -- (HoldSelectedService: the restore does not start it either), nothing read of it is kept, and
--- setup fails.
+-- setup fails. So is one the scan read running no executable it may configure (or none that can be
+-- read, then or now): refused before anything is read again, whatever it is by now, also when its
+-- registration is gone: nothing the scan read of it is carried over to one registered again.
+-- What it accepts the service as is kept (_hostConfirmedRegistration: the executable verified first,
+-- and everything read then), for PostSetup to read the service once more against it.
 -- `registeredHere`: PostSetup has just registered the service (`service install`, then its
 -- --module-dir arguments) and read its command line back. It must still be registered and run
 -- keelhostExe; whatever else differs from the last scan (its ImagePath, its Environment, the system
@@ -4822,6 +4857,7 @@ end
 -- Returns true, nil and whether the service was registered as read last (nil without a scan), or
 -- false, the message and, when the service was left as found, true.
 function ConfirmHostModuleScan(svcName, keelhostExe, registeredHere)
+    _hostConfirmedRegistration = nil
     local snapshot = _hostModuleScanSnapshot
     if snapshot == nil then
         return true
@@ -4832,12 +4868,30 @@ function ConfirmHostModuleScan(svcName, keelhostExe, registeredHere)
         allowedExe = VerifiedHostExecutable(svcName, snapshot.exe or ServiceExecutable(svcName), keelhostExe)
     end
     local function leftAsFound(image)
+        local shown = image or "(ImagePath unreadable)"
         local msg = allowedExe == nil
-            and string.format(_strResource.SERVICE_IDENTITY_CHANGED, svcName, tostring(ImagePathExecutable(image) or image))
-            or string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName, scannedText, tostring(image))
+            and string.format(_strResource.SERVICE_IDENTITY_CHANGED, svcName, tostring(ImagePathExecutable(image) or shown))
+            or string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName, scannedText, shown)
         installx.LogPrint("ERROR: " .. msg)
         HoldSelectedService(svcName, msg)
         return false, msg, nil, true
+    end
+    -- The service accepted as `now`: kept for PostSetup, which reads it once more against it.
+    local function accepted(now)
+        _hostConfirmedRegistration = {name = svcName, exists = now.exists, exe = now.exists and allowedExe or nil,
+                                      imagePath = now.imagePath, imageKind = now.imageKind, key = now.key,
+                                      keelhostDir = snapshot.keelhostDir}
+        return true, nil, now.exists
+    end
+    if allowedExe == nil then
+        -- The scan read no executable this setup may configure (nor can one be read now): not the
+        -- service scanned for this setup, whatever it is now, also when it is gone.
+        local image = snapshot.imagePath
+        if image == nil then
+            image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\" .. svcName,
+                                         "ImagePath")
+        end
+        return leftAsFound(image)
     end
     local rescanned = false
     for _ = 1, 3 do
@@ -4845,11 +4899,7 @@ function ConfirmHostModuleScan(svcName, keelhostExe, registeredHere)
         if snapshot == nil then
             return true
         end
-        local scope = ReadHostServiceModuleScope(svcName, function() end)
-        if snapshot.keelhostDir then
-            scope.siteConfigState = SiteConfigState(installx.FileReadText(snapshot.keelhostDir .. "\\keelhost.xml"))
-        end
-        local now = HostModuleScopeSnapshot(svcName, scope)
+        local now = ReadHostModuleScopeNow(svcName, snapshot.keelhostDir)
         if not now.exists and (registeredHere or snapshot.exists) then
             if registeredHere then
                 local msg = string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName, keelhostExe, "(not registered)")
@@ -4858,14 +4908,14 @@ function ConfirmHostModuleScan(svcName, keelhostExe, registeredHere)
             end
             installx.LogPrint("WARNING: service " .. svcName .. " is no longer registered (" .. snapshot.states
                               .. " -> " .. now.states .. "): compared with the module scan once registered again")
-            return true, nil, false
+            return accepted(now)
         end
-        if now.exists and (allowedExe == nil or not SamePath(now.exe, allowedExe)) then
+        if now.exists and not SamePath(now.exe, allowedExe) then
             return leftAsFound(now.imagePath)
         end
         local same = now.key == snapshot.key
         if same and (rescanned or not now.unsettled) then
-            return true, nil, now.exists
+            return accepted(now)
         end
         if not same then
             installx.LogPrint("WARNING: service " .. svcName .. " is started with other module search arguments than"
@@ -5541,6 +5591,7 @@ local function RunPostSetupBody()
     _hostServiceModuleScope = nil
     _hostModuleScanSnapshot = nil
     _hostInheritedModuleScope = nil
+    _hostConfirmedRegistration = nil
     _hostFragmentRound = nil
 
     local keelhost = ComponentSelected("TaijiMPC.KeelHost")
@@ -5772,43 +5823,108 @@ local function RunPostSetupBody()
             RestoreImagePath(original, parts)
             return FailServices(table.concat(parts, _strResource.HINT_SEP))
         end
+        local function IdentityChanged(image)
+            return string.format(_strResource.SERVICE_IDENTITY_CHANGED, svcName,
+                                 tostring(ImagePathExecutable(image) or image or "(ImagePath unreadable)"))
+        end
         if ServiceExists(svcName) and not ServiceBelongsToInstallRoot(svcName) then
             return FailServices(string.format(_strResource.SERVICE_TAKEN, svcName, tostring(ServiceExecutable(svcName))))
+        end
+        -- The host service as it is registered now: as a module scan reads it when the scan was
+        -- confirmed (`confirmed` has its key, HostModuleScopeSnapshot), otherwise its ImagePath
+        -- and the type it is stored as.
+        local function ReadRegistration(confirmed)
+            if confirmed and confirmed.key then
+                return ReadHostModuleScopeNow(svcName, confirmed.keelhostDir)
+            end
+            local exists, image, kind = ServiceExists(svcName), ReadImagePath(), nil
+            if exists and installx.RegQueryValue then
+                local status, value, info = ReadMachineRegistry(svcKey, "ImagePath")
+                if status == "ok" and value == image then kind = info end
+            end
+            return {name = svcName, exists = exists, imagePath = image, imageKind = kind,
+                    exe = exists and ImagePathExecutable(image) or nil}
         end
         -- The module scan of InstallHostFragments decided which fragments stay active from the
         -- --module-dir arguments and the environment this service is started with. They are read
         -- again now, whichever executable the service runs: changed since, the fragments follow
         -- (ConfirmHostModuleScan), and the service keeps exactly the arguments scanned.
-        local scanConfirmed, scanErr, registeredAtScan, scanLeftAsFound = ConfirmHostModuleScan(svcName, keelhostExe)
-        if not scanConfirmed then
-            if scanLeftAsFound then
-                return FailLeftAsFound(scanErr)
+        -- PostSetup goes by what the confirmation accepted (_hostConfirmedRegistration: the
+        -- executable it verified before reading anything, and everything it read then), never by
+        -- a read made since that finds something else, whether or not the --module-dir arguments
+        -- could be parsed. As the confirmation returns, the service is read once more:
+        --   * as accepted: PostSetup goes on from that read;
+        --   * another executable, or none that can be read (KeelHost.exe or the legacy HostVM.exe
+        --     included, when it is not the one accepted), or registered when the confirmation found
+        --     it not registered: not the service scanned, left as found (FailLeftAsFound);
+        --   * the same executable with another ImagePath, Environment, system environment or
+        --     keelhost.xml, or gone: confirmed again (the modules are scanned again and the
+        --     fragments follow, or the registration is taken as gone), and read once more, as
+        --     above. Still changing after the third confirmation, setup fails.
+        -- With no scan to confirm, the read as the confirmation returns is what PostSetup goes by.
+        -- `registeredHere` as for ConfirmHostModuleScan. Returns the registration read, or false
+        -- after FailServices.
+        local function ConfirmRegistration(registeredHere)
+            for _ = 1, 3 do
+                local confirmedOk, confirmErr, _, leftAsFound = ConfirmHostModuleScan(svcName, keelhostExe, registeredHere)
+                if not confirmedOk then
+                    if leftAsFound or registeredHere then
+                        return FailLeftAsFound(confirmErr)
+                    end
+                    return FailServices(confirmErr)
+                end
+                local confirmed = _hostConfirmedRegistration
+                if confirmed and tostring(confirmed.name):lower() ~= svcName:lower() then confirmed = nil end
+                local current = ReadRegistration(confirmed)
+                confirmed = confirmed or current
+                local shown = current.exists and (current.imagePath or "(ImagePath unreadable)") or "(not registered)"
+                if not confirmed.exists then
+                    if current.exists then
+                        -- Registered by someone else as the scan was confirmed: not the service
+                        -- scanned, and not this setup's to configure or start.
+                        return FailLeftAsFound(string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName,
+                                                             "(not registered)", shown))
+                    end
+                    return current
+                end
+                if current.exists and not SamePath(current.exe, confirmed.exe) then
+                    return FailLeftAsFound(string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName,
+                                                         tostring(confirmed.imagePath), shown))
+                end
+                if current.exists and current.key == confirmed.key and current.imagePath == confirmed.imagePath then
+                    return current
+                end
+                installx.LogPrint("WARNING: service " .. svcName .. " changed as the module scan was confirmed (ImagePath "
+                                  .. tostring(confirmed.imagePath) .. " -> " .. shown .. "); confirming it again")
             end
-            return FailServices(scanErr)
+            local msg = string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName,
+                                      "its registration kept changing while setup confirmed the module scan")
+            installx.LogPrint("ERROR: " .. msg)
+            return FailServices(msg)
         end
-        if registeredAtScan == false and ServiceExists(svcName) then
-            -- Not registered as the scan was confirmed, registered by someone else since: not the
-            -- service scanned, and not this setup's to configure or start.
-            return FailLeftAsFound(string.format(_strResource.SERVICE_CHANGED_SINCE_SCAN, svcName, "(not registered)",
-                                                 tostring(ReadImagePath())))
+        local registration = ConfirmRegistration(false)
+        if not registration then
+            return false
         end
         local scanned = _hostServiceModuleScope
         if scanned and scanned.name:lower() ~= svcName:lower() then scanned = nil end
         -- {binPath, original} when an existing service is switched here from the legacy HostVM.exe:
         -- the command line written and the ImagePath it replaced.
         local switched = nil
-        if ServiceExists(svcName) then
-            local regExe = ServiceExecutable(svcName)
+        if registration.exists then
+            -- Started as it is when it runs KeelHost.exe; switched here when it runs the legacy
+            -- HostVM.exe of the legacy HostVM service, as paused; anything else (any other
+            -- executable, also in the same directory) is not this setup's to switch or start, and is
+            -- left as found. A command line whose --module-dir arguments cannot be parsed is not
+            -- switched either: nothing is written that would drop them.
+            local regExe = VerifiedHostExecutable(svcName, registration.exe, keelhostExe)
+            if regExe == nil then
+                return FailLeftAsFound(IdentityChanged(registration.imagePath))
+            end
             if not SamePath(regExe, keelhostExe) then
-                local image, kind = ReadImagePath(), nil
-                if installx.RegQueryValue then
-                    local status, value, info = ReadMachineRegistry(svcKey, "ImagePath")
-                    if status == "ok" and value == image then kind = info end
-                end
+                local image, kind = registration.imagePath, registration.imageKind
                 local dirs, argsErr, fragments
-                if type(image) ~= "string" then
-                    argsErr = "cannot read its ImagePath"
-                elseif scanned and scanned.imagePath ~= image then
+                if scanned and scanned.imagePath ~= image then
                     argsErr = "ImagePath changed since the module scan read " .. tostring(scanned.imagePath)
                 else
                     dirs, argsErr, fragments = ExtractServiceModuleArgs(image)
@@ -5847,6 +5963,11 @@ local function RunPostSetupBody()
             -- and a fragment that cannot be moved fails setup with the service not started.
             local inherited = _hostInheritedModuleScope
             if inherited and inherited.name:lower() ~= svcName:lower() then inherited = nil end
+            if inherited and not inherited.verified and inherited.exe then
+                -- The registration that went ran no executable this setup may configure: nothing of
+                -- it is carried over, and nothing is registered in its place.
+                return FailLeftAsFound(IdentityChanged(inherited.exe))
+            end
             local dirs, argsErr, fragments = {}, nil, {}
             if inherited and not inherited.readable then
                 dirs, argsErr = nil, "the registration the module scan read could not be read, and is gone"
@@ -5873,9 +5994,8 @@ local function RunPostSetupBody()
             if #dirs > 0 and not SetHostBinPath(dirs, fragments, image) then
                 return false
             end
-            local confirmed, confirmErr = ConfirmHostModuleScan(svcName, keelhostExe, true)
-            if not confirmed then
-                return FailLeftAsFound(confirmErr)
+            if not ConfirmRegistration(true) then
+                return false
             end
         end
         -- The service is pointed at keelhostExe now (written and read back above, or registered so
@@ -5937,9 +6057,6 @@ local function RunPostSetupBody()
                     installx.Sleep(SERVICE_POLL_MS)
                 end
             end
-        end
-        local function IdentityChanged(image)
-            return string.format(_strResource.SERVICE_IDENTITY_CHANGED, svcName, tostring(ImagePathExecutable(image) or image))
         end
         if switched then
             -- Switched here from the legacy HostVM.exe, whose executables are still there for the
