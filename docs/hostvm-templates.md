@@ -70,7 +70,9 @@ Anything the scan cannot settle makes it incomplete, and then no fragment is tou
 A fragment that cannot be parsed, or that names a vmtype KeelHost blocks, is also left as it is.
 When the service is moved from `HostVM.exe` to `KeelHost.exe`, it keeps exactly the
 `--module-dir` arguments the scan relied on, written as the old ImagePath wrote them, `%VAR%`
-included. The new command line goes to the service control manager through
+included. The service control manager stores the new command line as `REG_EXPAND_SZ`, so `%` in
+arguments read from a `REG_SZ` ImagePath, taken literally so far, would be expanded from then on:
+such an ImagePath is refused before anything is written. The new command line goes to the service control manager through
 `installx.ServiceSetBinaryPath` (`ChangeServiceConfigW`), never through `ProcessExecute`, which
 would expand `%VAR%` in the installer's own environment. It is checked before it is written, and
 must read back exactly as written. Otherwise the old ImagePath is put back and setup fails, and the
@@ -97,14 +99,27 @@ therefore never compares equal to one that is not there.
   when the new scan finds its modules or cannot settle them; one it left active is disabled when
   the new scan finds a vmtype of it missing. The finish page lists the fragments disabled after
   that. A fragment that cannot be put back or disabled fails setup.
-- Another executable: setup fails, and the service is neither changed nor started.
+- Another executable: setup fails, and the service is left exactly as found: neither changed nor
+  started, by setup or by the restore of the paused services.
 - A registration gone since the scan (the legacy `HostVM` one, removed after setup stopped it):
   nothing can be compared until it is registered again. It is registered again first, with the
-  `--module-dir` arguments of the registration that went; one whose ImagePath could not be read
-  gives none that can be kept, and setup fails. Before it starts, the service registered again is
+  `--module-dir` arguments of the registration that went, and the meaning the registry type of its
+  ImagePath gave them. One whose ImagePath could not be read gives none that can be kept, and `%`
+  in arguments read from a `REG_SZ` ImagePath is refused as above, both before anything is
+  registered, and setup fails. Before it starts, the service registered again is
   compared in the same way, as it is now: its ImagePath, its `Environment`, the system environment
   and `keelhost.xml`. A fragment that cannot be put back or disabled then fails setup, with the
   service not started. A service that something else registers meanwhile is refused.
+
+The executable the service may run is fixed before any of this is read again, and is never taken
+from a later read or from a repeated scan. It is `KeelHost.exe` once setup has registered the
+service, or when the scan found it not registered (`service install` registers that). Otherwise it
+is the executable the scan read, and only when that is `KeelHost.exe` (or the legacy `HostVM.exe` of
+the `HostVM` service) and the executable setup paused the service running. Every read compares the
+ImagePath with it before anything else, also when nothing else changed, and so does every repeated
+scan. A repeated scan that finds another executable, or an ImagePath it cannot read, changes no
+fragment and keeps nothing it read: what setup compares with and writes from stays what the last
+scan of the right service read.
 
 To register the service again, setup runs `KeelHost.exe service install` and checks its result,
 then reads the ImagePath back. It must be the command line `service install` registers:
@@ -143,4 +158,13 @@ every state.
   The restore starts it once more.
 - Another executable at any read, even if `KeelHost.exe` is back by the next: it is left as found
   and not started again. Setup fails and the leftovers are kept.
-- Still starting when the wait ends: it is handed over, and the leftovers stay for a later setup.
+- Still starting when the wait ends: the handover's read decides. Still starting then, it is handed
+  over after a start command that succeeded, and the leftovers stay for a later setup. Stopped, or
+  in another state a start does not lead to: setup fails and the leftovers are kept, whether or not
+  setup paused the service.
+
+Without leftovers there is no wait, and the handover's read decides alone. A service setup did not
+pause that it finds stopped, or in another state a start does not lead to, fails setup; one setup
+paused is started once more by the restore, which reports it when it does not run. A service
+handed over while still starting is read once more before what is left of pyhostvm goes, and one
+that has stopped by then fails setup as well.
