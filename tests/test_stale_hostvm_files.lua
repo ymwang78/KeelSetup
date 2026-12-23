@@ -1,14 +1,14 @@
 -- Run from the repository root: lua tests/test_stale_hostvm_files.lua
 -- RemoveStaleHostFiles() deletes:
---   1. KeelHost\modules\py\zcepy.dll once KeelHost\zcepy.dll is present;
---   2. Any forbidden legacy entry inside KeelHost\ (HostVM.exe, hostctrl.exe, hostvm.xml,
---      hostvm.default.xml, hostvm.d, install_python_env.bat) so KeelHost.exe never refuses to start;
+--   1. TaijiHost6\modules\py\zcepy.dll once TaijiHost6\zcepy.dll is present;
+--   2. Any forbidden legacy entry inside TaijiHost6\ (HostVM.exe, hostctrl.exe, hostvm.xml,
+--      hostvm.default.xml, hostvm.d, install_python_env.bat) so TaijiHost.exe never refuses to start;
 --   3. Legacy executables in HostVM\ (HostVM\HostVM.exe, HostVM\hostctrl.exe) after migrating to
---      KeelHost\, while preserving passive backups like HostVM\hostvm.xml.
--- PostSetup() runs it when it installs KeelHost, before the service starts, and stops the setup
+--      TaijiHost6\, while preserving passive backups like HostVM\hostvm.xml.
+-- PostSetup() runs it when it installs TaijiHost6, before the service starts, and stops the setup
 -- when any deletion fails.
 local ROOT = "C:\\Test path\\中文"
-local KEELHOST = ROOT .. "\\KeelHost\\"
+local KEELHOST = ROOT .. "\\TaijiHost6\\"
 local LEGACY = ROOT .. "\\HostVM\\"
 local STALE = KEELHOST .. "modules\\py\\zcepy.dll"
 local SITE_PKGS = ROOT .. "\\WinPy313\\python\\Lib\\site-packages"
@@ -17,7 +17,7 @@ local PYHOSTVM_DIST = SITE_PKGS .. "\\pyhostvm-1.2.3.dist-info"
 local PYHOSTVM_PTH = SITE_PKGS .. "\\pyhostvm.pth"
 local fs, siteDirs, siteFiles, deletes, moves, errors, logs, calls, failDelete, failMove
 
--- Everything PostSetup() might call past the KeelHost checks is recorded, so a case can tell that
+-- Everything PostSetup() might call past the TaijiHost6 checks is recorded, so a case can tell that
 -- the setup stopped before it.
 installx = setmetatable({
     FilePathExists = function(path) return fs[path] ~= nil end,
@@ -45,6 +45,7 @@ installx = setmetatable({
         return {}
     end,
     RegGetValue = function() return nil end,
+    RegQueryValue = function() return nil, 2, "key" end,
     FileReadText = function() return nil, 2 end,
     LogPrint = function(message) table.insert(logs, message) end,
 }, {
@@ -88,8 +89,8 @@ reset(); fs[KEELHOST .. "zcepy.dll"] = nil; fs[STALE] = "zcepy of this package";
 assert(fs[STALE] == "zcepy of this package" and #deletes == 0)
 assert(#logs == 1 and logs[1]:find("Keep", 1, true))
 
--- Forbidden legacy entries inside KeelHost\ are handled safely: binaries/scripts are deleted,
--- while stray hostvm.xml / hostvm.d are moved to safe backup names (R1-07) so KeelHost.exe starts
+-- Forbidden legacy entries inside TaijiHost6\ are handled safely: binaries/scripts are deleted,
+-- while stray hostvm.xml / hostvm.d are moved to safe backup names (R1-07) so TaijiHost.exe starts
 -- without silently discarding user files.
 reset()
 for _, entry in ipairs({"HostVM.exe", "hostctrl.exe", "hostvm.xml", "hostvm.default.xml", "hostvm.d", "install_python_env.bat"}) do
@@ -152,4 +153,4 @@ assert(PostSetup() == false)
 assert(#calls == 0, "PostSetup went on: " .. table.concat(calls, ", "))
 count = count + 1
 
-print("Stale KeelHost files: " .. count .. " cases passed")
+print("Stale TaijiHost6 files: " .. count .. " cases passed")

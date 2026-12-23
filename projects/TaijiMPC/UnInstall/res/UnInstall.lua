@@ -86,6 +86,10 @@ function HasTaijiMPC6()
     if installx.FilePathExists(_dirCompany .. "\\TaiJiMPC6\\TaiJiMPC.exe") then
         return true
     end
+    if installx.FilePathExists(_dirCompany .. "\\TaijiHost6\\TaijiHost.exe")
+        or samePath(serviceExecutable("TaijiHost6"), _dirCompany .. "\\TaijiHost6\\TaijiHost.exe") then
+        return true
+    end
     local keelhostExe = serviceExecutable("KeelHost")
     if keelhostExe ~= nil and isUnderDir(keelhostExe, _dirCompany .. "\\KeelHost") then
         return true
@@ -199,6 +203,15 @@ function PreSetup()
 
     -- 2. Stop and remove the HostVM5 Windows service only when its ImagePath belongs to this
     --    install root's HostVM5\KeelHost.exe or legacy HostVM5\HostVM.exe.
+    local current = _dirCompany .. "\\TaijiHost5\\TaijiHost.exe"
+    if samePath(serviceExecutable("TaijiHost5"), current) then
+        installx.ProcessExecute("net.exe stop TaijiHost5", true, 30)
+        if samePath(serviceExecutable("TaijiHost5"), current) then
+            installx.ProcessExecute("sc.exe delete TaijiHost5", true, 15)
+        end
+    end
+    installx.ProcessStopAtPath(current)
+    deleteIfExists(current)
     local hostvm5Keel = _dirCompany .. "\\HostVM5\\KeelHost.exe"
     local hostvm5Legacy = _dirCompany .. "\\HostVM5\\HostVM.exe"
     local regExe = serviceExecutable("HostVM5")
@@ -312,7 +325,8 @@ function PreSetup()
     -- 11. Delete every install sub-directory except the one the running
     --      UnInstall.exe lives in (_dirExeHome); the native host removes that one.
     --      When TaijiMPC6 or its HostVM service shares _dirCompany, keep the shared directories.
-    deleteIfExists(_dirCompany .. "\\HostVM5")
+    deleteIfExists(hostvm5Keel)
+    deleteIfExists(hostvm5Legacy)
     if not keepShared then
         deleteIfExists(_dirCompany .. "\\WinPy313")
         deleteIfExists(_dirCompany .. "\\Win32")

@@ -1,10 +1,10 @@
 -- Run from the repository root: lua tests/test_taijimpc6_security.lua
--- TaijiMPC6 runs its components as SYSTEM (KeelHost/HostVM and the other services), elevated (the
+-- TaijiMPC6 runs its components as SYSTEM (TaijiHost6/HostVM and the other services), elevated (the
 -- uninstaller) or for every user (the client), from directories below C:\, where every user may
 -- create files. StartSetup secures (installx.FilePathSecure) the directories of every component
 -- that is selected or installed, before it stops or extracts anything; keelhost.d\ (or legacy
 -- hostvm.d\) and TaiJiDataSvc\data\ without any access for Users; a root it creates itself; and
--- KeelHost's projects directories from keelhost.xml (or legacy HostVM\hostvm.xml on migration), or
+-- TaijiHost6's projects directories from keelhost.xml (or legacy HostVM\hostvm.xml on migration), or
 -- in PostSetup once a fresh install has created keelhost.xml. A refused path stops the
 -- installation. /path= chooses the install root.
 local ROOT = "C:\\Test path\\中文"
@@ -13,7 +13,7 @@ local SIZES = {[150] = 27, [151] = 68, [152] = 925, [160] = 73, [161] = 84,
                [170] = 235, [171] = 1, [181] = 31, [190] = 18}
 local MARKERS = {
     ["Common.Runtime"] = "Common\\vcredist", ["Common.Ident"] = "Common\\Ident32",
-    ["Common.WinPy313"] = "WinPy313", ["TaijiMPC.KeelHost"] = "KeelHost",
+    ["Common.WinPy313"] = "WinPy313", ["TaijiMPC.KeelHost"] = "TaijiHost6",
     ["TaijiMPC.TaijiMPC6"] = "TaiJiMPC6", ["DataService.Svr"] = "TaiJiDataSvc",
     ["DataService.Client"] = "TaiJiDataClient", ["TaijiSim.PYSim"] = "TaiJiPYSim",
     ["Tool.RUS"] = "Tools",
@@ -24,7 +24,7 @@ local DEFAULT_INFO = {projects_dir = "../TaiJiMPC_Projects", metadb_path = "../T
 local root, installed, missing, args, files, registry, commands, logs, errors, failed, unzipped, unzipDir
 local rootExists, unsafe, hostInfo, chosenPath
 -- The state of each service this setup started or stopped (nil: never; read as no such service).
--- PostSetup confirms a host service it switched to KeelHost.exe runs before the legacy files go.
+-- PostSetup confirms a host service it switched to TaijiHost.exe runs before the legacy files go.
 local serviceStates = {}
 
 local function lower(path) return path:lower() end
@@ -35,12 +35,12 @@ local function exists(path)
     if files[key] ~= nil then return files[key] == true end
     if path:match("^%a:$") then return true end  -- a drive
     -- An installed item has everything below its marker directory, but no dot file (keelhost.d's
-    -- .keelhost-fragments.pending marker) and no forbidden legacy files inside KeelHost\.
+    -- .keelhost-fragments.pending marker) and no forbidden legacy files inside TaijiHost6\.
     if path:match("\\%.[^\\]*$") then return false end
     local leaf = path:match("([^\\]+)$")
     if leaf and ({["hostvm.exe"] = true, ["hostctrl.exe"] = true, ["hostvm.xml"] = true,
                   ["hostvm.default.xml"] = true, ["hostvm.d"] = true, ["install_python_env.bat"] = true})[leaf:lower()] then
-        if startsWith(path, root .. "\\KeelHost\\") then return false end
+        if startsWith(path, root .. "\\TaijiHost6\\") then return false end
     end
     if key == lower(root .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm") then return false end
     for item, marker in pairs(MARKERS) do
@@ -77,7 +77,7 @@ installx = {
         return true
     end,
     HostVMInfoAttribute = function(path, name)
-        assert(path == root .. "\\KeelHost\\keelhost.xml"
+        assert(path == root .. "\\TaijiHost6\\keelhost.xml"
                or path == root .. "\\HostVM\\keelhost.xml"
                or path == root .. "\\HostVM\\hostvm.xml", path)
         if not exists(path) or hostInfo == nil then return nil end
@@ -90,6 +90,12 @@ installx = {
         if values == nil then return nil end
         if name == "" then return true end
         return values[lower(name)]
+    end,
+    RegQueryValue = function(_, path, name)
+        local key = registry[lower(path)]
+        if not key then return nil, 2, "key" end
+        if not key[lower(name)] then return nil, 2, "value" end
+        return key[lower(name)], "sz"
     end,
     RegSetValue = function(_, path, name, value)
         registry[lower(path)] = registry[lower(path)] or {}
@@ -122,6 +128,8 @@ installx = {
     DuiMessage = function() return true end,
     ProcessExecute = function(command)
         table.insert(commands, "exec " .. command)
+        local deleted = command:match("^sc%.exe delete (%S+)$")
+        if deleted then registry["system\\currentcontrolset\\services\\" .. lower(deleted)] = nil end
         local action, name = command:match('service%s+(st%a+)%s+(%S+)$')
         if not action then action, name = command:match('^net%.exe%s+(st%a+)%s+(%S+)') end
         if action == "start" then serviceStates[lower(name)] = "running" end
@@ -158,7 +166,7 @@ installx = {
     FileWriteText = function() return true, 0 end,
     HostVMPyVmPaths = function() return {} end,
     FilePathListFiles = function(dir)
-        if lower(dir) == lower(root .. "\\KeelHost\\keelhost.d") then return {"100-tjsysid.xml"} end
+        if lower(dir) == lower(root .. "\\TaijiHost6\\keelhost.d") then return {"100-tjsysid.xml"} end
         return {}
     end,
     FilePathGetSpecialLocation = function(id)
@@ -171,7 +179,7 @@ installx = {
 }
 
 -- installed: items installed under the root; rootExists: the root is there (as it is once anything
--- is installed); keelhostXml: KeelHost\keelhost.xml exists (default: when KeelHost is installed);
+-- is installed); keelhostXml: TaijiHost6\keelhost.xml exists (default: when TaijiHost6 is installed);
 -- legacyHostVM: pre-migration HostVM\ directory + HostVM\hostvm.xml + HostVM service;
 -- info: its hostvm_info attributes (nil: unreadable); unsafe: paths FilePathSecure refuses.
 local function scenario(options)
@@ -189,12 +197,13 @@ local function scenario(options)
     for _, res in ipairs(options.missing or {}) do missing[res] = true end
     for _, path in ipairs(options.unsafe or {}) do unsafe[lower(path)] = true end
     if options.root then root = options.root else registry["software\\taijicontrol"] = {installpath = ROOT} end
+    registry["software\\wow6432node\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\x86"] = {installed = 1, major = 14, minor = 999, bld = 0}
     -- A VC++ runtime newer than any bundled one: vc_redist is left alone (tests/test_vc_runtime.lua).
     registry["software\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\x64"] = {installed = 1, major = 14, minor = 999, bld = 0}
     files[lower(SYSTEM .. "\\icu.dll")] = true
     local keelhostXml = options.keelhostXml
     if keelhostXml == nil then keelhostXml = installed["TaijiMPC.KeelHost"] == true end
-    if keelhostXml then files[lower(root .. "\\KeelHost\\keelhost.xml")] = true end
+    if keelhostXml then files[lower(root .. "\\TaijiHost6\\keelhost.xml")] = true end
     if options.legacyHostVM then
         files[lower(root .. "\\HostVM")] = true
         files[lower(root .. "\\HostVM\\HostVM.exe")] = true
@@ -263,7 +272,7 @@ end
 -- keelhost.d\ and TaiJiDataSvc\data\ are private subdirectories of their component's call, so Users
 -- can read them at no point; one that is not there yet is created by a call of its own, without
 -- access for Users, before the archive fills it.
-local ALL_DIRS = "Common,Uninstall,WinPy313,KeelHost{keelhost.d},KeelHost\\keelhost.d private,TaijiMPC6,"
+local ALL_DIRS = "Common,Uninstall,WinPy313,TaijiHost6{keelhost.d},TaijiHost6\\keelhost.d private,TaijiMPC6,"
     .. "TaiJiDataSvc{data},TaiJiDataSvc\\data private,TaiJiDataClient,TaiJiPYSim,Tools"
 
 -- A fresh install into a new root secures the root, then every component's directories (Common\
@@ -281,7 +290,7 @@ check(PostSetup() == true, "post setup")
 -- Users may read it (decided on #20).
 local projects = indexOf("secure " .. ROOT .. "\\TaiJiMPC_Projects")
 check(projects ~= nil and count_of("secure " .. ROOT .. "\\TaiJiMPC_Projects") == 1, "projects secured once: " .. secured())
-check(projects < indexOf("service install KeelHost"), "projects secured before the service is installed")
+check(projects < indexOf("service install TaijiHost6"), "projects secured before the service is installed")
 
 -- An existing root is left as it is: other products live there (KeelBase keeps Users out of its
 -- Data\, which securing the root would reset).
@@ -296,7 +305,7 @@ check(secured() == "Common,Uninstall,Tools", "drive root: " .. secured())
 check(unzipDir == "E:", "drive root extracts into E: " .. tostring(unzipDir))
 
 -- An upgrade secures ONLY selected components: unselected installed components (such as a kept
--- TaiJiDataSvc with tens of thousands of PostgreSQL files, or unselected KeelHost/PYSim) are
+-- TaiJiDataSvc with tens of thousands of PostgreSQL files, or unselected TaijiHost6/PYSim) are
 -- skipped completely and never scanned or rewritten.
 scenario({installed = {"Common.Runtime", "TaijiMPC.KeelHost", "DataService.Svr"}, args = {components = "Tool.RUS"},
           info = {projects_dir = "../MyProjects", metadb_path = "../MyProjects/subvm.db"}})
@@ -310,29 +319,29 @@ scenario({installed = {"Common.Runtime", "TaijiSim.PYSim"}, missing = {181}, arg
 StartSetup()
 check(secured() == "Common,Uninstall,Tools", "unselected installed component skipped: " .. secured())
 
--- Legacy site upgrading only Tool.RUS (not KeelHost): does not touch HostVM\ or create KeelHost\.
+-- Legacy site upgrading only Tool.RUS (not TaijiHost6): does not touch HostVM\ or create TaijiHost6\.
 scenario({installed = {"Common.Runtime"}, legacyHostVM = true, args = {components = "Tool.RUS"},
           info = {projects_dir = "../LegacyProjects", metadb_path = "../LegacyProjects/subvm.db"}})
 StartSetup()
 check(secured() == "Common,Uninstall,Tools", "legacy site non-host upgrade skips HostVM: " .. secured())
 check(securedFirst(), "legacy site non-host upgrade secured first")
 
--- Legacy site upgrading HostVM -> KeelHost (R1-01): secures KeelHost{keelhost.d}, private keelhost.d\,
+-- Legacy site upgrading HostVM -> TaijiHost6 (R1-01): secures TaijiHost6{keelhost.d}, private keelhost.d\,
 -- AND the legacy migration source HostVM{hostvm.d;keelhost.d} (without creating missing subdirs under
 -- HostVM\) plus projects directory BEFORE stopping HostVM or copying anything, and not again in PostSetup.
 -- Unselected installed WinPy313 (already has pykeelhost) is skipped.
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident"}, legacyHostVM = true,
           args = {components = "TaijiMPC.KeelHost"}})
 StartSetup()
-check(secured() == "Common,Uninstall,KeelHost{keelhost.d},KeelHost\\keelhost.d private,HostVM{hostvm.d;keelhost.d},TaiJiMPC_Projects",
-      "legacy HostVM->KeelHost upgrade secured: " .. secured())
+check(secured() == "Common,Uninstall,TaijiHost6{keelhost.d},TaijiHost6\\keelhost.d private,HostVM{hostvm.d;keelhost.d},TaiJiMPC_Projects",
+      "legacy HostVM->TaijiHost6 upgrade secured: " .. secured())
 check(indexOf("secure " .. ROOT .. "\\HostVM{hostvm.d;keelhost.d}") < indexOf("service stop HostVM"), "HostVM secured before stop")
 check(indexOf("secure " .. ROOT .. "\\TaiJiMPC_Projects") < indexOf("service stop HostVM"), "projects before the stop")
-check(securedFirst(), "legacy HostVM->KeelHost upgrade secured first")
+check(securedFirst(), "legacy HostVM->TaijiHost6 upgrade secured first")
 check(PostSetup() == true and count_of("secure " .. ROOT .. "\\TaiJiMPC_Projects") == 1, "projects secured once")
 
--- Refused legacy HostVM\ (planted file / junction) aborts HostVM -> KeelHost migration BEFORE stopping
--- services or extracting anything (never launders untrusted files into SYSTEM-private KeelHost\).
+-- Refused legacy HostVM\ (planted file / junction) aborts HostVM -> TaijiHost6 migration BEFORE stopping
+-- services or extracting anything (never launders untrusted files into SYSTEM-private TaijiHost6\).
 scenario({args = {s = true, components = "TaijiMPC.KeelHost"},
           installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident"},
           legacyHostVM = true, unsafe = {ROOT .. "\\HostVM"}})
@@ -342,18 +351,18 @@ check(failed ~= nil and failed:find(ROOT .. "\\HostVM\\junction", 1, true) ~= ni
 check(indexOf("service stop") == nil and indexOf("kill ") == nil and unzipped == nil,
       "refused legacy HostVM stops before services or extraction")
 
--- KeelHost upgraded: the projects directory is secured before KeelHost is stopped, and not again later.
+-- TaijiHost6 upgraded: the projects directory is secured before TaijiHost6 is stopped, and not again later.
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost"},
           args = {components = "TaijiMPC.KeelHost"}})
-registry["system\\currentcontrolset\\services\\keelhost"] = {
-    imagepath = "\"" .. ROOT .. "\\KeelHost\\KeelHost.exe\" daemon KeelHost",
+registry["system\\currentcontrolset\\services\\taijihost6"] = {
+    imagepath = "\"" .. ROOT .. "\\TaijiHost6\\TaijiHost.exe\" daemon TaijiHost6",
 }
 StartSetup()
-check(indexOf("secure " .. ROOT .. "\\TaiJiMPC_Projects") < indexOf("service stop KeelHost"), "projects before the stop")
-check(securedFirst(), "KeelHost upgrade secured first")
+check(indexOf("secure " .. ROOT .. "\\TaiJiMPC_Projects") < indexOf("service stop TaijiHost6"), "projects before the stop")
+check(securedFirst(), "TaijiHost6 upgrade secured first")
 check(PostSetup() == true and count_of("secure " .. ROOT .. "\\TaiJiMPC_Projects") == 1, "projects secured once")
 
--- Where keelhost.xml puts the projects: relative to KeelHost\, absolute, slashes either way. Only
+-- Where keelhost.xml puts the projects: relative to TaijiHost6\, absolute, slashes either way. Only
 -- directories below the install root are secured, Users may read them (decided on #20), and left
 -- out (and logged) are one elsewhere, which belongs to the site; one that is, holds or lies in a
 -- component's directory (or legacy HostVM\), which is secured with its component (securing it again
@@ -366,7 +375,7 @@ local function projectsFor(info, keelbase)
     StartSetup()
     local list = {}
     for path in secured():gmatch("[^,]+") do
-        if not ({Common = true, Uninstall = true, ["KeelHost{keelhost.d}"] = true})[path] then
+        if not ({Common = true, Uninstall = true, ["TaijiHost6{keelhost.d}"] = true})[path] then
             table.insert(list, path)
         end
     end
@@ -382,9 +391,9 @@ check(projectsFor({projects_dir = "..\\P1", metadb_path = "../Meta/subvm.db"}) =
 check(projectsFor({projects_dir = "../P/", metadb_path = "..\\p\\subvm.db"}) == "P", "same directory once")
 check(projectsFor({projects_dir = ROOT .. "\\Abs"}) == "Abs", "absolute below the root")
 check(projectsFor({projects_dir = "./../Dot"}) == "Dot", "dot components")
-check(projectsFor({projects_dir = "projects", metadb_path = "projects/subvm.db"}) == "", "inside KeelHost\\ already secured")
-check(projectsFor({projects_dir = ".", metadb_path = "subvm.db"}) == "" and logged("overlaps"), "KeelHost\\ itself not secured again")
-check(projectsFor({projects_dir = "../KeelHost/"}) == "", "KeelHost\\ by another spelling")
+check(projectsFor({projects_dir = "projects", metadb_path = "projects/subvm.db"}) == "", "inside TaijiHost6\\ already secured")
+check(projectsFor({projects_dir = ".", metadb_path = "subvm.db"}) == "" and logged("overlaps"), "TaijiHost6\\ itself not secured again")
+check(projectsFor({projects_dir = "../TaijiHost6/"}) == "", "TaijiHost6\\ by another spelling")
 check(projectsFor({projects_dir = "keelhost.d"}) == "", "keelhost.d")
 check(projectsFor({projects_dir = "../HostVM"}) == "", "legacy HostVM\\ not weakened")
 check(projectsFor({projects_dir = "../TaiJiDataSvc"}) == "", "another component")
@@ -414,32 +423,32 @@ check(unzipped ~= nil and logged("Cannot read projects_dir"), "unreadable keelho
 
 -- A refused path (a junction, a directory another user created) stops everything: nothing after it
 -- is secured, nothing stopped or extracted, and a silent install fails naming the path and error.
-scenario({args = {s = true}, unsafe = {ROOT .. "\\KeelHost"}, installed = {"TaijiMPC.KeelHost", "Common.Runtime"}})
+scenario({args = {s = true}, unsafe = {ROOT .. "\\TaijiHost6"}, installed = {"TaijiMPC.KeelHost", "Common.Runtime"}})
 StartSetup()
-check(failed ~= nil and failed:find(ROOT .. "\\KeelHost\\junction", 1, true) ~= nil and failed:find("4395", 1, true) ~= nil,
+check(failed ~= nil and failed:find(ROOT .. "\\TaijiHost6\\junction", 1, true) ~= nil and failed:find("4395", 1, true) ~= nil,
       "message names it: " .. tostring(failed))
--- (The upgrade selects KeelHost's missing dependencies: WinPy313 comes before it.)
-check(secured() == "Common,Uninstall,WinPy313,KeelHost{keelhost.d}", "nothing secured after the refusal: " .. secured())
+-- (The upgrade selects TaijiHost6's missing dependencies: WinPy313 comes before it.)
+check(secured() == "Common,Uninstall,WinPy313,TaijiHost6{keelhost.d}", "nothing secured after the refusal: " .. secured())
 check(indexOf("kill ") == nil and indexOf("exec ") == nil and unzipped == nil, "nothing stopped or extracted")
 scenario({args = {s = true}, rootExists = false, unsafe = {ROOT}})
 StartSetup()
 check(failed ~= nil and secured() == "." and unzipped == nil, "refused new root")
 -- So does a refused new private subdirectory (another user created it after all).
-scenario({args = {s = true}, rootExists = false, unsafe = {ROOT .. "\\KeelHost\\keelhost.d"}})
+scenario({args = {s = true}, rootExists = false, unsafe = {ROOT .. "\\TaijiHost6\\keelhost.d"}})
 StartSetup()
 check(failed ~= nil and failed:find("keelhost.d", 1, true) ~= nil and unzipped == nil
-      and secured() == ".,Common,Uninstall,WinPy313,KeelHost{keelhost.d},KeelHost\\keelhost.d private",
+      and secured() == ".,Common,Uninstall,WinPy313,TaijiHost6{keelhost.d},TaijiHost6\\keelhost.d private",
       "refused keelhost.d: " .. secured())
 scenario({args = {s = true}, installed = {"Common.Runtime", "TaijiMPC.KeelHost"}, unsafe = {ROOT .. "\\TaiJiMPC_Projects"}})
 StartSetup()
 check(failed ~= nil and failed:find("TaiJiMPC_Projects", 1, true) ~= nil and indexOf("service stop") == nil
-      and unzipped == nil, "refused projects directory stops before KeelHost")
+      and unzipped == nil, "refused projects directory stops before TaijiHost6")
 -- On a fresh install the projects directory is refused in PostSetup: setup fails before the service
 -- is installed.
 scenario({rootExists = false, unsafe = {ROOT .. "\\TaiJiMPC_Projects"}})
 StartSetup()
 check(PostSetup() == false and errors[#errors]:find("TaiJiMPC_Projects", 1, true) ~= nil, "PostSetup refusal reported")
-check(indexOf("service install KeelHost") == nil and indexOf("service start KeelHost") == nil, "service not installed")
+check(indexOf("service install TaijiHost6") == nil and indexOf("service start TaijiHost6") == nil, "service not installed")
 
 -- /path= picks the root (trailing and forward slashes normalized), ahead of the recorded one.
 scenario({root = "D:\\Scratch\\Sub", rootExists = false, args = {path = "D:/Scratch/Sub/", components = "Tool.RUS"}})

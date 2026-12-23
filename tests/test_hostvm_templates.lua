@@ -1,25 +1,25 @@
 -- Run from the repository root: lua tests/test_hostvm_templates.lua
--- Verifies KeelHost\keelhost.d\ fragment initialization, atomic legacy HostVM\hostvm.d\ /
+-- Verifies TaijiHost6\keelhost.d\ fragment initialization, atomic legacy HostVM\hostvm.d\ /
 -- HostVM\keelhost.d\ migration with .keelhost-migration.pending retry safety, relative vmtype="py"
--- script migration (with pyhostvm import warnings and traversal rejection), stray KeelHost\hostvm.d\
+-- script migration (with pyhostvm import warnings and traversal rejection), stray TaijiHost6\hostvm.d\
 -- backup move, and atomic rollback on copy errors.
 local fs, fileText, names, pyVmPaths, copied, moved, logs, registry
 local failCopy, failDelete, failMove, failRead, failListDir, partial, copyError, listError, markerFailure
 -- failReadCode: the error FileReadText gives for failRead (default 5, access denied); failProbe: a
 -- path FilePathProbe cannot query (error 5); regFail: {["<key path>|<name>"] = error} for values
--- RegQueryValue cannot read; hostVersion: what `KeelHost.exe version` gives ({exit, output,
+-- RegQueryValue cannot read; hostVersion: what `TaijiHost.exe version` gives ({exit, output,
 -- truncated, readError, timedOut}, or {err = code} when it cannot run); procModulePath: this
 -- installer's own KEELHOST_MODULE_PATH.
 local failReadCode, failProbe, regFail, hostVersion, procModulePath, hideExists, captures
 local ROOT = "C:\\Test path\\中文"
-local directory = ROOT .. "\\KeelHost\\keelhost.d"
+local directory = ROOT .. "\\TaijiHost6\\keelhost.d"
 local pending = directory .. "\\.keelhost-fragments.pending"
 local legacyPending = directory .. "\\.hostvm-fragments.pending"
 local migrationPending = directory .. "\\.keelhost-migration.pending"
 local legacyHostvmD = ROOT .. "\\HostVM\\hostvm.d"
 local legacyKeelhostD = ROOT .. "\\HostVM\\keelhost.d"
-local strayHostvmD = ROOT .. "\\KeelHost\\hostvm.d"
-local backupHostvmD = ROOT .. "\\KeelHost\\legacy-backup-hostvm.d"
+local strayHostvmD = ROOT .. "\\TaijiHost6\\hostvm.d"
+local backupHostvmD = ROOT .. "\\TaijiHost6\\legacy-backup-hostvm.d"
 HRootKey = {HKEY_LOCAL_MACHINE = 2}
 -- This machine's own environment must not leak into the scan.
 local realGetenv = os.getenv
@@ -35,7 +35,7 @@ installx = {
     end,
     FilePathProbe = function(path)
         if failProbe and path:lower():find(failProbe:lower(), 1, true) then return nil, 5 end
-        if path == ROOT .. "\\KeelHost\\KeelHost.exe" and hostVersion then return "file" end
+        if path == ROOT .. "\\TaijiHost6\\TaijiHost.exe" and hostVersion then return "file" end
         local kind = fs[path]
         if kind == "dir" or kind == "file" then return kind end
         return false, 2
@@ -62,7 +62,7 @@ installx = {
     end,
     ProcessCaptureOutput = function(cmd, waitSec)
         table.insert(captures, cmd)
-        assert(cmd == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" version', "unexpected command: " .. cmd)
+        assert(cmd == '"' .. ROOT .. '\\TaijiHost6\\TaijiHost.exe" version', "unexpected command: " .. cmd)
         if hostVersion.err then return nil, hostVersion.err end
         return hostVersion.exit, hostVersion.output, hostVersion.truncated == true, hostVersion.readError or 0,
                hostVersion.timedOut == true
@@ -99,7 +99,7 @@ installx = {
     end,
     HostVMSubvmNames = function(path, fragment)
         if not fragment then
-            assert(path == ROOT .. "\\KeelHost\\keelhost.xml", "unexpected main config path: " .. tostring(path))
+            assert(path == ROOT .. "\\TaijiHost6\\keelhost.xml", "unexpected main config path: " .. tostring(path))
             return names.site
         end
         return names[path:sub(#directory + 2)]
@@ -255,7 +255,7 @@ assert(not fs[migrationPending], "migration pending marker cleared on retry comp
 
 -- R1-03 + R2-03: Migrated fragment referencing relative vmtype="py" scripts copies missing entry
 -- scripts AND sibling helper modules (*.py / *.ptl, e.g. py_file_monitor.py, mcp_launcher.py) from
--- HostVM\ to KeelHost\ (preserving scripts already shipped in KeelHost\, skipping forbidden legacy
+-- HostVM\ to TaijiHost6\ (preserving scripts already shipped in TaijiHost6\, skipping forbidden legacy
 -- names and traversal paths, and recording a visible migration notice for pyhostvm imports).
 reset()
 _migrationNotices = {}
@@ -275,7 +275,7 @@ fs[ROOT .. "\\HostVM\\scripts\\worker.py"] = "file"
 fileText[ROOT .. "\\HostVM\\scripts\\worker.py"] = "import pykeelhost\n"
 fs[ROOT .. "\\HostVM\\scripts\\worker_util.py"] = "file"
 fs[ROOT .. "\\HostVM\\start_hostpy.py"] = "file"
-fs[ROOT .. "\\KeelHost\\start_hostpy.py"] = "file"  -- already shipped in KeelHost\
+fs[ROOT .. "\\TaijiHost6\\start_hostpy.py"] = "file"  -- already shipped in TaijiHost6\
 pyVmPaths[directory .. "\\200-custom.xml"] = {
     "start_custom.py",
     "scripts/worker.py",
@@ -285,13 +285,13 @@ pyVmPaths[directory .. "\\200-custom.xml"] = {
 }
 -- 1 fragment + start_custom.py + scripts\worker.py + scripts\worker_util.py + py_file_monitor.py + mcp_launcher.py + helper.ptl = 7
 check(true, 7)
-assert(fs[ROOT .. "\\KeelHost\\start_custom.py"] == "file")
-assert(fs[ROOT .. "\\KeelHost\\py_file_monitor.py"] == "file", "R2-03: sibling py_file_monitor.py migrated")
-assert(fs[ROOT .. "\\KeelHost\\mcp_launcher.py"] == "file", "R2-03: sibling mcp_launcher.py migrated")
-assert(fs[ROOT .. "\\KeelHost\\helper.ptl"] == "file", "R2-03: sibling .ptl migrated")
-assert(fs[ROOT .. "\\KeelHost\\scripts\\worker.py"] == "file")
-assert(fs[ROOT .. "\\KeelHost\\scripts\\worker_util.py"] == "file", "R2-03: subdir companion script migrated")
-assert(not fs[ROOT .. "\\KeelHost\\pyhostvm_shim.py"], "R2-03: forbidden legacy script name skipped")
+assert(fs[ROOT .. "\\TaijiHost6\\start_custom.py"] == "file")
+assert(fs[ROOT .. "\\TaijiHost6\\py_file_monitor.py"] == "file", "R2-03: sibling py_file_monitor.py migrated")
+assert(fs[ROOT .. "\\TaijiHost6\\mcp_launcher.py"] == "file", "R2-03: sibling mcp_launcher.py migrated")
+assert(fs[ROOT .. "\\TaijiHost6\\helper.ptl"] == "file", "R2-03: sibling .ptl migrated")
+assert(fs[ROOT .. "\\TaijiHost6\\scripts\\worker.py"] == "file")
+assert(fs[ROOT .. "\\TaijiHost6\\scripts\\worker_util.py"] == "file", "R2-03: subdir companion script migrated")
+assert(not fs[ROOT .. "\\TaijiHost6\\pyhostvm_shim.py"], "R2-03: forbidden legacy script name skipped")
 assert(not fs[ROOT .. "\\escape.py"], "relative traversal vmpath must not be copied")
 assert(logged("still imports 'pyhostvm'"), "warning logged for custom script importing pyhostvm")
 assert(#_migrationNotices >= 1 and _migrationNotices[1]:find("start_custom.py", 1, true),
@@ -308,7 +308,7 @@ check(true, 2)
 assert(copied[1] == legacyKeelhostD .. "\\100-ident.xml -> " .. directory .. "\\100-ident.xml")
 assert(copied[2] == legacyHostvmD .. "\\200-extra.xml -> " .. directory .. "\\200-extra.xml")
 
--- Completed migration idempotency: once .keelhost-migration.pending is gone and KeelHost\keelhost.d\
+-- Completed migration idempotency: once .keelhost-migration.pending is gone and TaijiHost6\keelhost.d\
 -- already has .xml, legacy HostVM\hostvm.d\ is NOT re-migrated (user deletions are respected).
 reset()
 fs[directory .. "\\200-site.xml"] = "file"
@@ -317,8 +317,8 @@ fs[legacyHostvmD .. "\\100-old.xml"] = "file"
 check(true, 0)
 assert(not fs[directory .. "\\100-old.xml"])
 
--- Stray KeelHost\hostvm.d\ is migrated (without overwriting existing files) and moved to a safe
--- backup name (R1-07) so KeelHost.exe starts without discarding non-migrated site files.
+-- Stray TaijiHost6\hostvm.d\ is migrated (without overwriting existing files) and moved to a safe
+-- backup name (R1-07) so TaijiHost.exe starts without discarding non-migrated site files.
 reset()
 fs[directory .. "\\100-ident.xml"] = "file"
 fs[strayHostvmD] = "dir"
@@ -329,18 +329,18 @@ check(true, 1)
 assert(fs[directory .. "\\200-stray.xml"] == "file" and not fs[strayHostvmD])
 assert(fs[backupHostvmD] == "dir" and fs[backupHostvmD .. "\\notes.txt"] == "file", "stray hostvm.d backed up safely")
 
--- Failure moving stray KeelHost\hostvm.d\ fails setup rather than leaving KeelHost unable to start.
+-- Failure moving stray TaijiHost6\hostvm.d\ fails setup rather than leaving TaijiHost6 unable to start.
 reset()
 fs[strayHostvmD] = "dir"
 failMove = strayHostvmD
 check(false, 0)
 
 ----------------------------------------------------------------------------------------------------
--- Missing-module fragment guard: scans KeelHost\modules\*\module.xml (+ built-in lua), disables
+-- Missing-module fragment guard: scans TaijiHost6\modules\*\module.xml (+ built-in lua), disables
 -- migrated fragments whose vmtype is absent from installed modules as `<name>.disabled`, emits
 -- concise localized migration notices, and preserves custom modules on re-install.
 ----------------------------------------------------------------------------------------------------
-local modulesDir = ROOT .. "\\KeelHost\\modules"
+local modulesDir = ROOT .. "\\TaijiHost6\\modules"
 local function installDefaultModules()
     fs[modulesDir] = "dir"
     for _, mod in ipairs({
@@ -420,7 +420,7 @@ assert(fs[directory .. "\\201-commented.xml"] == "file", "commented-out missing 
 assert(not fs[directory .. "\\202-mixed.xml"] and fs[directory .. "\\202-mixed.xml.disabled"] == "file",
        "mixed fragment with one missing vmtype disabled")
 assert(not fs[directory .. "\\203-wrongcase.xml"] and fs[directory .. "\\203-wrongcase.xml.disabled"] == "file",
-       "vmtype matching is case-sensitive like KeelHost ModuleRegistry")
+       "vmtype matching is case-sensitive like TaijiHost6 ModuleRegistry")
 
 -- 3. Already-upgraded machine re-install: leftover migrated fragment disabled in-place, while
 --    manually installed extension module (in modules\) and manually created custom fragment
@@ -455,8 +455,8 @@ assert(#_migrationNotices == 1 and _migrationNotices[1]:find("200-frontsensor.xm
 reset()
 _migrationNotices = {}
 installDefaultModules()
-fs[ROOT .. "\\KeelHost\\keelhost.xml"] = "file"
-fileText[ROOT .. "\\KeelHost\\keelhost.xml"] =
+fs[ROOT .. "\\TaijiHost6\\keelhost.xml"] = "file"
+fileText[ROOT .. "\\TaijiHost6\\keelhost.xml"] =
     '<hostvm_server><module_info name="SiteMod" path="../SiteMod"/></hostvm_server>'
 fs[ROOT .. "\\SiteMod\\module.xml"] = "file"
 fileText[ROOT .. "\\SiteMod\\module.xml"] =
@@ -469,7 +469,7 @@ check(true, 1)
 assert(fs[directory .. "\\200-sitemod.xml"] == "file" and #_migrationNotices == 0,
        "pinned module_info vmtype recognized and migrated active")
 
--- 5. Stray KeelHost\hostvm.d\ missing-module fragment is disabled as .disabled instead of active.
+-- 5. Stray TaijiHost6\hostvm.d\ missing-module fragment is disabled as .disabled instead of active.
 reset()
 _migrationNotices = {}
 installDefaultModules()
@@ -514,8 +514,8 @@ fs[svcModDir .. "\\SiteMod"] = "dir"
 fs[svcModDir .. "\\SiteMod\\module.xml"] = "file"
 fileText[svcModDir .. "\\SiteMod\\module.xml"] =
     '<module name="SiteMod" version="1.0"><library windows="kh_site.dll"/><vmtype name="SiteMod"/></module>'
-registry["system\\currentcontrolset\\services\\hostvm"] = {
-    imagepath = '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" --module-dir "' .. svcModDir .. '" daemon HostVM',
+registry["system\\currentcontrolset\\services\\taijihost6"] = {
+    imagepath = '"' .. ROOT .. '\\TaijiHost6\\TaijiHost.exe" --module-dir "' .. svcModDir .. '" daemon TaijiHost6',
 }
 fs[legacyHostvmD] = "dir"
 fs[legacyHostvmD .. "\\200-sitemod.xml"] = "file"
@@ -580,7 +580,7 @@ end
 reset()
 _migrationNotices = {}
 installDefaultModules()
-registry["system\\currentcontrolset\\services\\hostvm"] = {}  -- key exists, ImagePath unreadable
+registry["system\\currentcontrolset\\services\\taijihost6"] = {}  -- key exists, ImagePath unreadable
 fs[legacyHostvmD] = "dir"
 fs[legacyHostvmD .. "\\200-sitemod.xml"] = "file"
 fs[directory .. "\\200-sitemod.xml"] = "file"
@@ -594,8 +594,8 @@ assert(logged("ImagePath"), "P1 #1: unreadable service ImagePath logged as warni
 reset()
 _migrationNotices = {}
 installDefaultModules()
-registry["system\\currentcontrolset\\services\\hostvm"] = {
-    imagepath = '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" --module-dir=Z:\\OfflineModules daemon HostVM',
+registry["system\\currentcontrolset\\services\\taijihost6"] = {
+    imagepath = '"' .. ROOT .. '\\TaijiHost6\\TaijiHost.exe" --module-dir=Z:\\OfflineModules daemon TaijiHost6',
 }
 fs[legacyHostvmD] = "dir"
 fs[legacyHostvmD .. "\\200-sitemod.xml"] = "file"
@@ -608,7 +608,7 @@ assert(fs[directory .. "\\200-sitemod.xml"] == "file" and not fs[directory .. "\
 assert(logged("Z:\\OfflineModules"), "P1 #1: inaccessible --module-dir path logged as warning")
 
 -- P1 #2a: Explicit <module_info name="SoftSensor" enable="0"/> disables default module even when
--- KeelHost\modules\SoftSensor\module.xml exists on disk; built-in lua can also be disabled.
+-- TaijiHost6\modules\SoftSensor\module.xml exists on disk; built-in lua can also be disabled.
 reset()
 _migrationNotices = {}
 installDefaultModules()
@@ -616,8 +616,8 @@ fs[modulesDir .. "\\SoftSensor"] = "dir"
 fs[modulesDir .. "\\SoftSensor\\module.xml"] = "file"
 fileText[modulesDir .. "\\SoftSensor\\module.xml"] =
     '<module name="SoftSensor" version="1.0"><library windows="kh_ss.dll"/><vmtype name="SoftSensor"/></module>'
-fs[ROOT .. "\\KeelHost\\keelhost.xml"] = "file"
-fileText[ROOT .. "\\KeelHost\\keelhost.xml"] =
+fs[ROOT .. "\\TaijiHost6\\keelhost.xml"] = "file"
+fileText[ROOT .. "\\TaijiHost6\\keelhost.xml"] =
     '<hostvm_server><module_info name="SoftSensor" enable="0"/><module_info name="lua" enable="0"/></hostvm_server>'
 fs[legacyHostvmD] = "dir"
 fs[legacyHostvmD .. "\\200-frontsensor.xml"] = "file"
@@ -637,7 +637,7 @@ assert(not fs[directory .. "\\201-lua.xml"] and fs[directory .. "\\201-lua.xml.d
 assert(fs[directory .. "\\100-ident.xml"] == "file", "P1 #2: non-disabled ident module stays active")
 
 -- P1 #2b: Pinned <module_info name="ExtMod" path="../PinnedExtMod"/> overrides same-named default
--- module in KeelHost\modules\ExtMod\; vmtypes unique to the shadowed default module MUST NOT leak!
+-- module in TaijiHost6\modules\ExtMod\; vmtypes unique to the shadowed default module MUST NOT leak!
 reset()
 _migrationNotices = {}
 installDefaultModules()
@@ -649,8 +649,8 @@ fs[ROOT .. "\\PinnedExtMod"] = "dir"
 fs[ROOT .. "\\PinnedExtMod\\module.xml"] = "file"
 fileText[ROOT .. "\\PinnedExtMod\\module.xml"] =
     '<module name="ExtMod" version="2.0"><library windows="kh_ext2.dll"/><vmtype name="ExtNew"/></module>'
-fs[ROOT .. "\\KeelHost\\keelhost.xml"] = "file"
-fileText[ROOT .. "\\KeelHost\\keelhost.xml"] =
+fs[ROOT .. "\\TaijiHost6\\keelhost.xml"] = "file"
+fileText[ROOT .. "\\TaijiHost6\\keelhost.xml"] =
     '<hostvm_server><module_info name="ExtMod" path="../PinnedExtMod"/></hostvm_server>'
 fs[legacyHostvmD] = "dir"
 fs[legacyHostvmD .. "\\210-extnew.xml"] = "file"
@@ -684,10 +684,10 @@ fs["D:\\ModDir2\\ExtMod"] = "dir"
 fs["D:\\ModDir2\\ExtMod\\module.xml"] = "file"
 fileText["D:\\ModDir2\\ExtMod\\module.xml"] =
     '<module name="ExtMod" version="3.0"><library windows="kh_ext3.dll"/><vmtype name="ExtV3"/></module>'
-registry["system\\currentcontrolset\\services\\hostvm"] = {
-    imagepath = '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" --module-dir D:\\ModDir1 --module-dir=D:\\ModDir2 daemon HostVM',
+registry["system\\currentcontrolset\\services\\taijihost6"] = {
+    imagepath = '"' .. ROOT .. '\\TaijiHost6\\TaijiHost.exe" --module-dir D:\\ModDir1 --module-dir=D:\\ModDir2 daemon TaijiHost6',
 }
-local vtSet, scanOk, scanStatus = CollectInstalledHostVmTypes(ROOT .. "\\KeelHost")
+local vtSet, scanOk, scanStatus = CollectInstalledHostVmTypes(ROOT .. "\\TaijiHost6")
 assert(scanOk == true and scanStatus == "complete", "P1 #2c: prepend-order scan complete")
 assert(vtSet["ExtV3"] == true and not vtSet["ExtV2"] and not vtSet["ExtV1"],
        "P1 #2c: last --module-dir prepended first wins over earlier --module-dir and default modules\\")
@@ -783,7 +783,7 @@ fs[legacyHostvmD .. "\\200-frontsensor.xml"] = "file"
 fs[directory .. "\\200-frontsensor.xml"] = "file"
 fileText[directory .. "\\200-frontsensor.xml"] =
     '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="fs1"/></hostvm_fragment>'
-local _, p4aOk, p4aStatus, p4aErrs = CollectInstalledHostVmTypes(ROOT .. "\\KeelHost")
+local _, p4aOk, p4aStatus, p4aErrs = CollectInstalledHostVmTypes(ROOT .. "\\TaijiHost6")
 assert(p4aOk == false and p4aStatus == "partial_failure" and #p4aErrs == 1
        and p4aErrs[1]:find("SoftSensor\\module.xml", 1, true),
        "P2 #4a: partial manifest read failure reports partial_failure with path")
@@ -799,8 +799,8 @@ _migrationNotices = {}
 installDefaultModules()
 local customDir = "D:\\CustomMods"
 fs[customDir] = "dir"
-fs[ROOT .. "\\KeelHost\\keelhost.xml"] = "file"
-fileText[ROOT .. "\\KeelHost\\keelhost.xml"] =
+fs[ROOT .. "\\TaijiHost6\\keelhost.xml"] = "file"
+fileText[ROOT .. "\\TaijiHost6\\keelhost.xml"] =
     '<hostvm_server><hostvm_info module_dir="' .. customDir .. '"/></hostvm_server>'
 failListDir = customDir
 fs[legacyHostvmD] = "dir"
@@ -808,7 +808,7 @@ fs[legacyHostvmD .. "\\200-custom.xml"] = "file"
 fs[directory .. "\\200-custom.xml"] = "file"
 fileText[directory .. "\\200-custom.xml"] =
     '<hostvm_fragment><subvm_info vmtype="CustomOnly" vmname="c1"/></hostvm_fragment>'
-local _, p4bOk, p4bStatus, p4bErrs = CollectInstalledHostVmTypes(ROOT .. "\\KeelHost")
+local _, p4bOk, p4bStatus, p4bErrs = CollectInstalledHostVmTypes(ROOT .. "\\TaijiHost6")
 assert(p4bOk == false and p4bStatus == "partial_failure" and #p4bErrs == 1
        and p4bErrs[1]:find(customDir, 1, true),
        "P2 #4b: directory enumeration failure reports partial_failure with path")
@@ -817,7 +817,7 @@ assert(fs[directory .. "\\200-custom.xml"] == "file" and not fs[directory .. "\\
        "P2 #4b: directory enumeration failure preserves existing active fragment")
 assert(logged(customDir), "P2 #4b: logs failed module directory path")
 
--- P2 #5: Stray KeelHost\hostvm.d\ ONLY (no existing active XML in keelhost.d\, no legacy HostVM\
+-- P2 #5: Stray TaijiHost6\hostvm.d\ ONLY (no existing active XML in keelhost.d\, no legacy HostVM\
 -- sources, no pending marker) containing a missing-module fragment falls through to template init
 -- AND MUST still emit the disabled-fragment notice on both #selected > 0 and #selected == 0 exits!
 reset()
@@ -850,10 +850,10 @@ assert(#_migrationNotices == 1 and _migrationNotices[1]:find("200-frontsensor.xm
 ----------------------------------------------------------------------------------------------------
 -- PR #35 Round 2 review fixes (P1 #1, P1 #2, P2 #3, P2 #4, P2 #5, P2 #6)
 ----------------------------------------------------------------------------------------------------
-local hostvmSvcKey = "system\\currentcontrolset\\services\\hostvm"
+local hostvmSvcKey = "system\\currentcontrolset\\services\\taijihost6"
 local sysEnvKey = "system\\currentcontrolset\\control\\session manager\\environment"
-local keelhostExePath = ROOT .. "\\KeelHost\\KeelHost.exe"
-local siteConfigPath = ROOT .. "\\KeelHost\\keelhost.xml"
+local keelhostExePath = ROOT .. "\\TaijiHost6\\TaijiHost.exe"
+local siteConfigPath = ROOT .. "\\TaijiHost6\\keelhost.xml"
 local function addModule(dir, folder, xml)
     fs[dir] = "dir"
     fs[dir .. "\\" .. folder] = "dir"
@@ -883,7 +883,7 @@ local function isDisabled(name)
     return not fs[directory .. "\\" .. name] and fs[directory .. "\\" .. name .. ".disabled"] == "file"
 end
 local function scan()
-    return CollectInstalledHostVmTypes(ROOT .. "\\KeelHost")
+    return CollectInstalledHostVmTypes(ROOT .. "\\TaijiHost6")
 end
 local function anyError(errs, text)
     for _, e in ipairs(errs) do
@@ -892,11 +892,11 @@ local function anyError(errs, text)
     return false
 end
 local function serviceImage(exe, moduleArgsText)
-    return '"' .. exe .. '"' .. (moduleArgsText and (" " .. moduleArgsText) or "") .. " daemon HostVM"
+    return '"' .. exe .. '"' .. (moduleArgsText and (" " .. moduleArgsText) or "") .. " daemon TaijiHost6"
 end
 
 -- R2 P1 #1a (reviewer's case): nothing sets KEELHOST_MODULE_PATH for the service (no system value,
--- no service Environment, no --module-dir). KeelHost\modules\Ext provides Old. This installer runs
+-- no service Environment, no --module-dir). TaijiHost6\modules\Ext provides Old. This installer runs
 -- with KEELHOST_MODULE_PATH=D:\New, where a module of the same name Ext provides only Site. The
 -- service still loads the default Ext: the Old fragment stays active and the difference is logged.
 reset()
@@ -1025,8 +1025,8 @@ for _, bad in ipairs({"", "3.26.12", "3.26.12.2.1", "3.26.12.2..", "256.0.0.0", 
 end
 
 -- R2 P1 #2a (reviewer's case): a higher-priority module needing a newer host (min_host="99.1.1.1",
--- through --module-dir) is left out without taking its name: the compatible KeelHost\modules\Ext
--- still provides Ext. A vmtype only the incompatible one has is not provided (KeelHost leaves it out).
+-- through --module-dir) is left out without taking its name: the compatible TaijiHost6\modules\Ext
+-- still provides Ext. A vmtype only the incompatible one has is not provided (TaijiHost6 leaves it out).
 reset()
 _migrationNotices = {}
 installDefaultModules()
@@ -1041,7 +1041,7 @@ do
     assert(details.hostVersion == "3.26.12.2" and #details.incompatible == 1
            and details.incompatible[1]:find("min_host 99.1.1.1, KeelHost 3.26.12.2", 1, true),
            "R2 P1 #2a: incompatible candidate reported")
-    assert(captures[1] == '"' .. keelhostExePath .. '" version', "R2 P1 #2a: host version asked from the installed KeelHost.exe")
+    assert(captures[1] == '"' .. keelhostExePath .. '" version', "R2 P1 #2a: host version asked from the installed TaijiHost.exe")
 end
 check(true, 0)
 assert(isActive("200-ext.xml"), "R2 P1 #2a: compatible default Ext keeps the Ext fragment active")
@@ -1084,12 +1084,12 @@ assert(isDisabled("220-gone.xml"), "R2 P1 #2c: really missing vmtype still disab
 assert(logged("which KeelHost blocks"), "R2 P1 #2c: blocked vmtype logged")
 
 -- R2 P1 #2d: a host version this installer cannot determine, or a manifest version attribute
--- KeelHost would refuse, makes the scan incomplete: fragments are kept.
+-- TaijiHost6 would refuse, makes the scan incomplete: fragments are kept.
 for _, case in ipairs({
-    {"KeelHost.exe cannot run", function() hostVersion = {err = 2} end, "cannot run"},
-    {"no KeelHost.exe", function() hostVersion = nil end, "cannot find"},
+    {"TaijiHost.exe cannot run", function() hostVersion = {err = 2} end, "cannot run"},
+    {"no TaijiHost.exe", function() hostVersion = nil end, "cannot find"},
     {"exit code 1", function() hostVersion = {exit = 1, output = "3.26.12.2"} end, "exited 1"},
-    {"not a version", function() hostVersion = {exit = 0, output = "KeelHost 3.26\r\n"} end, "not a version"},
+    {"not a version", function() hostVersion = {exit = 0, output = "TaijiHost6 3.26\r\n"} end, "not a version"},
     -- R3 P2 #4: output that may be incomplete is no version, even when what was read looks like one.
     {"output truncated", function() hostVersion = {exit = 0, output = "3.26.12.2", truncated = true} end,
      "truncated true"},
@@ -1126,7 +1126,7 @@ do
     assert(m and m.workerLauncher == "bin\\Worker.EXE" and m.minHost == 0, "R2 P1 #2: valid worker launcher accepted")
     for _, bad in ipairs({"w.exe ", "bin\\con.exe", "bin\\\\w.exe", ".exe", "w.dll", "a:b.exe", "bin\\w?.exe", "COM1 .x\\w.exe"}) do
         local m2 = ParseModuleManifest('<module name="W"><library windows="kh_w.dll"/><worker_launcher windows="' .. bad .. '"/></module>')
-        assert(m2 == nil, "R2 P1 #2: worker launcher refused like KeelHost: " .. bad)
+        assert(m2 == nil, "R2 P1 #2: worker launcher refused like TaijiHost6: " .. bad)
     end
     assert(ParseModuleManifest('<module name="W"><library windows="kh_w.dll"/><worker_launcher windows="a.exe"/><worker_launcher windows="b.exe"/></module>') == nil,
            "R2 P1 #2: duplicate worker launcher refused")
@@ -1141,7 +1141,7 @@ for _, case in ipairs({
     {"keelhost.xml access denied", function()
         fs[siteConfigPath] = "file"
         fileText[siteConfigPath] = "<hostvm_server/>"
-        failRead = "KeelHost\\keelhost.xml"
+        failRead = "TaijiHost6\\keelhost.xml"
     end, "keelhost.xml (error 5)"},
     {"default modules directory access denied", function() failProbe = modulesDir end, "cannot query module search directory"},
     {"extension directory access denied", function()
@@ -1165,7 +1165,7 @@ for _, case in ipairs({
     assert(isActive("220-gone.xml"), "R2 P2 #3: " .. case[1] .. " keeps fragments")
 end
 for _, code in ipairs({2, 3}) do
-    -- module.xml really not there: that subdirectory holds no module (KeelHost skips it too).
+    -- module.xml really not there: that subdirectory holds no module (TaijiHost6 skips it too).
     reset()
     installDefaultModules()
     fs[modulesDir .. "\\Empty"] = "dir"
@@ -1277,9 +1277,9 @@ do
     end
     local tricky = {"D:\\Site Mods", "D:\\Site Mods\\", "D:\\Mods", "D:\\Mods\\\\", 'D:\\a"b c',
                     'D:\\x" daemon Evil --module-dir "C:\\y', "D:\\tab\there"}
-    local cmd = HostServiceCommandLine("C:\\Taiji Control\\KeelHost\\KeelHost.exe", "HostVM", tricky)
+    local cmd = HostServiceCommandLine("C:\\Taiji Control\\TaijiHost6\\TaijiHost.exe", "HostVM", tricky)
     local args = argv(cmd)
-    assert(args[1] == "C:\\Taiji Control\\KeelHost\\KeelHost.exe" and #args == 1 + 2 * #tricky + 2
+    assert(args[1] == "C:\\Taiji Control\\TaijiHost6\\TaijiHost.exe" and #args == 1 + 2 * #tricky + 2
            and args[#args - 1] == "daemon" and args[#args] == "HostVM", "R2 P2 #5: one argument per value: " .. cmd)
     for k, dir in ipairs(tricky) do
         assert(args[2 * k] == "--module-dir" and args[2 * k + 1] == dir, "R2 P2 #5: round trip of " .. dir)
@@ -1290,7 +1290,7 @@ do
     -- sc.exe's own argument: the whole binPath quoted once more round-trips too.
     local scArgs = argv("sc.exe config HostVM binPath= " .. QuoteWindowsArgument(cmd))
     assert(#scArgs == 5 and scArgs[5] == cmd, "R2 P2 #5: binPath is one sc.exe argument")
-    assert(QuoteWindowsArgument('"C:\\K\\KeelHost.exe" daemon HostVM') == '"\\"C:\\K\\KeelHost.exe\\" daemon HostVM"',
+    assert(QuoteWindowsArgument('"C:\\K\\TaijiHost.exe" daemon TaijiHost6') == '"\\"C:\\K\\TaijiHost.exe\\" daemon TaijiHost6"',
            "R2 P2 #5: binPath without --module-dir quoted as before")
 end
 
@@ -1298,34 +1298,34 @@ end
 -- (%SITE% included, which the service control manager expands when it starts the service), and the
 -- command line is checked before anything is written.
 do
-    local image = '"C:\\H\\HostVM.exe" --module-dir "%SITE%\\Mods" --module-dir=D:\\More --module-dir "" daemon HostVM'
+    local image = '"C:\\H\\HostVM.exe" --module-dir "%SITE%\\Mods" --module-dir=D:\\More --module-dir "" daemon TaijiHost6'
     local dirs, err, fragments = ExtractServiceModuleArgs(image)
     assert(dirs and #dirs == 2 and dirs[1] == "%SITE%\\Mods" and dirs[2] == "D:\\More", "R3 P1 #1: values: " .. tostring(err))
     assert(#fragments == 2 and fragments[1] == '--module-dir "%SITE%\\Mods"' and fragments[2] == "--module-dir=D:\\More",
            "R3 P1 #1: fragments as written")
-    local exe = "C:\\Test path\\K\\KeelHost.exe"
-    local cmd = HostServiceCommandLine(exe, "HostVM", dirs, fragments)
-    assert(cmd == '"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More daemon HostVM', "R3 P1 #1: " .. cmd)
-    assert(CheckHostBinPath(cmd, exe, "HostVM", dirs) == true, "R3 P1 #1: carried-over command line accepted")
-    assert(CheckHostBinPath('"' .. exe .. '" daemon HostVM', exe, "HostVM", {}) == true, "R3 P1 #1: no --module-dir accepted")
+    local exe = "C:\\Test path\\K\\TaijiHost.exe"
+    local cmd = HostServiceCommandLine(exe, "TaijiHost6", dirs, fragments)
+    assert(cmd == '"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More daemon TaijiHost6', "R3 P1 #1: " .. cmd)
+    assert(CheckHostBinPath(cmd, exe, "TaijiHost6", dirs) == true, "R3 P1 #1: carried-over command line accepted")
+    assert(CheckHostBinPath('"' .. exe .. '" daemon TaijiHost6', exe, "TaijiHost6", {}) == true, "R3 P1 #1: no --module-dir accepted")
     local function refused(binPath, reason, binExe, wantDirs)
-        local ok, why = CheckHostBinPath(binPath, binExe or exe, "HostVM", wantDirs or dirs)
+        local ok, why = CheckHostBinPath(binPath, binExe or exe, "TaijiHost6", wantDirs or dirs)
         assert(ok == false and tostring(why):find(reason, 1, true), "R3 P1 #1: refused (" .. reason .. "): " .. tostring(why))
     end
-    refused('"' .. exe .. '" --module-dir "%SITE%\\Mo\1ds" --module-dir=D:\\More daemon HostVM', "control character")
-    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More\n daemon HostVM', "control character")
-    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods\255" --module-dir=D:\\More daemon HostVM', "invalid UTF-8")
-    refused('"C:\\%P%\\KeelHost.exe" --module-dir "%SITE%\\Mods" --module-dir=D:\\More daemon HostVM', "would expand",
-            "C:\\%P%\\KeelHost.exe")
-    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More --verbose daemon HostVM', "unexpected argument")
-    refused('"' .. exe .. '" --module-dir %SITE%\\Mods D:\\More daemon HostVM', "unexpected argument")
-    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods daemon HostVM', "unterminated quote")
-    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" daemon HostVM', "does not read back")
-    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More daemon KeelHost', "daemon HostVM")
-    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More', "daemon HostVM")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mo\1ds" --module-dir=D:\\More daemon TaijiHost6', "control character")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More\n daemon TaijiHost6', "control character")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods\255" --module-dir=D:\\More daemon TaijiHost6', "invalid UTF-8")
+    refused('"C:\\%P%\\TaijiHost.exe" --module-dir "%SITE%\\Mods" --module-dir=D:\\More daemon TaijiHost6', "would expand",
+            "C:\\%P%\\TaijiHost.exe")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More --verbose daemon TaijiHost6', "unexpected argument")
+    refused('"' .. exe .. '" --module-dir %SITE%\\Mods D:\\More daemon TaijiHost6', "unexpected argument")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods daemon TaijiHost6', "unterminated quote")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" daemon TaijiHost6', "does not read back")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More daemon HostVM', "daemon TaijiHost6")
+    refused('"' .. exe .. '" --module-dir "%SITE%\\Mods" --module-dir=D:\\More', "daemon TaijiHost6")
 end
 
--- R2 P2 #6 (reviewer's case): a DTD is not evaluated. KeelHost's Expat expands the internal entity
+-- R2 P2 #6 (reviewer's case): a DTD is not evaluated. TaijiHost6's Expat expands the internal entity
 -- (&kind; is "lua"); this installer cannot tell, so the fragment is left as it is, never disabled.
 do
     local doctypeFragment = '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -1406,7 +1406,7 @@ do
     assert(ParseXmlElements('<a>\228\184\173\230\150\135 &#x4E2D;</a>'), "R2 P2 #6: UTF-8 text and references accepted")
 end
 
--- R3 P2 #2: the XML declaration is read as strictly as KeelHost's Expat reads it.
+-- R3 P2 #2: the XML declaration is read as strictly as TaijiHost6's Expat reads it.
 do
     local doc = '<a x="1"/>'
     for _, decl in ipairs({
@@ -1451,7 +1451,7 @@ do
 end
 
 -- R3 P2 #2 (reviewer's case): in the directory the service's --module-dir puts first, a module.xml
--- of Ext that starts with "<?xml?>" and is otherwise valid (providing Site); KeelHost's Expat
+-- of Ext that starts with "<?xml?>" and is otherwise valid (providing Site); TaijiHost6's Expat
 -- refuses it at line 1 column 5, before it has read the module name, so the default Ext (Old)
 -- registers. The scan is incomplete: the Old fragment stays active, and nothing is disabled.
 reset()
@@ -1470,7 +1470,7 @@ end
 check(true, 0)
 assert(isActive("200-old.xml") and isActive("220-gone.xml"), "R3 P2 #2: no fragment disabled after a refused module.xml")
 
--- The same declaration in a fragment: the fragment cannot be read as KeelHost reads it, so it is
+-- The same declaration in a fragment: the fragment cannot be read as TaijiHost6 reads it, so it is
 -- left as it is, even though the vmtype it names is missing.
 reset()
 _migrationNotices = {}
@@ -1486,7 +1486,7 @@ check(true, 0)
 assert(isActive("230-decl.xml"), "R3 P2 #2: fragment starting with <?xml?> kept")
 assert(isDisabled("240-gone.xml"), "R3 P2 #2: well-formed fragment of the missing vmtype still disabled")
 
--- R3 P2 #3: subdirectories in the order KeelHost sorts them on Windows (UTF-16 code units).
+-- R3 P2 #3: subdirectories in the order TaijiHost6 sorts them on Windows (UTF-16 code units).
 local U10000, UE000 = "\240\144\128\128", "\238\128\128"
 assert(Utf16Less(U10000, UE000) and not Utf16Less(UE000, U10000), "R3 P2 #3: U+10000 (D800) before U+E000")
 assert(UE000 < U10000, "R3 P2 #3: (the UTF-8 bytes sort the other way)")
@@ -1501,7 +1501,7 @@ do
 end
 
 -- R3 P2 #3 (reviewer's case): in one search directory, a subdirectory named U+10000 holds Ext
--- providing Old and one named U+E000 holds Ext providing Site. KeelHost reaches U+10000 first:
+-- providing Old and one named U+E000 holds Ext providing Site. TaijiHost6 reaches U+10000 first:
 -- Ext provides Old, the other Ext is skipped. The Old fragment stays active, the Site one is
 -- disabled.
 reset()
@@ -1517,6 +1517,6 @@ do
            "R3 P2 #3: the U+10000 Ext wins: " .. tostring(status) .. " " .. table.concat(errs, "; "))
 end
 check(true, 0)
-assert(isActive("200-old.xml") and isDisabled("210-site.xml"), "R3 P2 #3: fragments follow the Ext KeelHost loads")
+assert(isActive("200-old.xml") and isDisabled("210-site.xml"), "R3 P2 #3: fragments follow the Ext TaijiHost6 loads")
 
-print("KeelHost template installer: " .. count .. " cases passed")
+print("TaijiHost6 template installer: " .. count .. " cases passed")

@@ -36,7 +36,8 @@ local function load(script)
     local env = setmetatable({}, {__index = _G})
     local installx = {
         RegGetValue = function(root, path, name)
-            if root == HKLM and path == VC_KEY then
+            if name == "ImagePath" and path:find("Services\\TaijiHost5", 1, true) then return "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe daemon TaijiHost5" end
+            if root == HKLM and (path == VC_KEY or path:find("Runtimes\\x86", 1, true)) then
                 return state.registry[name]
             end
             return nil
@@ -53,6 +54,8 @@ local function load(script)
         RegSetValue = function(root, path, name, value)
             table.insert(state.written, path .. "|" .. tostring(name))
         end,
+        FilePathExists = function(path) return path:find("TaijiHost5\\TaijiHost.exe", 1, true) ~= nil end,
+        ServiceState = function(name) if name == "TaijiHost5" then return "running" end end,
         FilePathGetSpecialLocation = function() return "C:\\Users\\Public\\Desktop" end,
     }
     -- Everything else PostSetup calls (progress, shortcuts, files) does nothing here.

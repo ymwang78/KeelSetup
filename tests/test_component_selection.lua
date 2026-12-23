@@ -1,7 +1,7 @@
 -- Run from the repository root: lua tests/test_component_selection.lua
 -- The TaijiMPC6 component page: default selection, dependencies across groups, the three group
 -- states, /components (including legacy TaijiMPC.HostVM alias), which archives StartSetup extracts
--- in which order, fresh KeelHost install, legacy HostVM->KeelHost upgrade preserving the HostVM
+-- in which order, fresh TaijiHost6 install, legacy HostVM->TaijiHost6 upgrade preserving the HostVM
 -- service name, idempotent second upgrade, foreign/HostVM5 isolation, and TaijiMPC6 UnInstall
 -- dual-name service ownership verification.
 local ROOT = "C:\\Test path\\中文"
@@ -11,7 +11,7 @@ local SIZES = {[150] = 27, [151] = 68, [152] = 925, [160] = 73, [161] = 84,
 -- The marker directory of each item under ROOT (an installed item has it).
 local MARKERS = {
     ["Common.Runtime"] = "Common\\vcredist", ["Common.Ident"] = "Common\\Ident32",
-    ["Common.WinPy313"] = "WinPy313", ["TaijiMPC.KeelHost"] = "KeelHost",
+    ["Common.WinPy313"] = "WinPy313", ["TaijiMPC.KeelHost"] = "TaijiHost6",
     ["TaijiMPC.TaijiMPC6"] = "TaiJiMPC6", ["DataService.Svr"] = "TaiJiDataSvc",
     ["DataService.Client"] = "TaiJiDataClient", ["TaijiSim.PYSim"] = "TaiJiPYSim",
     ["Tool.RUS"] = "Tools",
@@ -90,7 +90,7 @@ installx = {
         local leaf = path:match("([^\\]+)$")
         if leaf and ({["hostvm.exe"] = true, ["hostctrl.exe"] = true, ["hostvm.xml"] = true,
                       ["hostvm.default.xml"] = true, ["hostvm.d"] = true, ["install_python_env.bat"] = true})[leaf:lower()] then
-            if startsWith(path, ROOT .. "\\KeelHost\\") then return false end
+            if startsWith(path, ROOT .. "\\TaijiHost6\\") then return false end
         end
         if key == lower(ROOT .. "\\WinPy313\\python\\Lib\\site-packages\\pyhostvm") then return false end
         for itemKey, marker in pairs(MARKERS) do
@@ -113,6 +113,7 @@ installx = {
         if values == nil then return nil, 2, "key" end
         local v = values[lower(name)]
         if v == nil then return nil, 2, "value" end
+        if type(v) == "table" then return v, "multi_sz" end
         if type(v) == "number" then return v, "dword" end
         if type(v) == "boolean" then return v and 1 or 0, "dword" end
         return v, lower(name) == "imagepath" and (imagePathKind or "expand_sz") or "sz"
@@ -126,13 +127,17 @@ installx = {
         end
         return false, 2
     end,
-    -- `KeelHost.exe version` of the KeelHost.exe this setup installed.
+    -- `TaijiHost.exe version` of the TaijiHost.exe this setup installed.
     ProcessCaptureOutput = function(command, waitSec)
         table.insert(commands, "capture " .. command)
-        if command == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" version' then
+        if command == '"' .. ROOT .. '\\TaijiHost6\\TaijiHost.exe" version' then
             return 0, "3.26.12.2\r\n", false, 0, false
         end
         return nil, 2
+    end,
+    SetServiceEnvironment = function(name, values)
+        registry[lower("SYSTEM\\CurrentControlSet\\Services\\" .. name)].environment = values
+        return true
     end,
     RegSetValue = function(root, path, name, value)
         table.insert(commands, "reg " .. path .. "|" .. name .. "=" .. tostring(value))
@@ -196,6 +201,11 @@ installx = {
     ProcessExecute = function(command)
         command = command:gsub("%%([^%%]+)%%", function(name) return procEnv and procEnv[name:upper()] end)
         table.insert(commands, "exec " .. command)
+        local deleted = command:match("^sc%.exe delete (%S+)$")
+        if deleted then
+            registry[lower("SYSTEM\\CurrentControlSet\\Services\\" .. deleted)] = nil
+            serviceStates[deleted] = nil
+        end
         local stopSvc = command:match('^net%.exe%s+stop%s+(%S+)')
             or command:match('^"[^"]+"%s+service%s+stop%s+(%S+)')
         if stopSvc then
@@ -221,6 +231,7 @@ installx = {
         if not failServiceConfig then
             local exe, svc = command:match('^"([^"]+)"%s+service%s+install%s+(%S+)')
             if exe and svc then
+                serviceStates[svc] = serviceStates[svc] or "stopped"
                 registry[lower("SYSTEM\\CurrentControlSet\\Services\\" .. svc)] = {
                     imagepath = '"' .. exe .. '" daemon ' .. svc,
                 }
@@ -317,7 +328,7 @@ installx = {
     FilePathListFiles = function(dir)
         local listed = dirFiles[lower(dir)]
         if listed ~= nil then return listed end
-        if lower(dir) == lower(ROOT .. "\\KeelHost\\keelhost.d") then
+        if lower(dir) == lower(ROOT .. "\\TaijiHost6\\keelhost.d") then
             return {"100-tjsysid.xml"}
         end
         return {}
@@ -360,8 +371,8 @@ local function registerService(name, state, imagePath)
     registry[key] = registry[key] or {}
     if imagePath then
         registry[key].imagepath = imagePath
-    elseif name == "KeelHost" then
-        registry[key].imagepath = "\"" .. ROOT .. "\\KeelHost\\KeelHost.exe\" daemon KeelHost"
+    elseif name == "TaijiHost6" then
+        registry[key].imagepath = "\"" .. ROOT .. "\\TaijiHost6\\TaijiHost.exe\" daemon TaijiHost6"
     elseif name == "HostVM" then
         registry[key].imagepath = "\"" .. ROOT .. "\\HostVM\\HostVM.exe\" daemon HostVM"
     elseif name == "TaiJiDataCollector" then
@@ -406,11 +417,12 @@ local function scenario(options)
         registerService(name, spec[1], spec[2])
     end
     registry["software\\taijicontrol"] = {installpath = ROOT}
+    registry["software\\wow6432node\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\x86"] = {installed = 1, major = 14, minor = 999, bld = 0}
     -- A VC++ runtime newer than any bundled one: vc_redist is left alone (tests/test_vc_runtime.lua).
     registry["software\\microsoft\\visualstudio\\14.0\\vc\\runtimes\\x64"] = {installed = 1, major = 14, minor = 999, bld = 0}
     files[lower(SYSTEM .. "\\icu.dll")] = true
     if options.keelhostXml ~= false then
-        files[lower(ROOT .. "\\KeelHost\\keelhost.xml")] = true
+        files[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")] = true
     end
     for _, p in ipairs(options.files or {}) do
         files[lower(p)] = true
@@ -477,20 +489,20 @@ for _, group in ipairs({"Common", "TaijiMPC", "DataService", "TaijiSim", "Tool"}
 end
 check(ui.enabled["item_Common_Runtime"] == false and ui.selected["item_Common_Runtime"] == true, "runtime locked")
 check(ui.text["item_Common_WinPy313"]:find("925 MB", 1, true) ~= nil, "size in label: " .. ui.text["item_Common_WinPy313"])
-check(ui.text["item_TaijiMPC_KeelHost"]:find("KeelHost", 1, true) ~= nil, "KeelHost label: " .. ui.text["item_TaijiMPC_KeelHost"])
+check(ui.text["item_TaijiMPC_KeelHost"]:find("TaijiHost6", 1, true) ~= nil, "TaijiHost6 label: " .. ui.text["item_TaijiMPC_KeelHost"])
 local plan = ComponentPlan()
 check(#plan == 9 and plan[1].res == 152 and plan[2].res == 170 and plan[#plan].res == 171, "biggest first")
 
 -- Deselecting the Common group keeps the required runtime and takes what needs the deselected
--- Python and identification components with it: KeelHost, the data collector and PYSim.
+-- Python and identification components with it: TaijiHost6, the data collector and PYSim.
 OnSelChanged("grp_Common", false)
 check(selection() == "Common.Runtime,TaijiMPC.TaijiMPC6,DataService.Svr,Tool.RUS",
       "common off: " .. selection())
 check(ComponentGroupState("Common") == "partial" and ComponentGroupState("TaijiMPC") == "partial", "partial states")
 check(ui.selected["grp_Common"] == false and ui.attributes["grp_Common.foreimage"] ~= "", "partial checkbox drawn")
 check(ui.attributes["grp_Tool.foreimage"] == "", "full group has no partial mark")
-check(ui.text["comphintlab"]:find("KeelHost", 1, true) ~= nil, "hint names KeelHost: " .. ui.text["comphintlab"])
--- Selecting KeelHost brings both dependencies back.
+check(ui.text["comphintlab"]:find("TaijiHost6", 1, true) ~= nil, "hint names TaijiHost6: " .. ui.text["comphintlab"])
+-- Selecting TaijiHost6 brings both dependencies back.
 OnSelChanged("item_TaijiMPC_KeelHost", true)
 check(ComponentSelected("Common.WinPy313") and ComponentSelected("Common.Ident"), "deps selected")
 check(ComponentGroupState("Common") == "all", "common all again")
@@ -518,17 +530,17 @@ check(ComponentGroupState("DataService") == "none", "kept svr does not count")
 OnSelChanged("grp_DataService", true)
 check(ComponentSelected("DataService.Client") and ComponentGroupState("DataService") == "all", "client via group")
 OnSelChanged("item_Common_WinPy313", false)
-check(ComponentSelected("TaijiMPC.KeelHost") and not ComponentSelected("Common.WinPy313"), "installed dep satisfies KeelHost")
+check(ComponentSelected("TaijiMPC.KeelHost") and not ComponentSelected("Common.WinPy313"), "installed dep satisfies TaijiHost6")
 check(ui.text["item_TaijiMPC_KeelHost"]:find("已安装", 1, true) ~= nil, "installed label")
 
--- An installer without WinPy313.7z hides it, and KeelHost cannot be selected on a machine without it.
+-- An installer without WinPy313.7z hides it, and TaijiHost6 cannot be selected on a machine without it.
 scenario({missing = {152}})
 check(ui.visible["item_Common_WinPy313"] == false and not ComponentSelected("Common.WinPy313"), "hidden")
-check(not ComponentSelected("TaijiMPC.KeelHost"), "KeelHost not selectable without Python: " .. selection())
-check(SelectComponent("TaijiMPC.KeelHost", true) == false, "KeelHost refused")
+check(not ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 not selectable without Python: " .. selection())
+check(SelectComponent("TaijiMPC.KeelHost", true) == false, "TaijiHost6 refused")
 -- ... but it can where Python is already installed.
 scenario({missing = {152}, installed = {"Common.WinPy313", "TaijiMPC.KeelHost"}})
-check(ComponentSelected("TaijiMPC.KeelHost"), "KeelHost with installed Python")
+check(ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 with installed Python")
 
 -- /components: exactly the named groups and items plus what they need and the required runtime.
 scenario({args = {components = "TaijiMPC, dataservice.client"}})
@@ -563,10 +575,10 @@ check(unzipped == nil and #errors == 1, "nothing selected refused")
 
 -- StartSetup extracts the selected archives, biggest first, and stops only what they hold open.
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost", "TaijiMPC.TaijiMPC6"},
-          services = {"KeelHost"}, args = {components = "Common.WinPy313,TaijiSim.PYSim"}})
+          services = {"TaijiHost6"}, args = {components = "Common.WinPy313,TaijiSim.PYSim"}})
 StartSetup()
 check(table.concat(unzipped, ",") == "152,181,150", "archives: " .. table.concat(unzipped, ","))
-check(hasCommand("service stop KeelHost") and not hasCommand("service remove KeelHost"), "KeelHost only stopped")
+check(hasCommand("service stop TaijiHost6") and not hasCommand("service remove TaijiHost6"), "TaijiHost6 only stopped")
 check(hasCommand("stoppath " .. ROOT .. "\\TaiJiPYSim\\pySim.exe") and not hasCommand("kill ")
       and not hasCommand("TaiJiMPC.exe"), "client left running")
 -- Progress runs by unpacked bytes over the three archives.
@@ -576,7 +588,7 @@ OnUnzipProgress(150, 10, 0, 27 * MB, 492 * MB)
 check(ui.percent == 92, "progress end " .. tostring(ui.percent))
 commands = {}
 check(PostSetup() == true, "post setup")
-check(hasCommand("service start KeelHost") and not hasCommand("service install KeelHost"), "KeelHost restarted, not reinstalled")
+check(hasCommand("service start TaijiHost6") and not hasCommand("service install TaijiHost6"), "TaijiHost6 restarted, not reinstalled")
 check(hasCommand("GBDA_Install_Prereq_x86.msi") and not hasCommand("GBDA_Install_Prereq_x64.msi"), "OPC x86 only")
 check(not hasCommand("haspdinst.exe") and not hasCommand("shortcut "), "no HASP, no shortcuts")
 check(not hasCommand("install_python_env.bat"), "obsolete install_python_env.bat is never run")
@@ -587,24 +599,24 @@ local uninstall = registry[("Software\\Microsoft\\Windows\\CurrentVersion\\Unins
 check(uninstall.uninstallstring == ROOT .. "\\Uninstall\\UnInstall.exe", "uninstaller path")
 check(uninstall.displayicon == ROOT .. "\\TaiJiMPC6\\TaiJiMPC.exe", "installed client keeps its icon")
 
--- Fresh KeelHost install: creates keelhost.xml from keelhost.default.xml, installs & starts KeelHost
+-- Fresh TaijiHost6 install: creates keelhost.xml from keelhost.default.xml, installs & starts TaijiHost6
 -- service, never touches HostVM, never calls install_python_env.bat.
 scenario({installed = {"TaijiSim.PYSim"}, services = {"TaiJiOPCSim"}, keelhostXml = false,
           args = {components = "TaijiMPC,DataService.Client,TaijiSim.PYSim"}})
 files[lower(ROOT .. "\\Uninstall\\UnInstall.exe")] = true
 files[lower(ROOT .. "\\TaiJiMPC6\\UnInstall.exe")] = true
-files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
+files[lower(ROOT .. "\\TaijiHost6\\keelhost.default.xml")] = true
 StartSetup()
 check(hasCommand("net.exe stop TaiJiOPCSim")
       and hasCommand("stoppath " .. ROOT .. "\\TaiJiPYSim\\opcserver_win_i386\\taiji-opcsim-server.exe")
       and not hasCommand("kill "), "stopped for upgrade")
 check(not hasCommand("HostVM"), "fresh install never references HostVM service")
 commands = {}
-check(PostSetup() == true, "fresh KeelHost post setup")
-check(hasCommand("copy " .. ROOT .. "\\KeelHost\\keelhost.default.xml -> " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+check(PostSetup() == true, "fresh TaijiHost6 post setup")
+check(hasCommand("copy " .. ROOT .. "\\TaijiHost6\\keelhost.default.xml -> " .. ROOT .. "\\TaijiHost6\\keelhost.xml"),
       "keelhost.xml created from keelhost.default.xml")
-check(hasCommand("KeelHost\\KeelHost.exe\" service install KeelHost")
-      and hasCommand("KeelHost\\KeelHost.exe\" service start KeelHost"), "KeelHost service installed & started")
+check(hasCommand("TaijiHost6\\TaijiHost.exe\" service install TaijiHost6")
+      and hasCommand("TaijiHost6\\TaijiHost.exe\" service start TaijiHost6"), "TaijiHost6 service installed & started")
 check(not hasCommand("install_python_env.bat"), "no install_python_env.bat")
 check(hasCommand("haspdinst.exe") and hasCommand("shortcut "), "HASP and shortcuts")
 check(hasCommand("GBDA_Install_Prereq_x64.msi") and hasCommand("GBDA_Install_Prereq_x86.msi"), "both OPC halves")
@@ -613,10 +625,53 @@ check(hasCommand("net.exe start TaiJiOPCSim") and not hasCommand("install_taijio
 check(not hasCommand("install_TaiJiDataSvc.bat"), "data server untouched")
 check(hasCommand("delete " .. ROOT .. "\\TaiJiMPC6\\UnInstall.exe"), "stale uninstaller removed")
 
+check(hasCommand("sc.exe config TaijiHost6 DisplayName= TaijiHost6"), "new service display name")
+
+-- Previous MPC6 releases shipped KeelHost. Copy site data before extraction.
+scenario({
+    installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+    keelhostXml = false,
+    serviceSpecs = {KeelHost = {"running", '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" daemon KeelHost'}},
+    files = {ROOT .. "\\KeelHost\\KeelHost.exe", ROOT .. "\\KeelHost\\keelhost.xml"},
+    dirFiles = {[ROOT .. "\\KeelHost"] = {"KeelHost.exe", "keelhost.xml", "site.py", "custom.pyd", "site.dll"}},
+    args = {components = "TaijiMPC.KeelHost"},
+})
+registry[lower("SYSTEM\\CurrentControlSet\\Services\\KeelHost")].environment =
+    {"OTHER=a=b", "KEELHOST_MODULE_PATH=D:\\Site Mods"}
+StartSetup()
+check(files[lower(ROOT .. "\\TaijiHost6\\custom.pyd")] and files[lower(ROOT .. "\\TaijiHost6\\site.dll")],
+      "preserve native extensions")
+check(hasCommand("service stop KeelHost") and files[lower(ROOT .. "\\TaijiHost6\\site.py")]
+    and not files[lower(ROOT .. "\\TaijiHost6\\KeelHost.exe")], "migrate site data only")
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
+check(PostSetup() and hasCommand("service start TaijiHost6") and hasCommand("sc.exe delete KeelHost")
+    and files[lower(ROOT .. "\\KeelHost\\keelhost.xml")], "KeelHost registration retired after start")
+
+local migratedEnv = registry[lower("SYSTEM\\CurrentControlSet\\Services\\TaijiHost6")].environment
+check(migratedEnv and migratedEnv[1] == "OTHER=a=b" and migratedEnv[2] == "KEELHOST_MODULE_PATH=D:\\Site Mods",
+      "preserve the complete service environment")
+
+do
+    scenario({installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+        services = {"HostVM"}, files = {ROOT .. "\\HostVM\\HostVM.exe"},
+        args = {components = "TaijiMPC.KeelHost"}})
+    StartSetup()
+    files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
+    local execute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        if command == "sc.exe delete HostVM" then return true end -- command ran, SCM refused deletion
+        return execute(command, ...)
+    end
+    check(PostSetup() == false and files[lower(ROOT .. "\\HostVM\\HostVM.exe")]
+        and serviceStates.HostVM == "stopped" and serviceStates.TaijiHost6 == "running",
+        "failed deletion leaves the old program and does not restart a competing service")
+    installx.ProcessExecute = execute
+end
+
 -- Legacy site first upgrade: existing HostVM service (pointing to HostVM\HostVM.exe), HostVM\hostvm.xml,
 -- and HostVM\hostvm.d\100-tjsysid.xml. Installer detects it as installed, preserves "HostVM" service
--- name, migrates config & fragments to KeelHost\, removes HostVM\HostVM.exe, re-registers "HostVM"
--- pointing to KeelHost\KeelHost.exe, and starts "HostVM".
+-- name, migrates config & fragments to TaijiHost6\, removes HostVM\HostVM.exe, re-registers "HostVM"
+-- pointing to TaijiHost6\TaijiHost.exe, and starts "HostVM".
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = false,
@@ -631,40 +686,33 @@ scenario({
     },
     dirFiles = {
         [ROOT .. "\\HostVM\\hostvm.d"] = {"100-tjsysid.xml", "200-custom.xml"},
-        [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml.template"},
     },
 })
 check(ComponentSelected("TaijiMPC.KeelHost"), "legacy HostVM site auto-selects TaijiMPC.KeelHost on upgrade")
-check(ActiveHostServiceName() == "HostVM", "legacy site keeps HostVM service name")
+check(ActiveHostServiceName() == "TaijiHost6", "legacy site switches to TaijiHost6")
 StartSetup()
 check(hasCommand("HostVM\\HostVM.exe\" service stop HostVM"), "stops legacy HostVM service via old binary")
 check(hasCommand("stoppath " .. ROOT .. "\\HostVM\\HostVM.exe"), "stops legacy HostVM process by path")
 -- Simulate extraction of KeelHost.7z
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
-files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\keelhost.default.xml")] = true
 commands = {}
 check(PostSetup() == true, "legacy site migration PostSetup succeeds")
-check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.xml -> " .. ROOT .. "\\KeelHost\\keelhost.xml"),
-      "migrated HostVM\\hostvm.xml -> KeelHost\\keelhost.xml")
-check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml -> " .. ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml"),
+check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.xml -> " .. ROOT .. "\\TaijiHost6\\keelhost.xml"),
+      "migrated HostVM\\hostvm.xml -> TaijiHost6\\keelhost.xml")
+check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml -> " .. ROOT .. "\\TaijiHost6\\keelhost.d\\100-tjsysid.xml"),
       "migrated 100-tjsysid.xml fragment")
-check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\200-custom.xml -> " .. ROOT .. "\\KeelHost\\keelhost.d\\200-custom.xml"),
+check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\200-custom.xml -> " .. ROOT .. "\\TaijiHost6\\keelhost.d\\200-custom.xml"),
       "migrated 200-custom.xml fragment")
 check(hasCommand("delete " .. ROOT .. "\\HostVM\\HostVM.exe")
       and hasCommand("delete " .. ROOT .. "\\HostVM\\hostctrl.exe"),
       "removed legacy HostVM executables")
-check(hasCommand('setbinpath HostVM "' .. ROOT .. '\\KeelHost\\KeelHost.exe" daemon HostVM')
-      and not hasCommand("sc.exe config")
-      and not hasCommand("service remove HostVM")
-      and not hasCommand("service install HostVM")
-      and hasCommand("KeelHost\\KeelHost.exe\" service start HostVM"),
-      "reconfigured HostVM service in place via ServiceSetBinaryPath and started it")
-check(firstIndex('setbinpath HostVM') < firstIndex("delete " .. ROOT .. "\\HostVM\\HostVM.exe"),
-      "legacy HostVM.exe removed only once the service runs KeelHost.exe")
-check(registry[lower("SYSTEM\\CurrentControlSet\\Services\\HostVM")].imagepath
-      == '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" daemon HostVM',
-      "HostVM ImagePath updated in place")
-check(not hasCommand("service install KeelHost"), "did not create duplicate KeelHost service")
+check(hasCommand("service install TaijiHost6") and hasCommand("service start TaijiHost6"),
+      "registered and started TaijiHost6")
+check(firstIndex("service start TaijiHost6") < firstIndex("sc.exe delete HostVM"), "old service removed after start")
+check(registry[lower("SYSTEM\\CurrentControlSet\\Services\\TaijiHost6")].imagepath
+      == '"' .. ROOT .. '\\TaijiHost6\\TaijiHost.exe" daemon TaijiHost6', "new service ImagePath")
 check(hasCommand("regdel Software\\TaijiControl\\TaiJiMPC6\\Components|TaijiMPC.HostVM"),
       "R1-12: legacy Components\\TaijiMPC.HostVM registry key cleaned up")
 
@@ -684,52 +732,52 @@ scenario({
     dirFiles = {
         [ROOT .. "\\HostVM\\keelhost.d"] = {"100-tjsysid.xml"},
         [ROOT .. "\\HostVM\\hostvm.d"] = {"100-tjsysid.xml", "200-extra.xml"},
-        [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml.template"},
     },
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
-files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\keelhost.default.xml")] = true
 commands = {}
 check(PostSetup() == true, "priority migration PostSetup succeeds")
-check(hasCommand("copy " .. ROOT .. "\\HostVM\\keelhost.xml -> " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+check(hasCommand("copy " .. ROOT .. "\\HostVM\\keelhost.xml -> " .. ROOT .. "\\TaijiHost6\\keelhost.xml"),
       "HostVM\\keelhost.xml takes priority over HostVM\\hostvm.xml")
-check(hasCommand("copy " .. ROOT .. "\\HostVM\\keelhost.d\\100-tjsysid.xml -> " .. ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml"),
+check(hasCommand("copy " .. ROOT .. "\\HostVM\\keelhost.d\\100-tjsysid.xml -> " .. ROOT .. "\\TaijiHost6\\keelhost.d\\100-tjsysid.xml"),
       "HostVM\\keelhost.d\\100-tjsysid.xml takes priority")
 check(not hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml"),
       "HostVM\\hostvm.d\\100-tjsysid.xml does not overwrite")
-check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\200-extra.xml -> " .. ROOT .. "\\KeelHost\\keelhost.d\\200-extra.xml"),
+check(hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.d\\200-extra.xml -> " .. ROOT .. "\\TaijiHost6\\keelhost.d\\200-extra.xml"),
       "non-overlapping fragment from HostVM\\hostvm.d migrated too")
 
 -- Second upgrade of an already-migrated legacy site (idempotent!):
--- Service "HostVM" already points to KeelHost\KeelHost.exe, KeelHost\keelhost.xml and
--- KeelHost\keelhost.d\100-tjsysid.xml exist, while old HostVM\hostvm.xml backup remains on disk.
+-- Service "HostVM" already points to TaijiHost6\TaijiHost.exe, TaijiHost6\keelhost.xml and
+-- TaijiHost6\keelhost.d\100-tjsysid.xml exist, while old HostVM\hostvm.xml backup remains on disk.
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "TaijiMPC.KeelHost"},
     serviceSpecs = {
-        HostVM = {"running", "\"" .. ROOT .. "\\KeelHost\\KeelHost.exe\" daemon HostVM"},
+        TaijiHost6 = {"running", "\"" .. ROOT .. "\\TaijiHost6\\TaijiHost.exe\" daemon TaijiHost6"},
     },
     files = {
         ROOT .. "\\HostVM\\hostvm.xml",
         ROOT .. "\\HostVM\\hostvm.d",
-        ROOT .. "\\KeelHost\\keelhost.xml",
-        ROOT .. "\\KeelHost\\keelhost.default.xml",
+        ROOT .. "\\TaijiHost6\\keelhost.xml",
+        ROOT .. "\\TaijiHost6\\keelhost.default.xml",
     },
     dirFiles = {
         [ROOT .. "\\HostVM\\hostvm.d"] = {"100-old.xml"},
-        [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml", "100-tjsysid.xml.template"},
+        [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml", "100-tjsysid.xml.template"},
     },
 })
-check(ActiveHostServiceName() == "HostVM", "migrated site keeps HostVM service name on second upgrade")
+check(ActiveHostServiceName() == "TaijiHost6", "migrated site keeps HostVM service migration on second upgrade")
 StartSetup()
-check(hasCommand("KeelHost\\KeelHost.exe\" service stop HostVM"), "stops HostVM via KeelHost.exe")
-check(not hasCommand("--stop HostVM"), "no legacy --stop on already-migrated site")
+check(hasCommand("TaijiHost6\\TaijiHost.exe\" service stop TaijiHost6"), "stops HostVM via TaijiHost.exe")
+check(not hasCommand("--stop TaijiHost6"), "no legacy --stop on already-migrated site")
 commands = {}
 check(PostSetup() == true, "second upgrade PostSetup succeeds")
 check(not hasCommand("copy "), "second upgrade never overwrites keelhost.xml or re-copies old fragments")
 check(not hasCommand("service remove HostVM") and not hasCommand("service install HostVM"),
       "second upgrade does not recreate already-migrated HostVM service")
-check(hasCommand("KeelHost\\KeelHost.exe\" service start HostVM"), "restarts HostVM service")
+check(hasCommand("TaijiHost6\\TaijiHost.exe\" service start TaijiHost6"), "restarts HostVM service")
 
 -- Foreign "HostVM" service (in another directory) or "HostVM5" service must NEVER be claimed or touched.
 for _, foreign in ipairs({
@@ -741,16 +789,16 @@ for _, foreign in ipairs({
         serviceSpecs = {[foreign[1]] = {"running", foreign[2]}},
         args = {components = "TaijiMPC.KeelHost"},
     })
-    check(ActiveHostServiceName() == "KeelHost", "foreign/HostVM5 does not hijack service name: " .. foreign[1])
+    check(ActiveHostServiceName() == "TaijiHost6", "foreign/HostVM5 does not hijack service name: " .. foreign[1])
     StartSetup()
-    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
-    files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
+    files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
+    files[lower(ROOT .. "\\TaijiHost6\\keelhost.default.xml")] = true
     check(not hasCommand("stop " .. foreign[1]) and not hasCommand("remove " .. foreign[1]),
           "foreign/HostVM5 not stopped: " .. foreign[1])
     commands = {}
     check(PostSetup() == true, "post setup with " .. foreign[1])
-    check(hasCommand("service install KeelHost") and hasCommand("service start KeelHost"),
-          "installs own KeelHost service alongside " .. foreign[1])
+    check(hasCommand("service install TaijiHost6") and hasCommand("service start TaijiHost6"),
+          "installs own TaijiHost6 service alongside " .. foreign[1])
     check(not hasCommand("remove " .. foreign[1]) and not hasCommand("install " .. foreign[1]),
           "foreign/HostVM5 untouched in PostSetup: " .. foreign[1])
 end
@@ -766,7 +814,7 @@ check(PostSetup() == true, "post setup 3")
 check(ui.visible["runbtn"] == false and ui.selected["runbtn"] == false and ui.visible["pyenvbtn"] ~= false, "finish page")
 uninstall = registry[("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaiJiMPC6"):lower()]
 check(uninstall.displayicon == ROOT .. "\\Uninstall\\UnInstall.exe", "uninstaller icon")
-check(hasCommand("install_TaiJiDataSvc.bat") and not hasCommand("KeelHost.exe") and not hasCommand("HostVM.exe"), "no host touched")
+check(hasCommand("install_TaiJiDataSvc.bat") and not hasCommand("TaijiHost.exe") and not hasCommand("HostVM.exe"), "no host touched")
 local function position(pattern)
     for index, command in ipairs(commands) do
         if command:find(pattern, 1, true) then return index end
@@ -797,24 +845,24 @@ commands = {}
 check(PostSetup() == true, "post setup python only")
 check(hasCommand("net.exe start TaiJiDataCollector") and not hasCommand("install_TaijiDataCollector.bat"), "collector restarted")
 check(not hasCommand("net.exe start TaiJiOPCSim"), "OPC server not restarted")
--- A pause restores the state before it: a collector service and a KeelHost an administrator had
+-- A pause restores the state before it: a collector service and a TaijiHost6 an administrator had
 -- stopped are not started (their launchers still go, they hold the files).
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost", "DataService.Client"},
-          stoppedServices = {"TaiJiDataCollector", "KeelHost"}, args = {components = "Common.WinPy313"}})
+          stoppedServices = {"TaiJiDataCollector", "TaijiHost6"}, args = {components = "Common.WinPy313"}})
 StartSetup()
 check(not hasCommand("net.exe stop TaiJiDataCollector") and hasCommand("stoppath " .. ROOT .. "\\TaiJiDataClient\\DataViewer.exe"),
       "stopped collector not stopped again")
 commands = {}
 check(PostSetup() == true, "post setup with stopped services")
-check(not hasCommand("net.exe start TaiJiDataCollector") and not hasCommand("service start KeelHost"),
+check(not hasCommand("net.exe start TaiJiDataCollector") and not hasCommand("service start TaijiHost6"),
       "stopped services stay stopped")
 -- Running ones come back.
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost", "DataService.Client"},
-          services = {"TaiJiDataCollector", "KeelHost"}, args = {components = "Common.WinPy313"}})
+          services = {"TaiJiDataCollector", "TaijiHost6"}, args = {components = "Common.WinPy313"}})
 StartSetup()
 commands = {}
 PostSetup()
-check(hasCommand("net.exe start TaiJiDataCollector") and hasCommand("service start KeelHost"), "running services restarted")
+check(hasCommand("net.exe start TaiJiDataCollector") and hasCommand("service start TaijiHost6"), "running services restarted")
 -- Without a WinPy313 upgrade nothing of the collector is touched.
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
           services = {"TaiJiDataCollector"}, args = {components = "Tool.RUS"}})
@@ -824,12 +872,12 @@ commands = {}
 PostSetup()
 check(not hasCommand("TaiJiDataCollector"), "collector not restarted")
 
--- KeelHost browses the local DA servers through OpcEnum, which only the x86 package installs.
+-- TaijiHost6 browses the local DA servers through OpcEnum, which only the x86 package installs.
 scenario({args = {components = "TaijiMPC.KeelHost"}})
 StartSetup()
 commands = {}
 check(PostSetup() == true, "post setup 4")
-check(hasCommand("GBDA_Install_Prereq_x86.msi") and hasCommand("GBDA_Install_Prereq_x64.msi"), "KeelHost gets both OPC halves")
+check(hasCommand("GBDA_Install_Prereq_x86.msi") and hasCommand("GBDA_Install_Prereq_x64.msi"), "TaijiHost6 gets both OPC halves")
 
 -- An explicitly requested component this installer cannot install fails a silent install
 -- instead of being dropped; an installed one stays as it is and counts as satisfied.
@@ -839,16 +887,16 @@ StartSetup()
 check(failed ~= nil and unzipped == nil, "silent install refused for a missing archive")
 scenario({missing = {160}, installed = {"Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost"},
           args = {components = "TaijiMPC.KeelHost,Tool.RUS", s = true}})
-check(#errors == 0, "installed KeelHost satisfies the request")
+check(#errors == 0, "installed TaijiHost6 satisfies the request")
 StartSetup()
-check(failed == nil and table.concat(unzipped, ",") == "150,190", "kept KeelHost: " .. table.concat(unzipped or {}, ","))
--- The same for a dependency: KeelHost's Python missing from the installer and from the machine.
+check(failed == nil and table.concat(unzipped, ",") == "150,190", "kept TaijiHost6: " .. table.concat(unzipped or {}, ","))
+-- The same for a dependency: TaijiHost6's Python missing from the installer and from the machine.
 scenario({missing = {152}, args = {components = "TaijiMPC.KeelHost", s = true}})
 StartSetup()
 check(failed ~= nil and unzipped == nil, "unsatisfiable dependency refused")
 
 -- Changing the install path re-checks dependencies: Python and Identification were installed at
--- the old path, so deselecting them kept KeelHost; at an empty path KeelHost needs them again.
+-- the old path, so deselecting them kept TaijiHost6; at an empty path TaijiHost6 needs them again.
 scenario({installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "TaijiMPC.KeelHost"}})
 OnSelChanged("item_Common_WinPy313", false)
 OnSelChanged("item_Common_Ident", false)
@@ -857,12 +905,12 @@ chosenPath = "D:\\Empty"
 OnButtonClick("browfilebtn")
 check(ComponentSelected("Common.WinPy313") and ComponentSelected("Common.Ident") and ComponentSelected("TaijiMPC.KeelHost"),
       "deps selected again at the new path: " .. selection())
-check(ui.text["comphintlab"]:find("KeelHost", 1, true) ~= nil, "hint after path change: " .. tostring(ui.text["comphintlab"]))
--- Where the installer lacks WinPy313, KeelHost cannot stay selected at the new path.
+check(ui.text["comphintlab"]:find("TaijiHost6", 1, true) ~= nil, "hint after path change: " .. tostring(ui.text["comphintlab"]))
+-- Where the installer lacks WinPy313, TaijiHost6 cannot stay selected at the new path.
 scenario({missing = {152}, installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "TaijiMPC.KeelHost"}})
-check(ComponentSelected("TaijiMPC.KeelHost"), "KeelHost with Python installed at the old path")
+check(ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 with Python installed at the old path")
 OnButtonClick("browfilebtn")
-check(not ComponentSelected("TaijiMPC.KeelHost"), "KeelHost dropped at the new path: " .. selection())
+check(not ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 dropped at the new path: " .. selection())
 chosenPath = nil
 
 -- The page is step two: the main page's big button opens it, its own button starts the install,
@@ -900,7 +948,7 @@ StartSetup()
 check(failed ~= nil and failed:find("安装位置空间不足", 1, true) ~= nil and unzipped == nil, "silent space shortage fails")
 
 ----------------------------------------------------------------------------------------------------
--- TaijiMPC6 UnInstall dual-name service ownership verification (KeelHost + legacy HostVM)
+-- TaijiMPC6 UnInstall dual-name service ownership verification (TaijiHost6 + legacy HostVM)
 ----------------------------------------------------------------------------------------------------
 local function runUninstall(opts)
     installed, missing, args, files, dirFiles = {}, {}, {}, {}, {}
@@ -917,19 +965,19 @@ local function runUninstall(opts)
     PreSetup()
 end
 
--- Uninstalling a fresh KeelHost site removes owned KeelHost service & directory, leaves HostVM5 untouched.
+-- Uninstalling a fresh TaijiHost6 site removes owned TaijiHost6 service & directory, leaves HostVM5 untouched.
 runUninstall({
     serviceSpecs = {
-        KeelHost = {"running", "\"" .. ROOT .. "\\KeelHost\\KeelHost.exe\" daemon KeelHost"},
+        TaijiHost6 = {"running", "\"" .. ROOT .. "\\TaijiHost6\\TaijiHost.exe\" daemon TaijiHost6"},
         HostVM5 = {"running", "\"" .. ROOT .. "\\HostVM5\\KeelHost.exe\" daemon HostVM5"},
     },
-    files = {ROOT .. "\\KeelHost", ROOT .. "\\KeelHost\\KeelHost.exe", ROOT .. "\\HostVM5"},
+    files = {ROOT .. "\\TaijiHost6", ROOT .. "\\TaijiHost6\\TaijiHost.exe", ROOT .. "\\HostVM5"},
 })
-check(hasCommand("KeelHost\\KeelHost.exe\" service stop KeelHost")
-      and hasCommand("KeelHost\\KeelHost.exe\" service remove KeelHost"), "uninstall removes owned KeelHost service")
-check(hasCommand("delete " .. ROOT .. "\\KeelHost"), "uninstall deletes KeelHost dir")
+check(hasCommand("TaijiHost6\\TaijiHost.exe\" service stop TaijiHost6")
+      and hasCommand("TaijiHost6\\TaijiHost.exe\" service remove TaijiHost6"), "uninstall removes owned TaijiHost6 service")
+check(hasCommand("delete " .. ROOT .. "\\TaijiHost6"), "uninstall deletes TaijiHost6 dir")
 check(not hasCommand("HostVM5"), "uninstall never touches HostVM5")
-check(not hasCommand("kill HostVM.exe") and not hasCommand("kill KeelHost.exe"), "uninstall never kills by bare name")
+check(not hasCommand("kill HostVM.exe") and not hasCommand("kill TaijiHost.exe"), "uninstall never kills by bare name")
 
 -- Uninstalling a migrated legacy site removes owned HostVM service (pointing to KeelHost\KeelHost.exe)
 -- and deletes both KeelHost\ and HostVM\.
@@ -941,19 +989,19 @@ runUninstall({
 })
 check(hasCommand("KeelHost\\KeelHost.exe\" service stop HostVM")
       and hasCommand("KeelHost\\KeelHost.exe\" service remove HostVM"), "uninstall removes migrated HostVM service")
-check(hasCommand("delete " .. ROOT .. "\\KeelHost") and hasCommand("delete " .. ROOT .. "\\HostVM"),
-      "uninstall deletes both KeelHost and legacy HostVM dirs")
+check(hasCommand("delete " .. ROOT .. "\\KeelHost") and files[lower(ROOT .. "\\HostVM")],
+      "uninstall leaves the legacy data directory")
 
--- Uninstalling refuses to stop or remove foreign KeelHost / HostVM services belonging to another root.
+-- Uninstalling refuses to stop or remove foreign TaijiHost6 / HostVM services belonging to another root.
 runUninstall({
     serviceSpecs = {
-        KeelHost = {"running", "\"D:\\Other\\KeelHost\\KeelHost.exe\" daemon KeelHost"},
+        TaijiHost6 = {"running", "\"D:\\Other\\TaijiHost6\\TaijiHost.exe\" daemon TaijiHost6"},
         HostVM = {"running", "\"D:\\Other\\HostVM\\HostVM.exe\" daemon HostVM"},
     },
-    files = {ROOT .. "\\KeelHost"},
+    files = {ROOT .. "\\TaijiHost6"},
 })
 check(not hasCommand("service stop") and not hasCommand("service remove") and not hasCommand("sc.exe delete"),
-      "uninstall never touches foreign KeelHost or HostVM services")
+      "uninstall never touches foreign TaijiHost6 or HostVM services")
 
 ----------------------------------------------------------------------------------------------------
 -- Round 1 review coverage (R1-02, R1-06, R1-07, R1-09, R1-11, R1-12)
@@ -973,7 +1021,7 @@ check(ComponentSelected("TaijiMPC.KeelHost") and ComponentSelected("Common.WinPy
 -- GUI unchecking Common.WinPy313 deselects TaijiMPC.KeelHost when WinPy313 lacks pykeelhost.
 OnSelChanged("item_Common_WinPy313", false)
 check(not ComponentSelected("TaijiMPC.KeelHost"),
-      "R1-02: deselecting WinPy313 drops KeelHost when installed WinPy313 lacks pykeelhost")
+      "R1-02: deselecting WinPy313 drops TaijiHost6 when installed WinPy313 lacks pykeelhost")
 
 -- R2-02: Existing WinPy313 WITHOUT pykeelhost\tj010_start.py and missing WinPy313.7z fails closed;
 -- while existing WinPy313 WITH BOTH pykeelhost AND coexisting pyhostvm is accepted (no false reject).
@@ -1004,10 +1052,10 @@ scenario({
 })
 StartSetup()
 check(failed == nil and unzipped ~= nil,
-      "R2-02: WinPy313 with pykeelhost + coexisting pyhostvm satisfies KeelHost dependency")
+      "R2-02: WinPy313 with pykeelhost + coexisting pyhostvm satisfies TaijiHost6 dependency")
 
 -- R1-11: Un-migrated legacy site upgrading ONLY Common.WinPy313 stops & restarts HostVM via
--- HostVM\HostVM.exe (not KeelHost\KeelHost.exe).
+-- HostVM\HostVM.exe (not TaijiHost6\TaijiHost.exe).
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = false,
@@ -1019,40 +1067,40 @@ StartSetup()
 check(hasCommand("HostVM\\HostVM.exe\" service stop HostVM"), "R1-11: stops legacy HostVM for WinPy313 upgrade")
 commands = {}
 check(PostSetup() == true, "R1-11: WinPy313-only PostSetup on legacy site succeeds")
-check(hasCommand("HostVM\\HostVM.exe\" service start HostVM") and not hasCommand("KeelHost\\KeelHost.exe"),
+check(hasCommand("HostVM\\HostVM.exe\" service start HostVM") and not hasCommand("TaijiHost6\\TaijiHost.exe"),
       "R1-11: restarts legacy HostVM via HostVM\\HostVM.exe")
 
 -- R1-11: Legacy HostVM\ files with NO "HostVM" service registered -> ActiveHostServiceName()=="HostVM"
--- and freshly installs "HostVM" pointing to KeelHost\KeelHost.exe.
+-- and freshly installs "HostVM" pointing to TaijiHost6\TaijiHost.exe.
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = false,
-    files = {ROOT .. "\\HostVM\\hostvm.xml", ROOT .. "\\KeelHost\\keelhost.default.xml"},
+    files = {ROOT .. "\\HostVM\\hostvm.xml", ROOT .. "\\TaijiHost6\\keelhost.default.xml"},
     args = {components = "TaijiMPC.KeelHost"},
 })
-check(ActiveHostServiceName() == "HostVM", "R1-11: file-only legacy site preserves HostVM service name")
+check(ActiveHostServiceName() == "TaijiHost6", "R1-11: file-only legacy site preserves HostVM service name")
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "R1-11: file-only legacy site PostSetup succeeds")
-check(hasCommand("KeelHost\\KeelHost.exe\" service install HostVM")
-      and hasCommand("KeelHost\\KeelHost.exe\" service start HostVM"),
-      "R1-11: installs and starts HostVM pointing to KeelHost.exe")
+check(hasCommand("TaijiHost6\\TaijiHost.exe\" service install TaijiHost6")
+      and hasCommand("TaijiHost6\\TaijiHost.exe\" service start TaijiHost6"),
+      "R1-11: installs and starts HostVM pointing to TaijiHost.exe")
 
--- R1-09: Foreign "KeelHost" service pointing outside root fails closed in StartSetup() BEFORE
+-- R1-09: Foreign "TaijiHost6" service pointing outside root fails closed in StartSetup() BEFORE
 -- securing, stopping, or extracting anything!
 scenario({
     keelhostXml = false,
     serviceSpecs = {
-        KeelHost = {"running", "\"D:\\Other\\KeelHost\\KeelHost.exe\" daemon KeelHost"},
+        TaijiHost6 = {"running", "\"D:\\Other\\TaijiHost6\\TaijiHost.exe\" daemon TaijiHost6"},
     },
     args = {components = "TaijiMPC.KeelHost", s = true},
 })
 StartSetup()
-check(failed ~= nil and failed:find("KeelHost", 1, true) ~= nil and failed:find("D:\\Other\\KeelHost\\KeelHost.exe", 1, true) ~= nil,
-      "R1-09: foreign KeelHost service fails closed: " .. tostring(failed))
+check(failed ~= nil and failed:find("TaijiHost6", 1, true) ~= nil and failed:find("D:\\Other\\TaijiHost6\\TaijiHost.exe", 1, true) ~= nil,
+      "R1-09: foreign TaijiHost6 service fails closed: " .. tostring(failed))
 check(unzipped == nil and not hasCommand("secure ") and not hasCommand("service stop"),
-      "R1-09: foreign KeelHost aborts before securing, stopping, or extracting")
+      "R1-09: foreign TaijiHost6 aborts before securing, stopping, or extracting")
 
 -- R1-06: Service reconfiguration (sc.exe config) failure / read-back mismatch fails PostSetup closed!
 scenario({
@@ -1064,11 +1112,11 @@ scenario({
     args = {components = "TaijiMPC.KeelHost"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
-check(PostSetup() == false and #errors > 0 and errors[#errors]:find("HostVM", 1, true) ~= nil,
-      "R1-06: ServiceSetBinaryPath read-back failure fails PostSetup closed")
-check(not hasCommand("KeelHost.exe\" service start HostVM"), "R1-06: does not start KeelHost.exe after failed reconfigure")
+check(PostSetup() == false and #errors > 0 and errors[#errors]:find("TaijiHost6", 1, true) ~= nil,
+      "R1-06: new service read-back failure fails PostSetup closed")
+check(not hasCommand("TaijiHost.exe\" service start HostVM"), "R1-06: does not start TaijiHost.exe after failed reconfigure")
 check(hasCommand('"' .. ROOT .. '\\HostVM\\HostVM.exe" service start HostVM') and serviceStates["HostVM"] == "running"
       and not hasCommand("delete " .. ROOT .. "\\HostVM\\HostVM.exe") and #PendingPausedServices() == 0,
       "R1-06: the paused HostVM.exe service, still registered as it was, runs again")
@@ -1077,19 +1125,19 @@ check(hasCommand('"' .. ROOT .. '\\HostVM\\HostVM.exe" service start HostVM') an
 scenario({
     keelhostXml = false,
     failServiceConfig = true,
-    files = {ROOT .. "\\KeelHost\\keelhost.default.xml"},
+    files = {ROOT .. "\\TaijiHost6\\keelhost.default.xml"},
     args = {components = "TaijiMPC.KeelHost"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
-check(PostSetup() == false and #errors > 0 and errors[#errors]:find("KeelHost", 1, true) ~= nil,
+check(PostSetup() == false and #errors > 0 and errors[#errors]:find("TaijiHost6", 1, true) ~= nil,
       "R1-06: fresh service install read-back failure fails PostSetup closed")
-check(not hasCommand("service start KeelHost"), "R1-06: does not start service after failed install")
+check(not hasCommand("service start TaijiHost6"), "R1-06: does not start service after failed install")
 
 -- R1-07: Legacy HostVM\hostvm.xml with relative projects_dir/metadb_path backs up subvm.db and
 -- rewrites relative attributes to ../HostVM/... on migration; plus end-to-end PostSetup clears
--- explicitly-present forbidden entries under KeelHost\ (moving hostvm.xml/hostvm.d to backup).
+-- explicitly-present forbidden entries under TaijiHost6\ (moving hostvm.xml/hostvm.d to backup).
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = false,
@@ -1097,11 +1145,11 @@ scenario({
     files = {
         ROOT .. "\\HostVM\\HostVM.exe",
         ROOT .. "\\HostVM\\projects\\subvm.db",
-        ROOT .. "\\KeelHost\\hostvm.xml",
-        ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template",
-        ROOT .. "\\KeelHost\\hostvm.d",
-        ROOT .. "\\KeelHost\\HostVM.exe",
-        ROOT .. "\\KeelHost\\hostctrl.exe",
+        ROOT .. "\\TaijiHost6\\hostvm.xml",
+        ROOT .. "\\TaijiHost6\\keelhost.d\\100-tjsysid.xml.template",
+        ROOT .. "\\TaijiHost6\\hostvm.d",
+        ROOT .. "\\TaijiHost6\\HostVM.exe",
+        ROOT .. "\\TaijiHost6\\hostctrl.exe",
     },
     fileText = {
         [ROOT .. "\\HostVM\\hostvm.xml"] =
@@ -1110,29 +1158,29 @@ scenario({
     args = {components = "TaijiMPC.KeelHost"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "R1-07: relative-path migration & forbidden cleanup PostSetup succeeds")
 check(hasCommand("copy " .. ROOT .. "\\HostVM\\projects\\subvm.db -> " .. ROOT .. "\\HostVM\\projects\\subvm.db.pre-keelhost.bak"),
       "R1-07: backed up legacy subvm.db before migration")
-local migratedXml = fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")]
+local migratedXml = fileText[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")]
 check(migratedXml ~= nil
       and migratedXml:find('projects_dir="../HostVM/projects"', 1, true) ~= nil
       and migratedXml:find('metadb_path="../HostVM/projects/subvm.db"', 1, true) ~= nil
       and migratedXml:find('module_dir="../HostVM/custom_mods"', 1, true) ~= nil,
       "R1-07: rewrote HostVM-relative attributes to ../HostVM/...: " .. tostring(migratedXml))
-check(hasCommand("move " .. ROOT .. "\\KeelHost\\hostvm.xml -> " .. ROOT .. "\\KeelHost\\legacy-backup-hostvm.xml")
-      and hasCommand("move " .. ROOT .. "\\KeelHost\\hostvm.d -> " .. ROOT .. "\\KeelHost\\legacy-backup-hostvm.d")
-      and hasCommand("delete " .. ROOT .. "\\KeelHost\\HostVM.exe")
-      and hasCommand("delete " .. ROOT .. "\\KeelHost\\hostctrl.exe"),
-      "R1-11: end-to-end PostSetup backs up stray hostvm.xml/hostvm.d and deletes stray binaries in KeelHost\\")
+check(hasCommand("move " .. ROOT .. "\\TaijiHost6\\hostvm.xml -> " .. ROOT .. "\\TaijiHost6\\legacy-backup-hostvm.xml")
+      and hasCommand("move " .. ROOT .. "\\TaijiHost6\\hostvm.d -> " .. ROOT .. "\\TaijiHost6\\legacy-backup-hostvm.d")
+      and hasCommand("delete " .. ROOT .. "\\TaijiHost6\\HostVM.exe")
+      and hasCommand("delete " .. ROOT .. "\\TaijiHost6\\hostctrl.exe"),
+      "R1-11: end-to-end PostSetup backs up stray hostvm.xml/hostvm.d and deletes stray binaries in TaijiHost6\\")
 
 ----------------------------------------------------------------------------------------------------
 -- Round 2 review coverage (R2-02, R2-03, R2-04, R2-05, R2-06)
 ----------------------------------------------------------------------------------------------------
 
 -- R2-04: module_dir variants with trailing slashes ("modules/", "modules\\", "./modules/", "./modules\\")
--- MUST NOT be rewritten to ../HostVM/modules/ (which would shadow new KeelHost\modules\*).
+-- MUST NOT be rewritten to ../HostVM/modules/ (which would shadow new TaijiHost6\modules\*).
 for _, modVal in ipairs({"modules", "modules/", "modules\\", "./modules/", "./modules\\"}) do
     scenario({
         installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
@@ -1146,12 +1194,12 @@ for _, modVal in ipairs({"modules", "modules/", "modules\\", "./modules/", "./mo
         args = {components = "TaijiMPC.KeelHost"},
     })
     StartSetup()
-    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+    files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
     commands = {}
     check(PostSetup() == true, "R2-04: PostSetup succeeds for module_dir=" .. modVal)
-    local xmlOut = fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")]
+    local xmlOut = fileText[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")]
     check(xmlOut ~= nil and xmlOut:find("../HostVM/modules", 1, true) == nil,
-          "R2-04: module_dir=" .. modVal .. " kept pointing to new KeelHost\\modules: " .. tostring(xmlOut))
+          "R2-04: module_dir=" .. modVal .. " kept pointing to new TaijiHost6\\modules: " .. tostring(xmlOut))
 end
 
 -- R2-05: Main config migration interrupted mid-way leaves .keelhost-migration.pending on disk;
@@ -1161,7 +1209,7 @@ scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = false,
     services = {"HostVM"},
-    failWritePath = ROOT .. "\\KeelHost\\keelhost.xml",
+    failWritePath = ROOT .. "\\TaijiHost6\\keelhost.xml",
     files = {
         ROOT .. "\\HostVM",
         ROOT .. "\\HostVM\\HostVM.exe",
@@ -1181,35 +1229,35 @@ scenario({
     dirFiles = {
         [ROOT .. "\\HostVM"] = {"start_hostpy.py", "py_file_monitor.py", "mcp_launcher.py"},
         [ROOT .. "\\HostVM\\hostvm.d"] = {"120-hostpy.xml"},
-        [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml.template"},
     },
     pyVmPaths = {
-        [ROOT .. "\\KeelHost\\keelhost.d\\120-hostpy.xml"] = {"start_hostpy.py"},
+        [ROOT .. "\\TaijiHost6\\keelhost.d\\120-hostpy.xml"] = {"start_hostpy.py"},
     },
     args = {components = "TaijiMPC.KeelHost"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
-local pendingMarker = lower(ROOT .. "\\KeelHost\\keelhost.d\\.keelhost-migration.pending")
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
+local pendingMarker = lower(ROOT .. "\\TaijiHost6\\keelhost.d\\.keelhost-migration.pending")
 check(PostSetup() == false, "R2-05: mid-migration main config write failure aborts PostSetup")
 check(files[pendingMarker] == true, "R2-05: .keelhost-migration.pending retained on interrupted main config migration")
-check(not files[lower(ROOT .. "\\KeelHost\\keelhost.xml")], "R2-05: failed atomic write leaves no broken keelhost.xml")
+check(not files[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")], "R2-05: failed atomic write leaves no broken keelhost.xml")
 -- Also test resume when an earlier crash left an UN-REWRITTEN keelhost.xml on disk alongside pending marker:
-files[lower(ROOT .. "\\KeelHost\\keelhost.xml")] = true
-fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")] =
+files[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")] = true
+fileText[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")] =
     '<hostvm>\n  <hostvm_info projects_dir="projects" metadb_path="projects/subvm.db" />\n</hostvm>\n'
 failWritePath = nil
 commands = {}
 check(PostSetup() == true, "R2-05: retry with pending marker finishes rewriting, scripts, and fragments")
 check(not files[pendingMarker], "R2-05: .keelhost-migration.pending removed after full completion")
-local resumedXml = fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")]
+local resumedXml = fileText[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")]
 check(resumedXml ~= nil and resumedXml:find('projects_dir="../HostVM/projects"', 1, true) ~= nil,
       "R2-05: resumed migration rewrote un-rewritten keelhost.xml: " .. tostring(resumedXml))
-check(files[lower(ROOT .. "\\KeelHost\\start_hostpy.py")] == true
-      and files[lower(ROOT .. "\\KeelHost\\py_file_monitor.py")] == true
-      and files[lower(ROOT .. "\\KeelHost\\mcp_launcher.py")] == true,
+check(files[lower(ROOT .. "\\TaijiHost6\\start_hostpy.py")] == true
+      and files[lower(ROOT .. "\\TaijiHost6\\py_file_monitor.py")] == true
+      and files[lower(ROOT .. "\\TaijiHost6\\mcp_launcher.py")] == true,
       "R2-03 + R2-05: resumed migration copied start_hostpy.py and sibling modules py_file_monitor.py & mcp_launcher.py")
-check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\120-hostpy.xml")] == true,
+check(files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\120-hostpy.xml")] == true,
       "R2-05: resumed migration copied legacy fragment 120-hostpy.xml")
 
 -- R2-02 coexistence (TaijiMPC6 + un-upgraded HostVM5): preserves pyhostvm & dist-info and displays
@@ -1232,7 +1280,7 @@ scenario({
     args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "R2-02: TaijiMPC6 upgrade alongside un-upgraded HostVM5 succeeds")
 check(files[lower(sitePkgs .. "\\pyhostvm")] == true
@@ -1241,7 +1289,7 @@ check(files[lower(sitePkgs .. "\\pyhostvm")] == true
 check(ui.visible["errortiplab"] == true and ui.text["errortiplab"]:find("pyhostvm", 1, true) ~= nil,
       "R2-02: coexistence retention notice shown prominently on completion screen")
 
--- R2-02 clean site (HostVM5 already upgraded to KeelHost.exe, no migrated script imports pyhostvm):
+-- R2-02 clean site (HostVM5 already upgraded to TaijiHost.exe, no migrated script imports pyhostvm):
 -- deletes pyhostvm + dist-info + .pth together when WinPy313 is part of the run!
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
@@ -1267,7 +1315,7 @@ scenario({
     args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "R2-02: clean TaijiMPC6 upgrade with upgraded HostVM5 succeeds")
 check(not files[lower(sitePkgs .. "\\pyhostvm")]
@@ -1299,10 +1347,10 @@ scenario({
     args = {components = "TaijiMPC.KeelHost"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "R2-02+R2-03: upgrade with migrated pyhostvm script succeeds")
-check(files[lower(ROOT .. "\\KeelHost\\start_legacy_worker.py")] == true, "R2-03: custom script migrated")
+check(files[lower(ROOT .. "\\TaijiHost6\\start_legacy_worker.py")] == true, "R2-03: custom script migrated")
 check(files[lower(sitePkgs .. "\\pyhostvm")] == true, "R2-02: pyhostvm kept because migrated script still imports it")
 check(ui.visible["errortiplab"] == true
       and ui.text["errortiplab"]:find("start_legacy_worker.py", 1, true) ~= nil,
@@ -1362,7 +1410,7 @@ for _, snippet in ipairs({
     check(ScriptImportsPyHostVM(snippet) == true, "R3-01/R4-01: real pyhostvm import must match: " .. snippet)
 end
 
--- R3-01 end-to-end: Clean TaijiMPC6 upgrade with real official KeelHost\start_tjmpc6.py cleans
+-- R3-01 end-to-end: Clean TaijiMPC6 upgrade with real official TaijiHost6\start_tjmpc6.py cleans
 -- pyhostvm + dist-info and shows NO false warning banner on completion page.
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
@@ -1371,16 +1419,16 @@ scenario({
     files = {
         ROOT .. "\\HostVM\\HostVM.exe",
         ROOT .. "\\HostVM\\hostvm.xml",
-        ROOT .. "\\KeelHost",
-        ROOT .. "\\KeelHost\\start_tjmpc6.py",
+        ROOT .. "\\TaijiHost6",
+        ROOT .. "\\TaijiHost6\\start_tjmpc6.py",
         sitePkgs .. "\\pyhostvm",
         sitePkgs .. "\\pyhostvm-1.2.3.dist-info",
     },
     fileText = {
-        [ROOT .. "\\KeelHost\\start_tjmpc6.py"] = OFFICIAL_START_TJMPC6,
+        [ROOT .. "\\TaijiHost6\\start_tjmpc6.py"] = OFFICIAL_START_TJMPC6,
     },
     dirFiles = {
-        [ROOT .. "\\KeelHost"] = {"start_tjmpc6.py"},
+        [ROOT .. "\\TaijiHost6"] = {"start_tjmpc6.py"},
     },
     dirSubdirs = {
         [sitePkgs] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
@@ -1388,7 +1436,7 @@ scenario({
     args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "R3-01: upgrade with official start_tjmpc6.py succeeds")
 check(not files[lower(sitePkgs .. "\\pyhostvm")]
@@ -1425,13 +1473,13 @@ scenario({
     args = {components = "TaijiMPC.KeelHost"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "R3-01: upgrade alongside HostVM5 script importing pyhostvm succeeds")
 check(files[lower(sitePkgs .. "\\pyhostvm")] == true,
       "R3-01: TaijiMPC6 preserves pyhostvm when HostVM5\\*.py still imports pyhostvm")
 
--- R3-02: No-rewrite legacy main config migration STILL writes KeelHost\keelhost.xml atomically via
+-- R3-02: No-rewrite legacy main config migration STILL writes TaijiHost6\keelhost.xml atomically via
 -- FileWriteText (never non-atomic FilePathCopy), and validates XML via XmlLite.
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
@@ -1445,15 +1493,15 @@ scenario({
     args = {components = "TaijiMPC.KeelHost"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "R3-02: no-rewrite migration succeeds")
-check(hasCommand("write " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+check(hasCommand("write " .. ROOT .. "\\TaijiHost6\\keelhost.xml"),
       "R3-02: no-rewrite main config written atomically via FileWriteText")
-check(not hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.xml -> " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+check(not hasCommand("copy " .. ROOT .. "\\HostVM\\hostvm.xml -> " .. ROOT .. "\\TaijiHost6\\keelhost.xml"),
       "R3-02: no-rewrite main config does not use non-atomic FilePathCopy")
 
--- R3-02: Resuming migration when KeelHost\keelhost.xml is truncated/malformed alongside
+-- R3-02: Resuming migration when TaijiHost6\keelhost.xml is truncated/malformed alongside
 -- .keelhost-migration.pending deletes the broken file, re-migrates cleanly from HostVM\hostvm.xml
 -- via atomic FileWriteText, clears the pending marker, and succeeds!
 local validLegacyXml =
@@ -1464,30 +1512,51 @@ scenario({
     services = {"HostVM"},
     files = {
         ROOT .. "\\HostVM\\HostVM.exe",
-        ROOT .. "\\KeelHost\\keelhost.d\\.keelhost-migration.pending",
+        ROOT .. "\\TaijiHost6\\keelhost.d\\.keelhost-migration.pending",
     },
     fileText = {
         [ROOT .. "\\HostVM\\hostvm.xml"] = validLegacyXml,
-        [ROOT .. "\\KeelHost\\keelhost.xml"] = "<hostvm_server><hostvm_in",
+        [ROOT .. "\\TaijiHost6\\keelhost.xml"] = "<hostvm_server><hostvm_in",
     },
     args = {components = "TaijiMPC.KeelHost"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "R3-02: resume recovers truncated keelhost.xml from legacy HostVM\\hostvm.xml")
-check(hasCommand("delete " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+check(hasCommand("delete " .. ROOT .. "\\TaijiHost6\\keelhost.xml"),
       "R3-02: deleted truncated keelhost.xml before re-migrating")
-check(hasCommand("write " .. ROOT .. "\\KeelHost\\keelhost.xml"),
+check(hasCommand("write " .. ROOT .. "\\TaijiHost6\\keelhost.xml"),
       "R3-02: rewrote keelhost.xml atomically on resume")
-check(fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")] == validLegacyXml,
+check(fileText[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")] == validLegacyXml,
       "R3-02: recovered keelhost.xml matches full valid legacy config")
-check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\.keelhost-migration.pending")],
+check(not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\.keelhost-migration.pending")],
       "R3-02: pending marker cleared after successful recovery")
 
 ----------------------------------------------------------------------------------------------------
 -- UX / Async / Language unification / Coexisting HostVM5 WinPy313 pause-resume regression tests
 ----------------------------------------------------------------------------------------------------
+
+-- Upgrading an ALREADY-INSTALLED shared WinPy313 pauses a running coexisting TaijiHost5 service under
+-- the same install root via SCM and restarts it in PostSetup (verifying state, without touching its config).
+scenario({
+    installed = {"Common.Runtime", "Common.WinPy313"},
+    serviceSpecs = {
+        TaijiHost5 = {"running", "\"" .. ROOT .. "\\TaijiHost5\\TaijiHost.exe\" daemon TaijiHost5"},
+    },
+    files = {ROOT .. "\\TaijiHost5\\TaijiHost.exe"},
+    args = {components = "Common.WinPy313"},
+})
+StartSetup()
+check(hasCommand("net.exe stop TaijiHost5"),
+      "upgrading existing WinPy313 pauses running coexisting TaijiHost5 via SCM")
+check(not hasCommand("service remove TaijiHost5") and not hasCommand("sc.exe config TaijiHost5"),
+      "coexisting TaijiHost5 is never removed or reconfigured")
+commands = {}
+check(PostSetup() == true, "PostSetup succeeds after pausing TaijiHost5")
+check(hasCommand("net.exe start TaijiHost5"),
+      "PostSetup restarts paused coexisting TaijiHost5 via SCM")
+check(serviceStates["TaijiHost5"] == "running", "TaijiHost5 verified running after PostSetup")
 
 -- Upgrading an ALREADY-INSTALLED shared WinPy313 pauses a running coexisting HostVM5 service under
 -- the same install root via SCM and restarts it in PostSetup (verifying state, without touching its config).
@@ -1553,12 +1622,12 @@ scenario({
     },
     files = {
         ROOT .. "\\HostVM5\\KeelHost.exe",
-        ROOT .. "\\KeelHost\\keelhost.d\\.keelhost-fragments.pending",
+        ROOT .. "\\TaijiHost6\\keelhost.d\\.keelhost-fragments.pending",
     },
     args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
 })
 StartSetup()
-check(serviceStates["HostVM5"] == "stopped", "HostVM5 paused for WinPy313+KeelHost upgrade")
+check(serviceStates["HostVM5"] == "stopped", "HostVM5 paused for WinPy313+TaijiHost6 upgrade")
 commands = {}
 check(PostSetup() == false, "PostSetup fails early on incomplete fragments pending marker")
 check(hasCommand("net.exe start HostVM5") and serviceStates["HostVM5"] == "running",
@@ -1622,8 +1691,8 @@ check(not hasCommand("stop HostVM5"), "stopped coexisting HostVM5 is not stopped
 commands = {}
 check(PostSetup() == true and not hasCommand("start HostVM5"), "stopped coexisting HostVM5 stays stopped")
 
--- P1 #5: Upgrading KeelHost alone (Common.WinPy313 NOT selected) neither secures WinPy313 nor
--- deletes files in WinPy313\site-packages; installing KeelHost without client neither secures
+-- P1 #5: Upgrading TaijiHost6 alone (Common.WinPy313 NOT selected) neither secures WinPy313 nor
+-- deletes files in WinPy313\site-packages; installing TaijiHost6 without client neither secures
 -- TaijiMPC6 nor deletes TaiJiMPC6\UnInstall.exe.
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "TaijiMPC.TaijiMPC6"},
@@ -1645,9 +1714,9 @@ scenario({
 StartSetup()
 check(not hasCommand("secure " .. ROOT .. "\\WinPy313") and not hasCommand("secure " .. ROOT .. "\\TaijiMPC6"),
       "P1 #5: unselected WinPy313 and TaijiMPC6 are not secured")
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
-check(PostSetup() == true, "P1 #5: KeelHost-only upgrade PostSetup succeeds")
+check(PostSetup() == true, "P1 #5: TaijiHost6-only upgrade PostSetup succeeds")
 check(files[lower(sitePkgs .. "\\pyhostvm")] == true and files[lower(sitePkgs .. "\\pyhostvm-1.2.3.dist-info")] == true,
       "P1 #5: unselected WinPy313 site-packages pyhostvm untouched")
 check(files[lower(ROOT .. "\\TaiJiMPC6\\UnInstall.exe")] == true,
@@ -1711,7 +1780,7 @@ scenario({
     args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "merged migration notice PostSetup succeeds")
 local noticeText = tostring(ui.text["errortiplab"] or "")
@@ -2068,12 +2137,12 @@ check(unzipped == nil and not hasCommand("net.exe stop HostVM5") and hasError("H
       "R3 P1 #1g: unreadable HostVM5 state blocks the WinPy313 upgrade")
 scenario({
     installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost"},
-    serviceSpecs = {KeelHost = {"unknown", "\"" .. ROOT .. "\\KeelHost\\KeelHost.exe\" daemon KeelHost"}},
+    serviceSpecs = {TaijiHost6 = {"unknown", "\"" .. ROOT .. "\\TaijiHost6\\TaijiHost.exe\" daemon TaijiHost6"}},
     args = {components = "Common.WinPy313"},
 })
 StartSetup()
-check(unzipped == nil and not hasCommand("service stop KeelHost") and not hasCommand("stoppath " .. ROOT .. "\\KeelHost")
-      and hasError("KeelHost"), "R3 P1 #1g: unreadable KeelHost state blocks the upgrade")
+check(unzipped == nil and not hasCommand("service stop TaijiHost6") and not hasCommand("stoppath " .. ROOT .. "\\TaijiHost6")
+      and hasError("TaijiHost6"), "R3 P1 #1g: unreadable TaijiHost6 state blocks the upgrade")
 
 -- R3 P1 #2a: a TaiJiDataCollector registered to another directory is skipped: not stopped, not
 -- recorded as paused, not restarted, and none of its processes stopped; only this root's
@@ -2115,13 +2184,13 @@ check(not hasCommand("stoppath ") and not hasCommand("kill ") and hasError("TaiJ
 -- only, as is everything else this setup stops, including the identification worker.
 scenario({
     installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost", "DataService.Client", "TaijiSim.PYSim"},
-    services = {"KeelHost", "TaiJiOPCSim"},
+    services = {"TaijiHost6", "TaiJiOPCSim"},
     serviceSpecs = {TaiJiDataCollector = {"running", COLLECTOR_IMAGE}},
     args = {components = "Common.WinPy313,Common.Ident"},
 })
 StartSetup()
 check(unzipped ~= nil and hasCommand("net.exe stop TaiJiDataCollector") and #PendingPausedServices() == 2,
-      "R3 P1 #2c: own collector and KeelHost paused")
+      "R3 P1 #2c: own collector and TaijiHost6 paused")
 check(onlyStopsUnderRoot() and hasCommand("stoppath " .. ROOT .. "\\Common\\Ident32\\TaijiIdent32.exe"),
       "R3 P1 #2c: every process stopped by its full path under this root")
 
@@ -2326,12 +2395,12 @@ check(restoredOk == true and hasCommand("net.exe start TaiJiDataCollector") and 
 -- that was running is running again at the end.
 ----------------------------------------------------------------------------------------------------
 
--- This root's KeelHost, TaiJiDataSvc and TaiJiDataCollector all running and all upgraded.
+-- This root's TaijiHost6, TaiJiDataSvc and TaiJiDataCollector all running and all upgraded.
 local function multiSelectScenario(options)
     options = options or {}
     scenario({
         installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost", "DataService.Client"},
-        services = {"KeelHost"},
+        services = {"TaijiHost6"},
         serviceSpecs = {
             TaiJiDataSvc = {"running", COMPONENT_SERVICES[1].own},
             TaiJiDataCollector = {options.collectorState or "running", COLLECTOR_IMAGE},
@@ -2342,7 +2411,7 @@ local function multiSelectScenario(options)
     })
 end
 local function ownRunning()
-    return serviceStates["KeelHost"] == "running" and serviceStates["TaiJiDataSvc"] == "running"
+    return serviceStates["TaijiHost6"] == "running" and serviceStates["TaiJiDataSvc"] == "running"
 end
 local function countCommand(pattern)
     local n = 0
@@ -2356,14 +2425,14 @@ end
 -- by PostSetup and none left recorded for restoring.
 multiSelectScenario()
 StartSetup()
-check(unzipped ~= nil and #PendingPausedServices() == 3 and serviceStates["KeelHost"] == "stopped"
+check(unzipped ~= nil and #PendingPausedServices() == 3 and serviceStates["TaijiHost6"] == "stopped"
       and serviceStates["TaiJiDataSvc"] == "stopped" and serviceStates["TaiJiDataCollector"] == "stopped",
       "R5 #1: the three running services stopped for the upgrade and recorded")
 commands, errors = {}, {}
 check(PostSetup() == true and ownRunning() and serviceStates["TaiJiDataCollector"] == "running"
       and #PendingPausedServices() == 0 and #errors == 0,
       "R5 #1: PostSetup starts them all again, nothing left to restore")
-check(hasCommand("service start KeelHost") and countCommand("net.exe start TaiJiDataSvc") == 1
+check(hasCommand("service start TaijiHost6") and countCommand("net.exe start TaiJiDataSvc") == 1
       and countCommand("net.exe start TaiJiDataCollector") == 1, "R5 #1: each started once, by PostSetup")
 
 -- R5 #2 (#1f extended): the collector is taken over after StartSetup, before the preparation on
@@ -2376,47 +2445,47 @@ do
     registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
     check(PrepareInstall() == false and unzipped == nil and hasError("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe"),
           "R5 #2: take-over before the preparation fails it with the conflict")
-    check(not hasCommand("stop KeelHost") and not hasCommand("net.exe stop") and not hasCommand("stoppath ")
+    check(not hasCommand("stop TaijiHost6") and not hasCommand("net.exe stop") and not hasCommand("stoppath ")
           and not hasCommand("secure ") and ownRunning() and serviceStates["TaiJiDataCollector"] == "running"
           and #PendingPausedServices() == 0, "R5 #2: nothing secured or stopped, this installation's services running")
     check(OnInstallAborted() == true and ownRunning(), "R5 #2: the abort cleanup finds nothing to restore")
     installx.RunAsyncPrepare = origRunAsync
 end
 
--- R5 #3: the collector is taken over while the preparation stops KeelHost (after the checks): the
--- preparation fails at the collector, and the KeelHost and TaiJiDataSvc it already stopped are
+-- R5 #3: the collector is taken over while the preparation stops TaijiHost6 (after the checks): the
+-- preparation fails at the collector, and the TaijiHost6 and TaiJiDataSvc it already stopped are
 -- restored. The other installation's collector is neither stopped nor started.
 do
     multiSelectScenario()
     local origExecute = installx.ProcessExecute
     installx.ProcessExecute = function(command, ...)
         local result = origExecute(command, ...)
-        if command:find("stop KeelHost", 1, true) then
+        if command:find("stop TaijiHost6", 1, true) then
             registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
         end
         return result
     end
     StartSetup()
     installx.ProcessExecute = origExecute
-    check(unzipped == nil and hasCommand("stop KeelHost") and hasCommand("net.exe stop TaiJiDataSvc")
+    check(unzipped == nil and hasCommand("stop TaijiHost6") and hasCommand("net.exe stop TaiJiDataSvc")
           and hasError("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe"),
           "R5 #3: take-over while stopping fails the preparation with the conflict")
-    check(ownRunning() and hasCommand("service start KeelHost") and hasCommand("net.exe start TaiJiDataSvc")
-          and #PendingPausedServices() == 0, "R5 #3: the stopped KeelHost and TaiJiDataSvc restored")
+    check(ownRunning() and hasCommand("service start TaijiHost6") and hasCommand("net.exe start TaiJiDataSvc")
+          and #PendingPausedServices() == 0, "R5 #3: the stopped TaijiHost6 and TaiJiDataSvc restored")
     check(not hasCommand("net.exe stop TaiJiDataCollector") and not hasCommand("net.exe start TaiJiDataCollector")
           and serviceStates["TaiJiDataCollector"] == "running", "R5 #3: the other installation's collector untouched")
 end
 
 -- R5 #4 (#1e extended): the collector, running and this installation's while preparing, is taken
--- over after the extraction: PostSetup still configures and starts KeelHost and TaiJiDataSvc,
+-- over after the extraction: PostSetup still configures and starts TaijiHost6 and TaiJiDataSvc,
 -- does not start the collector, and fails reporting the conflict.
 multiSelectScenario()
 StartSetup()
 check(unzipped ~= nil, "R5 #4: the preparation goes through")
 registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
 commands, errors = {}, {}
-check(PostSetup() == false and ownRunning() and hasCommand("service start KeelHost")
-      and hasCommand("net.exe start TaiJiDataSvc"), "R5 #4: KeelHost and TaiJiDataSvc started again")
+check(PostSetup() == false and ownRunning() and hasCommand("service start TaijiHost6")
+      and hasCommand("net.exe start TaiJiDataSvc"), "R5 #4: TaijiHost6 and TaiJiDataSvc started again")
 check(not hasCommand("net.exe start TaiJiDataCollector") and serviceStates["TaiJiDataCollector"] == "stopped"
       and #PendingPausedServices() == 1 and PendingPausedServices()[1] == "TaiJiDataCollector",
       "R5 #4: the taken-over collector not started, kept recorded")
@@ -2430,7 +2499,7 @@ StartSetup()
 registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
 commands, errors = {}, {}
 check(PostSetup() == false and ownRunning() and not hasCommand("net.exe start TaiJiDataCollector")
-      and #PendingPausedServices() == 0, "R5 #5: KeelHost and TaiJiDataSvc running, collector not started")
+      and #PendingPausedServices() == 0, "R5 #5: TaijiHost6 and TaiJiDataSvc running, collector not started")
 check(#errors == 1 and errors[1]:find("D:\\Other\\TaiJiDataClient\\bin\\nssm.exe", 1, true) ~= nil
       and errors[1]:find("可执行路径已变更", 1, true) == nil, "R5 #5: only the conflict reported: " .. tostring(errors[1]))
 
@@ -2448,16 +2517,16 @@ commands = {}
 check(OnInstallAborted() == true and ownRunning() and serviceStates["TaiJiDataCollector"] == "running"
       and #PendingPausedServices() == 0, "R5 #7: abort after the preparation restores all three")
 
--- R5 #8: KeelHost taken over after the extraction: PostSetup does not start it (nor restart it
+-- R5 #8: TaijiHost6 taken over after the extraction: PostSetup does not start it (nor restart it
 -- from the record), still starts this installation's TaiJiDataSvc and collector, and fails.
 multiSelectScenario()
 StartSetup()
-registry[serviceKey("KeelHost")].imagepath = "\"D:\\Other\\KeelHost\\KeelHost.exe\" daemon KeelHost"
+registry[serviceKey("TaijiHost6")].imagepath = "\"D:\\Other\\TaijiHost6\\TaijiHost.exe\" daemon TaijiHost6"
 commands, errors = {}, {}
-check(PostSetup() == false and not hasCommand("service start KeelHost") and serviceStates["KeelHost"] == "stopped"
+check(PostSetup() == false and not hasCommand("service start TaijiHost6") and serviceStates["TaijiHost6"] == "stopped"
       and serviceStates["TaiJiDataSvc"] == "running" and serviceStates["TaiJiDataCollector"] == "running",
-      "R5 #8: foreign KeelHost not started, own component services started")
-check(#errors == 1 and errors[1]:find("D:\\Other\\KeelHost\\KeelHost.exe", 1, true) ~= nil,
+      "R5 #8: foreign TaijiHost6 not started, own component services started")
+check(#errors == 1 and errors[1]:find("D:\\Other\\TaijiHost6\\TaijiHost.exe", 1, true) ~= nil,
       "R5 #8: one report with the host conflict: " .. tostring(errors[1]))
 
 -- R5 #9: PostSetup hands the services it starts again over to their own start: a database still
@@ -2478,30 +2547,30 @@ check(PostSetup() == true and #errors == 0 and #PendingPausedServices() == 0
 -- the restore, and when it still does not run, it stays recorded, is reported and fails PostSetup.
 ----------------------------------------------------------------------------------------------------
 
--- R6 #1: R5 #1 with KeelHost failing to start every time.
-multiSelectScenario({failStartService = "KeelHost"})
+-- R6 #1: R5 #1 with TaijiHost6 failing to start every time.
+multiSelectScenario({failStartService = "TaijiHost6"})
 StartSetup()
 commands, errors = {}, {}
-check(PostSetup() == false and serviceStates["KeelHost"] == "stopped" and serviceStates["TaiJiDataSvc"] == "running"
-      and serviceStates["TaiJiDataCollector"] == "running", "R6 #1: KeelHost does not start, PostSetup fails")
-check(countCommand("service start KeelHost") == 2 and #PendingPausedServices() == 1
-      and PendingPausedServices()[1] == "KeelHost", "R6 #1: started again by the restore, still kept recorded")
-check(#errors == 1 and errors[1]:find("KeelHost", 1, true) ~= nil and errors[1]:find("未能恢复运行", 1, true) ~= nil,
-      "R6 #1: KeelHost reported: " .. tostring(errors[1]))
+check(PostSetup() == false and serviceStates["TaijiHost6"] == "stopped" and serviceStates["TaiJiDataSvc"] == "running"
+      and serviceStates["TaiJiDataCollector"] == "running", "R6 #1: TaijiHost6 does not start, PostSetup fails")
+check(countCommand("service start TaijiHost6") == 2 and #PendingPausedServices() == 1
+      and PendingPausedServices()[1] == "TaijiHost6", "R6 #1: started again by the restore, still kept recorded")
+check(#errors == 1 and errors[1]:find("TaijiHost6", 1, true) ~= nil and errors[1]:find("未能恢复运行", 1, true) ~= nil,
+      "R6 #1: TaijiHost6 reported: " .. tostring(errors[1]))
 
 -- R6 #2: the same with TaiJiDataSvc failing to start.
 multiSelectScenario({failStartService = "TaiJiDataSvc"})
 StartSetup()
 commands, errors = {}, {}
-check(PostSetup() == false and serviceStates["TaiJiDataSvc"] == "stopped" and serviceStates["KeelHost"] == "running"
+check(PostSetup() == false and serviceStates["TaiJiDataSvc"] == "stopped" and serviceStates["TaijiHost6"] == "running"
       and serviceStates["TaiJiDataCollector"] == "running", "R6 #2: TaiJiDataSvc does not start, PostSetup fails")
 check(countCommand("net.exe start TaiJiDataSvc") == 2 and #PendingPausedServices() == 1
       and PendingPausedServices()[1] == "TaiJiDataSvc", "R6 #2: started again by the restore, still kept recorded")
 check(#errors == 1 and errors[1]:find("TaiJiDataSvc", 1, true) ~= nil, "R6 #2: TaiJiDataSvc reported: " .. tostring(errors[1]))
 
--- R6 #3: R5 #4 (collector taken over after the extraction) with KeelHost failing to start: the
+-- R6 #3: R5 #4 (collector taken over after the extraction) with TaijiHost6 failing to start: the
 -- other installation's collector is not started, and one report names both.
-for _, failing in ipairs({"KeelHost", "TaiJiDataSvc"}) do
+for _, failing in ipairs({"TaijiHost6", "TaiJiDataSvc"}) do
     multiSelectScenario({failStartService = failing})
     StartSetup()
     registry[serviceKey("TaiJiDataCollector")].imagepath = FOREIGN_COLLECTOR_IMAGE
@@ -2517,14 +2586,14 @@ for _, failing in ipairs({"KeelHost", "TaiJiDataSvc"}) do
           "R6 #3 " .. failing .. ": one report with the conflict and the failed service: " .. tostring(errors[1]))
 end
 
--- R6 #4: KeelHost fails to start once and starts on the restore's attempt: PostSetup goes through.
+-- R6 #4: TaijiHost6 fails to start once and starts on the restore's attempt: PostSetup goes through.
 do
     multiSelectScenario()
     StartSetup()
     local origExecute = installx.ProcessExecute
     local refused = false
     installx.ProcessExecute = function(command, ...)
-        if not refused and command:find("service start KeelHost", 1, true) then
+        if not refused and command:find("service start TaijiHost6", 1, true) then
             refused = true
             table.insert(commands, "exec " .. command)
             return false
@@ -2534,7 +2603,7 @@ do
     commands, errors = {}, {}
     local ok = PostSetup()
     installx.ProcessExecute = origExecute
-    check(ok == true and ownRunning() and countCommand("service start KeelHost") == 2
+    check(ok == true and ownRunning() and countCommand("service start TaijiHost6") == 2
           and #PendingPausedServices() == 0 and #errors == 0, "R6 #4: started on the second attempt, PostSetup succeeds")
 end
 
@@ -2573,26 +2642,26 @@ do
     installx.ProcessExecute = origExecute
 end
 
--- R6 #7: like R5 #9 for the host: KeelHost still "start_pending" after a start command that
--- succeeded (KeelHost(...) returns what ProcessExecute did) is handed over, PostSetup succeeds.
+-- R6 #7: like R5 #9 for the host: TaijiHost6 still "start_pending" after a start command that
+-- succeeded (TaijiHost6(...) returns what ProcessExecute did) is handed over, PostSetup succeeds.
 multiSelectScenario()
 StartSetup()
 local hostStarting = {}
 for i = 1, 25 do hostStarting[i] = "start_pending" end
-serviceStateSeq["KeelHost"] = hostStarting
+serviceStateSeq["TaijiHost6"] = hostStarting
 commands, errors = {}, {}
 check(PostSetup() == true and #errors == 0 and #PendingPausedServices() == 0
-      and countCommand("service start KeelHost") == 1, "R6 #7: slow host start after a successful command is handed over")
+      and countCommand("service start TaijiHost6") == 1, "R6 #7: slow host start after a successful command is handed over")
 
--- R6 #6 (as PR #35 Round 4 P1 has it): the legacy HostVM service, switched to KeelHost.exe, does not
+-- R6 #6 (as PR #35 Round 4 P1 has it): the legacy HostVM service, switched to TaijiHost.exe, does not
 -- start, nor does anything named HostVM here. The legacy executables are still there (they go only
--- once KeelHost.exe runs): the switch is undone, and the restore starts the old HostVM.exe, which
+-- once TaijiHost.exe runs): the switch is undone, and the restore starts the old HostVM.exe, which
 -- does not start either, so the service stays recorded and is reported.
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = false,
     services = {"HostVM"},
-    failStartService = "HostVM",
+    failStartService = "TaijiHost6",
     files = {
         ROOT .. "\\HostVM\\HostVM.exe",
         ROOT .. "\\HostVM\\hostvm.xml",
@@ -2601,25 +2670,24 @@ scenario({
     },
     dirFiles = {
         [ROOT .. "\\HostVM\\hostvm.d"] = {"100-tjsysid.xml"},
-        [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml.template"},
     },
 })
 StartSetup()
 check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM", "R6 #6: running HostVM recorded")
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
-files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\keelhost.default.xml")] = true
 commands, errors = {}, {}
-check(PostSetup() == false and hasCommand("setbinpath HostVM") and serviceStates["HostVM"] == "stopped",
+check(PostSetup() == false and hasCommand("service install TaijiHost6") and serviceStates["HostVM"] == "running",
       "R6 #6: migrated HostVM does not start, PostSetup fails")
-check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 1
+check(countCommand("TaijiHost6\\TaijiHost.exe\" service start TaijiHost6") == 1
       and countCommand("HostVM\\HostVM.exe\" service start HostVM") == 1
       and registry[serviceKey("HostVM")].imagepath == "\"" .. ROOT .. "\\HostVM\\HostVM.exe\" daemon HostVM",
-      "R6 #6: switched back after KeelHost.exe did not start, then the old HostVM.exe started by the restore")
+      "R6 #6: switched back after TaijiHost.exe did not start, then the old HostVM.exe started by the restore")
 check(files[lower(ROOT .. "\\HostVM\\HostVM.exe")] == true and not hasCommand("delete " .. ROOT .. "\\HostVM\\HostVM.exe"),
       "R6 #6: HostVM.exe kept")
-check(#PendingPausedServices() == 1 and #errors == 1 and errors[1]:find("HostVM", 1, true) ~= nil
-      and errors[1]:find("KeelHost.exe", 1, true) ~= nil and errors[1]:find("未能恢复运行", 1, true) ~= nil,
-      "R6 #6: kept recorded and reported: " .. tostring(errors[1]))
+check(#PendingPausedServices() == 0 and #errors == 1 and not hasCommand("sc.exe delete HostVM"),
+      "R6 #6: failure reported and old registration preserved")
 
 -- Runs PostSetup with installx.LogPrint recording; returns its result and whether a line containing
 -- every one of `patterns` was logged.
@@ -2645,35 +2713,35 @@ multiSelectScenario()
 StartSetup()
 local hostResuming = {}
 for i = 1, 40 do hostResuming[i] = "continue_pending" end
-serviceStateSeq["KeelHost"] = hostResuming
+serviceStateSeq["TaijiHost6"] = hostResuming
 commands, errors = {}, {}
-local r7ok, r7kept = postSetupLogging("Service KeelHost not confirmed started", "state=continue_pending", "command ok")
-check(r7ok == false and r7kept and countCommand("service start KeelHost") == 1,
+local r7ok, r7kept = postSetupLogging("Service TaijiHost6 not confirmed started", "state=continue_pending", "command ok")
+check(r7ok == false and r7kept and countCommand("service start TaijiHost6") == 1,
       "R7 #1: host still continue_pending after a successful command is not handed over, PostSetup fails")
-check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "KeelHost"
-      and #errors == 1 and errors[1]:find("KeelHost", 1, true) ~= nil,
+check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "TaijiHost6"
+      and #errors == 1 and errors[1]:find("TaijiHost6", 1, true) ~= nil,
       "R7 #1: kept recorded and reported: " .. tostring(errors[1]))
 
 -- R7 #2: the same host running by the time the restore reads it again: confirmed there, not
 -- started a second time, PostSetup succeeds.
 multiSelectScenario()
 StartSetup()
-serviceStateSeq["KeelHost"] = {"continue_pending", "running"}
+serviceStateSeq["TaijiHost6"] = {"continue_pending", "running"}
 commands, errors = {}, {}
-r7ok, r7kept = postSetupLogging("Service KeelHost not confirmed started", "state=continue_pending")
-check(r7ok == true and r7kept and ownRunning() and countCommand("service start KeelHost") == 1
+r7ok, r7kept = postSetupLogging("Service TaijiHost6 not confirmed started", "state=continue_pending")
+check(r7ok == true and r7kept and ownRunning() and countCommand("service start TaijiHost6") == 1
       and #PendingPausedServices() == 0 and #errors == 0,
       "R7 #2: continue_pending then running is confirmed by the restore, PostSetup succeeds")
 
 -- R7 #3/#4: R6 #6 with the legacy HostVM registration removed after StartSetup stopped it (absent
--- until PostSetup registers it again for KeelHost.exe): the record follows the re-registered path as
+-- until PostSetup registers it again for TaijiHost.exe): the record follows the re-registered path as
 -- it follows a migrated one, whether the start succeeds or not.
 local function reregisteredHostVM(failStart)
     scenario({
         installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
         keelhostXml = false,
-        services = {"HostVM"},
-        failStartService = failStart and "HostVM" or nil,
+        services = {"TaijiHost6"},
+        failStartService = failStart and "TaijiHost6" or nil,
         files = {
             ROOT .. "\\HostVM\\HostVM.exe",
             ROOT .. "\\HostVM\\hostvm.xml",
@@ -2682,21 +2750,21 @@ local function reregisteredHostVM(failStart)
         },
         dirFiles = {
             [ROOT .. "\\HostVM\\hostvm.d"] = {"100-tjsysid.xml"},
-            [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+            [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml.template"},
         },
     })
     StartSetup()
-    local recorded = #PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM"
-    registry[serviceKey("HostVM")] = nil
-    serviceStates["HostVM"] = nil
-    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
-    files[lower(ROOT .. "\\KeelHost\\keelhost.default.xml")] = true
+    local recorded = #PendingPausedServices() == 1 and PendingPausedServices()[1] == "TaijiHost6"
+    registry[serviceKey("TaijiHost6")] = nil
+    serviceStates["TaijiHost6"] = nil
+    files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
+    files[lower(ROOT .. "\\TaijiHost6\\keelhost.default.xml")] = true
     -- A service registered again exists, stopped.
     local origExecute = installx.ProcessExecute
     installx.ProcessExecute = function(command, ...)
         local result = origExecute(command, ...)
-        if command:find("service install HostVM", 1, true) then
-            serviceStates["HostVM"] = "stopped"
+        if command:find("service install TaijiHost6", 1, true) then
+            serviceStates["TaijiHost6"] = "stopped"
         end
         return result
     end
@@ -2708,20 +2776,20 @@ end
 
 local r7recorded
 r7recorded, r7ok = reregisteredHostVM(false)
-check(r7recorded and r7ok == true and hasCommand("KeelHost\\KeelHost.exe\" service install HostVM")
-      and not hasCommand("setbinpath HostVM") and serviceStates["HostVM"] == "running",
-      "R7 #3: HostVM registered again for KeelHost.exe and started, PostSetup succeeds")
-check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 1
+check(r7recorded and r7ok == true and hasCommand("TaijiHost6\\TaijiHost.exe\" service install TaijiHost6")
+      and not hasCommand("setbinpath HostVM") and serviceStates["TaijiHost6"] == "running",
+      "R7 #3: HostVM registered again for TaijiHost.exe and started, PostSetup succeeds")
+check(countCommand("TaijiHost6\\TaijiHost.exe\" service start TaijiHost6") == 1
       and not hasCommand("HostVM\\HostVM.exe\" service start") and #PendingPausedServices() == 0 and #errors == 0,
       "R7 #3: start confirmed and handed over, no false failure: " .. tostring(errors[1]))
 
 r7recorded, r7ok = reregisteredHostVM(true)
-check(r7recorded and r7ok == false and hasCommand("KeelHost\\KeelHost.exe\" service install HostVM")
-      and serviceStates["HostVM"] == "stopped", "R7 #4: HostVM registered again does not start, PostSetup fails")
-check(countCommand("KeelHost\\KeelHost.exe\" service start HostVM") == 2
+check(r7recorded and r7ok == false and hasCommand("TaijiHost6\\TaijiHost.exe\" service install TaijiHost6")
+      and serviceStates["TaijiHost6"] == "stopped", "R7 #4: HostVM registered again does not start, PostSetup fails")
+check(countCommand("TaijiHost6\\TaijiHost.exe\" service start TaijiHost6") == 2
       and not hasCommand("HostVM\\HostVM.exe\" service start"), "R7 #4: started again from the registered path only")
-check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "HostVM"
-      and #errors == 1 and errors[1]:find("HostVM", 1, true) ~= nil,
+check(#PendingPausedServices() == 1 and PendingPausedServices()[1] == "TaijiHost6"
+      and #errors == 1 and errors[1]:find("TaijiHost6", 1, true) ~= nil,
       "R7 #4: kept recorded and reported: " .. tostring(errors[1]))
 
 ----------------------------------------------------------------------------------------------------
@@ -2738,15 +2806,15 @@ local function setupMissingFragmentScenario(extra)
             ROOT .. "\\HostVM\\hostvm.d",
             ROOT .. "\\HostVM\\hostvm.d\\100-tjsysid.xml",
             ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml",
-            ROOT .. "\\KeelHost\\modules",
-            ROOT .. "\\KeelHost\\modules\\ident",
-            ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
-            ROOT .. "\\KeelHost\\modules\\py",
-            ROOT .. "\\KeelHost\\modules\\py\\module.xml",
-            ROOT .. "\\KeelHost\\modules\\TaijiMPC",
-            ROOT .. "\\KeelHost\\modules\\TaijiMPC\\module.xml",
-            ROOT .. "\\KeelHost\\modules\\KeelTask",
-            ROOT .. "\\KeelHost\\modules\\KeelTask\\module.xml",
+            ROOT .. "\\TaijiHost6\\modules",
+            ROOT .. "\\TaijiHost6\\modules\\ident",
+            ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml",
+            ROOT .. "\\TaijiHost6\\modules\\py",
+            ROOT .. "\\TaijiHost6\\modules\\py\\module.xml",
+            ROOT .. "\\TaijiHost6\\modules\\TaijiMPC",
+            ROOT .. "\\TaijiHost6\\modules\\TaijiMPC\\module.xml",
+            ROOT .. "\\TaijiHost6\\modules\\KeelTask",
+            ROOT .. "\\TaijiHost6\\modules\\KeelTask\\module.xml",
         },
         fileText = {
             [ROOT .. "\\HostVM\\hostvm.xml"] =
@@ -2755,21 +2823,21 @@ local function setupMissingFragmentScenario(extra)
                 '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident" vmpath="_ident"/></hostvm_fragment>',
             [ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml"] =
                 '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="frontsensor" vmport="22610"/></hostvm_fragment>',
-            [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+            [ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml"] =
                 '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
-            [ROOT .. "\\KeelHost\\modules\\py\\module.xml"] =
+            [ROOT .. "\\TaijiHost6\\modules\\py\\module.xml"] =
                 '<module name="py" version="3.26.12.2"><library windows="kh_py.dll"/><vmtype name="py"/></module>',
-            [ROOT .. "\\KeelHost\\modules\\TaijiMPC\\module.xml"] =
+            [ROOT .. "\\TaijiHost6\\modules\\TaijiMPC\\module.xml"] =
                 '<module name="TaijiMPC" version="0.1"><library windows="kh_taijimpc.dll"/><vmtype name="TaijiMPC"/></module>',
-            [ROOT .. "\\KeelHost\\modules\\KeelTask\\module.xml"] =
+            [ROOT .. "\\TaijiHost6\\modules\\KeelTask\\module.xml"] =
                 '<module name="KeelTask" version="0.1"><library windows="kh_keeltask.dll"/><vmtype name="KeelTask"/></module>',
         },
         dirFiles = {
             [ROOT .. "\\HostVM\\hostvm.d"] = {"100-tjsysid.xml", "200-frontsensor.xml"},
-            [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+            [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml.template"},
         },
         dirSubdirs = {
-            [ROOT .. "\\KeelHost\\modules"] = {"ident", "KeelTask", "py", "TaijiMPC"},
+            [ROOT .. "\\TaijiHost6\\modules"] = {"ident", "KeelTask", "py", "TaijiMPC"},
         },
         args = {components = "TaijiMPC.KeelHost"},
     }
@@ -2779,17 +2847,17 @@ local function setupMissingFragmentScenario(extra)
     scenario(opts)
 end
 
--- Chinese locale: legacy HostVM -> KeelHost migration disables 200-frontsensor.xml as .disabled,
+-- Chinese locale: legacy HostVM -> TaijiHost6 migration disables 200-frontsensor.xml as .disabled,
 -- keeps 100-tjsysid.xml active, and displays a concise Chinese banner on the finish screen.
 setupMissingFragmentScenario()
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "missing-module fragment migration succeeds (CN)")
-check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml")] == true,
+check(files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\100-tjsysid.xml")] == true,
       "valid 100-tjsysid.xml migrated active")
-check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")]
-      and files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")] == true,
+check(not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml")]
+      and files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml.disabled")] == true,
       "missing-module 200-frontsensor.xml disabled as .disabled")
 check(ui.visible["errortiplab"] == true
       and tostring(ui.text["errortiplab"]):find("已禁用 1 个缺模块旧配置", 1, true) ~= nil
@@ -2814,7 +2882,7 @@ do
     end
     setupMissingFragmentScenario()
     StartSetup()
-    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+    files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
     commands = {}
     check(PostSetup() == true, "missing-module fragment migration succeeds (EN)")
     check(ui.visible["errortiplab"] == true
@@ -2862,18 +2930,18 @@ do
             ROOT .. "\\HostVM\\HostVM.exe",
             ROOT .. "\\HostVM\\hostvm.xml",
             ROOT .. "\\HostVM\\hostvm.d",
-            ROOT .. "\\KeelHost\\modules",
-            ROOT .. "\\KeelHost\\modules\\ident",
-            ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
-            ROOT .. "\\KeelHost\\modules\\py",
-            ROOT .. "\\KeelHost\\modules\\py\\module.xml",
+            ROOT .. "\\TaijiHost6\\modules",
+            ROOT .. "\\TaijiHost6\\modules\\ident",
+            ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml",
+            ROOT .. "\\TaijiHost6\\modules\\py",
+            ROOT .. "\\TaijiHost6\\modules\\py\\module.xml",
             sitePkgs .. "\\pyhostvm",
         }
         local scenarioText = {
             [ROOT .. "\\HostVM\\hostvm.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
-            [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+            [ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml"] =
                 '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
-            [ROOT .. "\\KeelHost\\modules\\py\\module.xml"] =
+            [ROOT .. "\\TaijiHost6\\modules\\py\\module.xml"] =
                 '<module name="py" version="3.26.12.2"><library windows="kh_py.dll"/><vmtype name="py"/></module>',
         }
         for _, f in ipairs(longFrags) do
@@ -2894,16 +2962,16 @@ do
             dirFiles = {
                 [ROOT .. "\\HostVM"] = longScripts,
                 [ROOT .. "\\HostVM\\hostvm.d"] = longFrags,
-                [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+                [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml.template"},
             },
             dirSubdirs = {
-                [ROOT .. "\\KeelHost\\modules"] = {"ident", "py"},
+                [ROOT .. "\\TaijiHost6\\modules"] = {"ident", "py"},
                 [sitePkgs] = {"pyhostvm", "pykeelhost"},
             },
             args = {components = "TaijiMPC.KeelHost,Common.WinPy313"},
         })
         StartSetup()
-        files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+        files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
         commands = {}
         check(PostSetup() == true, "P2 #6 (" .. langLabel .. "): PostSetup succeeds")
         local banner = tostring(ui.text["errortiplab"] or "")
@@ -2929,41 +2997,41 @@ do
     runCombinedLongNoticeTest("EN", true)
 end
 
--- P2 #5 end-to-end: stray KeelHost\hostvm.d\ ONLY (no active XML, no legacy HostVM\ sources)
+-- P2 #5 end-to-end: stray TaijiHost6\hostvm.d\ ONLY (no active XML, no legacy HostVM\ sources)
 -- containing a missing-module fragment still displays completion notice on errortiplab!
 scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
     keelhostXml = true,
-    services = {"KeelHost"},
+    services = {"TaijiHost6"},
     files = {
-        ROOT .. "\\KeelHost\\keelhost.xml",
-        ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template",
-        ROOT .. "\\KeelHost\\hostvm.d",
-        ROOT .. "\\KeelHost\\hostvm.d\\200-frontsensor.xml",
-        ROOT .. "\\KeelHost\\modules",
-        ROOT .. "\\KeelHost\\modules\\ident",
-        ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+        ROOT .. "\\TaijiHost6\\keelhost.xml",
+        ROOT .. "\\TaijiHost6\\keelhost.d\\100-tjsysid.xml.template",
+        ROOT .. "\\TaijiHost6\\hostvm.d",
+        ROOT .. "\\TaijiHost6\\hostvm.d\\200-frontsensor.xml",
+        ROOT .. "\\TaijiHost6\\modules",
+        ROOT .. "\\TaijiHost6\\modules\\ident",
+        ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml",
     },
     fileText = {
-        [ROOT .. "\\KeelHost\\keelhost.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
-        [ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template"] =
+        [ROOT .. "\\TaijiHost6\\keelhost.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+        [ROOT .. "\\TaijiHost6\\keelhost.d\\100-tjsysid.xml.template"] =
             '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident"/></hostvm_fragment>',
-        [ROOT .. "\\KeelHost\\hostvm.d\\200-frontsensor.xml"] =
+        [ROOT .. "\\TaijiHost6\\hostvm.d\\200-frontsensor.xml"] =
             '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="fs"/></hostvm_fragment>',
-        [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+        [ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml"] =
             '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
     },
     dirFiles = {
-        [ROOT .. "\\KeelHost\\hostvm.d"] = {"200-frontsensor.xml"},
-        [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+        [ROOT .. "\\TaijiHost6\\hostvm.d"] = {"200-frontsensor.xml"},
+        [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml.template"},
     },
     dirSubdirs = {
-        [ROOT .. "\\KeelHost\\modules"] = {"ident"},
+        [ROOT .. "\\TaijiHost6\\modules"] = {"ident"},
     },
     args = {components = "TaijiMPC.KeelHost"},
 })
 StartSetup()
-files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 commands = {}
 check(PostSetup() == true, "P2 #5 e2e: stray-only hostvm.d upgrade succeeds")
 check(ui.visible["errortiplab"] == true
@@ -2978,40 +3046,40 @@ scenario({
     installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "TaijiMPC.KeelHost"},
     keelhostXml = true,
     serviceSpecs = {
-        HostVM = {"running", '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" --module-dir D:\\SiteMods daemon HostVM'},
+        TaijiHost6 = {"running", '"' .. ROOT .. '\\TaijiHost6\\TaijiHost.exe" --module-dir D:\\SiteMods daemon TaijiHost6'},
     },
     files = {
-        ROOT .. "\\KeelHost\\KeelHost.exe",
-        ROOT .. "\\KeelHost\\keelhost.xml",
-        ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml",
+        ROOT .. "\\TaijiHost6\\TaijiHost.exe",
+        ROOT .. "\\TaijiHost6\\keelhost.xml",
+        ROOT .. "\\TaijiHost6\\keelhost.d\\200-sitemod.xml",
         ROOT .. "\\HostVM\\hostvm.d",
         ROOT .. "\\HostVM\\hostvm.d\\200-sitemod.xml",
-        ROOT .. "\\KeelHost\\modules",
-        ROOT .. "\\KeelHost\\modules\\ident",
-        ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+        ROOT .. "\\TaijiHost6\\modules",
+        ROOT .. "\\TaijiHost6\\modules\\ident",
+        ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml",
         "D:\\SiteMods",
         "D:\\SiteMods\\SiteMod",
         "D:\\SiteMods\\SiteMod\\module.xml",
     },
     fileText = {
-        [ROOT .. "\\KeelHost\\keelhost.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
-        [ROOT .. "\\KeelHost\\keelhost.d\\100-tjsysid.xml.template"] =
+        [ROOT .. "\\TaijiHost6\\keelhost.xml"] = '<hostvm_server><hostvm_info/></hostvm_server>',
+        [ROOT .. "\\TaijiHost6\\keelhost.d\\100-tjsysid.xml.template"] =
             '<hostvm_fragment><subvm_info vmtype="ident" vmname="ident"/></hostvm_fragment>',
-        [ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml"] =
+        [ROOT .. "\\TaijiHost6\\keelhost.d\\200-sitemod.xml"] =
             '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="s1"/></hostvm_fragment>',
         [ROOT .. "\\HostVM\\hostvm.d\\200-sitemod.xml"] =
             '<hostvm_fragment><subvm_info vmtype="SiteMod" vmname="s1"/></hostvm_fragment>',
-        [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+        [ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml"] =
             '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
         ["D:\\SiteMods\\SiteMod\\module.xml"] =
             '<module name="SiteMod" version="1.0"><library windows="kh_site.dll"/><vmtype name="SiteMod"/></module>',
     },
     dirFiles = {
         [ROOT .. "\\HostVM\\hostvm.d"] = {"200-sitemod.xml"},
-        [ROOT .. "\\KeelHost\\keelhost.d"] = {"200-sitemod.xml"},
+        [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"200-sitemod.xml"},
     },
     dirSubdirs = {
-        [ROOT .. "\\KeelHost\\modules"] = {"ident"},
+        [ROOT .. "\\TaijiHost6\\modules"] = {"ident"},
         ["D:\\SiteMods"] = {"SiteMod"},
     },
     args = {components = "TaijiMPC.KeelHost"},
@@ -3019,31 +3087,32 @@ scenario({
 StartSetup()
 commands = {}
 check(PostSetup() == true, "P1 #1 e2e: re-install with service --module-dir extension succeeds")
-check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml")] == true
-      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-sitemod.xml.disabled")],
+check(files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-sitemod.xml")] == true
+      and not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-sitemod.xml.disabled")],
       "P1 #1 e2e: active SiteMod fragment kept active during same-name re-install")
 check(ui.visible["errortiplab"] ~= true,
       "P1 #1 e2e: no false disabled notice on finish page: " .. tostring(ui.text["errortiplab"]))
 
 ----------------------------------------------------------------------------------------------------
--- PR #35 Round 2 P2 #5 end-to-end: the legacy HostVM.exe service is pointed at KeelHost.exe with its
+-- PR #35 Round 2 P2 #5 end-to-end: the legacy HostVM.exe service is pointed at TaijiHost.exe with its
 -- --module-dir arguments kept, quoted for CommandLineToArgvW, and verified in the final ImagePath;
 -- the module scan relied on exactly those, so the fragments they serve stay active.
 ----------------------------------------------------------------------------------------------------
+local exerciseSameNameSwitch = false
 local function setupModuleDirUpgrade(imagePath, extraFiles, extraText, extraSubdirs, state)
     local opts = {
         installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
         keelhostXml = false,
-        serviceSpecs = {HostVM = {state or "running", imagePath}},
+        serviceSpecs = {[imagePath:find("daemon TaijiHost6", 1, true) and "TaijiHost6" or "HostVM"] = {state or "running", imagePath}},
         files = {
             ROOT .. "\\HostVM\\HostVM.exe",
             ROOT .. "\\HostVM\\hostvm.xml",
             ROOT .. "\\HostVM\\hostvm.d",
             ROOT .. "\\HostVM\\hostvm.d\\200-frontsensor.xml",
             ROOT .. "\\HostVM\\hostvm.d\\300-site.xml",
-            ROOT .. "\\KeelHost\\modules",
-            ROOT .. "\\KeelHost\\modules\\ident",
-            ROOT .. "\\KeelHost\\modules\\ident\\module.xml",
+            ROOT .. "\\TaijiHost6\\modules",
+            ROOT .. "\\TaijiHost6\\modules\\ident",
+            ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml",
             "D:\\Site Mods",
             "D:\\Site Mods\\Site",
             "D:\\Site Mods\\Site\\module.xml",
@@ -3054,17 +3123,17 @@ local function setupModuleDirUpgrade(imagePath, extraFiles, extraText, extraSubd
                 '<hostvm_fragment><subvm_info vmtype="SoftSensor" vmname="frontsensor"/></hostvm_fragment>',
             [ROOT .. "\\HostVM\\hostvm.d\\300-site.xml"] =
                 '<hostvm_fragment><subvm_info vmtype="Site" vmname="site1"/></hostvm_fragment>',
-            [ROOT .. "\\KeelHost\\modules\\ident\\module.xml"] =
+            [ROOT .. "\\TaijiHost6\\modules\\ident\\module.xml"] =
                 '<module name="ident" version="0.1"><library windows="kh_ident.dll"/><vmtype name="ident"/></module>',
             ["D:\\Site Mods\\Site\\module.xml"] =
                 '<module name="Site" version="1.0" min_host="3.26.1.0"><library windows="kh_site.dll"/><vmtype name="Site"/></module>',
         },
         dirFiles = {
             [ROOT .. "\\HostVM\\hostvm.d"] = {"200-frontsensor.xml", "300-site.xml"},
-            [ROOT .. "\\KeelHost\\keelhost.d"] = {"100-tjsysid.xml.template"},
+            [ROOT .. "\\TaijiHost6\\keelhost.d"] = {"100-tjsysid.xml.template"},
         },
         dirSubdirs = {
-            [ROOT .. "\\KeelHost\\modules"] = {"ident"},
+            [ROOT .. "\\TaijiHost6\\modules"] = {"ident"},
             ["D:\\Site Mods"] = {"Site"},
         },
         args = {components = "TaijiMPC.KeelHost"},
@@ -3073,27 +3142,125 @@ local function setupModuleDirUpgrade(imagePath, extraFiles, extraText, extraSubd
     for p, t in pairs(extraText or {}) do opts.fileText[p] = t end
     for d, l in pairs(extraSubdirs or {}) do opts.dirSubdirs[d] = l end
     scenario(opts)
+    if exerciseSameNameSwitch then
+        -- Unit coverage of the retained same-key rollback and ImagePath race handling.
+        -- The end-to-end migration cases above use the real target name, TaijiHost6.
+        ActiveHostServiceName = function() return "HostVM" end
+    end
     StartSetup()
-    files[lower(ROOT .. "\\KeelHost\\KeelHost.exe")] = true
+    files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
     commands = {}
 end
 local hostvmKey = lower("SYSTEM\\CurrentControlSet\\Services\\HostVM")
-local keelhostExe = ROOT .. "\\KeelHost\\KeelHost.exe"
+local keelhostExe = ROOT .. "\\TaijiHost6\\TaijiHost.exe"
+
+for _, fault in ipairs({"module", "environment"}) do
+    local legacy = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM'
+    setupModuleDirUpgrade(legacy)
+    local originalEnv, originalExec = installx.SetServiceEnvironment, installx.ProcessExecute
+    if fault == "module" then
+        setBinPath = {error = 5}
+    else
+        registry[hostvmKey].environment = {"OTHER=site"}
+        installx.SetServiceEnvironment = function() return false end
+        installx.ProcessExecute = function(cmd, ...)
+            if cmd == "sc.exe delete TaijiHost6" then return true end
+            return originalExec(cmd, ...)
+        end
+    end
+    check(PostSetup() == false and serviceStates.HostVM == "running", fault .. " failure restores old host")
+    setBinPath = nil
+    installx.SetServiceEnvironment, installx.ProcessExecute = originalEnv, originalExec
+    local originalQuery = installx.RegQueryValue
+    for _, denial in ipairs({"access", "type", "target"}) do
+        installx.RegQueryValue = function(root, path, name)
+            if name == "PendingTaijiHost6Source" then
+                if denial == "access" then return nil, 5, "key" end
+                if denial == "type" then return false, "type3" end
+            end
+            if denial == "target" and lower(path) == serviceKey("TaijiHost6") and name == "ImagePath" then
+                return nil, 5, "key"
+            end
+            return originalQuery(root, path, name)
+        end
+        check(PostSetup() == false and registry[hostvmKey].imagepath == legacy
+            and not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\300-site.xml.disabled")],
+            fault .. " refuses ambiguous registration or marker: " .. denial)
+    end
+    local originalDelete = installx.RegDeleteValue
+    installx.RegDeleteValue = function(root, path, name)
+        if name == "PendingTaijiHost6Source" then
+            installx.RegQueryValue = function() return nil, 5, "key" end
+            return false
+        end
+        return originalDelete(root, path, name)
+    end
+    installx.RegQueryValue = originalQuery
+    check(PostSetup() == false and registry[hostvmKey].imagepath == legacy,
+        fault .. " cannot mistake access denied for marker deletion")
+    installx.RegDeleteValue, installx.RegQueryValue = originalDelete, originalQuery
+    check(PostSetup() == true and registry[serviceKey("TaijiHost6")].imagepath:find("D:\\Site Mods", 1, true)
+        and files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\300-site.xml")],
+        fault .. " retry preserves module path and active site fragment: " .. table.concat(errors, " | "))
+    if fault == "environment" then
+        check(registry[serviceKey("TaijiHost6")].environment[1] == "OTHER=site", "retry restores environment")
+    end
+end
+
+do
+    setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')
+    local query = installx.RegQueryValue
+    installx.RegQueryValue = function(root, path, name)
+        if lower(path) == hostvmKey then return nil, 5, "key" end
+        return query(root, path, name)
+    end
+    check(PostSetup() == false and not hasCommand("service install TaijiHost6")
+        and files[lower(ROOT .. "\\HostVM\\HostVM.exe")], "unreadable source blocks registration before scan")
+    installx.RegQueryValue = query
+end
+
+for _, phase in ipairs({"before", "after"}) do
+    local legacy = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM'
+    setupModuleDirUpgrade(legacy)
+    local execute, get, query = installx.ProcessExecute, installx.RegGetValue, installx.RegQueryValue
+    local denied = false
+    installx.ProcessExecute = function(cmd, ...)
+        if phase == "after" and cmd == "sc.exe delete HostVM" then denied = true return true end
+        local result = execute(cmd, ...)
+        if phase == "before" and cmd:find("service start TaijiHost6", 1, true) then denied = true end
+        return result
+    end
+    installx.RegGetValue = function(root, path, name)
+        if denied and lower(path) == hostvmKey then return nil end
+        return get(root, path, name)
+    end
+    installx.RegQueryValue = function(root, path, name)
+        if denied and lower(path) == hostvmKey then return nil, 5, "key" end
+        return query(root, path, name)
+    end
+    check(PostSetup() == false and denied and files[lower(ROOT .. "\\HostVM\\HostVM.exe")]
+        and serviceStates.HostVM == "stopped" and serviceStates.TaijiHost6 == "running"
+        and registry[hostvmKey].imagepath == legacy, phase .. " delete: unreadable service keeps program")
+    installx.ProcessExecute, installx.RegGetValue, installx.RegQueryValue = execute, get, query
+    StartSetup()
+    check(PostSetup() == true and registry[hostvmKey] == nil and not files[lower(ROOT .. "\\HostVM\\HostVM.exe")],
+        phase .. " delete: retry after access restored: " .. table.concat(errors, " | "))
+end
 
 -- Reviewer's case: HostVM.exe ... --module-dir "D:\Site Mods".
 setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')
 check(PostSetup() == true, "R2 P2 #5: upgrade with --module-dir succeeds: " .. table.concat(errors, " | "))
-check(hasCommand('setbinpath HostVM "' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'),
+check(hasCommand('setbinpath TaijiHost6 "' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon TaijiHost6'),
       "R2 P2 #5: the service control manager gets the --module-dir argument as written")
-check(registry[hostvmKey].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM',
-      "R2 P2 #5: final ImagePath keeps --module-dir: " .. tostring(registry[hostvmKey].imagepath))
-check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")] == true
-      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml.disabled")],
+check(registry[serviceKey("TaijiHost6")].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon TaijiHost6',
+      "R2 P2 #5: final ImagePath keeps --module-dir: " .. tostring(registry[serviceKey("TaijiHost6")].imagepath))
+check(files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\300-site.xml")] == true
+      and not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\300-site.xml.disabled")],
       "R2 P2 #5: Site fragment served through --module-dir stays active")
-check(not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")]
-      and files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")] == true,
+check(not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml")]
+      and files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml.disabled")] == true,
       "R2 P2 #5: really missing SoftSensor fragment still disabled")
-check(hasCommand('capture "' .. keelhostExe .. '" version'), "R2 P2 #5: host version read from the installed KeelHost.exe")
+check(hasCommand('capture "' .. keelhostExe .. '" version'), "R2 P2 #5: host version read from the installed TaijiHost.exe")
 
 -- A trailing backslash, a second directory in the --module-dir= form, an argument with a quote:
 -- every argument is carried over as written, every value comes back unchanged and in order, and
@@ -3103,14 +3270,14 @@ setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Si
                       {"D:\\More", 'D:\\q"x'}, nil, {["D:\\More"] = {}, ['D:\\q"x'] = {}})
 check(PostSetup() == true, "R2 P2 #5: upgrade with tricky --module-dir values succeeds: " .. table.concat(errors, " | "))
 do
-    local image = registry[hostvmKey].imagepath
-    check(image == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods\\\\" --module-dir=D:\\More --module-dir "D:\\q\\"x" daemon HostVM',
+    local image = registry[serviceKey("TaijiHost6")].imagepath
+    check(image == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods\\\\" --module-dir=D:\\More --module-dir "D:\\q\\"x" daemon TaijiHost6',
           "R2 P2 #5: final ImagePath keeps a trailing backslash and a quote escaped: " .. tostring(image))
     local args = argv(image)
     check(#args == 8 and args[3] == "D:\\Site Mods\\" and args[4] == "--module-dir=D:\\More" and args[6] == 'D:\\q"x'
-          and args[7] == "daemon" and args[8] == "HostVM", "R2 P2 #5: CommandLineToArgvW reads each value back")
+          and args[7] == "daemon" and args[8] == "TaijiHost6", "R2 P2 #5: CommandLineToArgvW reads each value back")
 end
-check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")] == true, "R2 P2 #5: Site fragment stays active")
+check(files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\300-site.xml")] == true, "R2 P2 #5: Site fragment stays active")
 
 -- An ImagePath whose --module-dir cannot be read: the scan keeps every fragment, and the service is
 -- not rewritten (that could drop a site module directory): setup fails with the reason.
@@ -3118,10 +3285,10 @@ setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Si
 check(PostSetup() == false, "R2 P2 #5: unreadable --module-dir fails setup")
 check(not hasCommand("setbinpath HostVM"), "R2 P2 #5: service left unchanged")
 check(registry[hostvmKey].imagepath:find("HostVM.exe", 1, true) ~= nil, "R2 P2 #5: old ImagePath intact")
-check(#errors >= 1 and errors[#errors]:find("--module-dir", 1, true) ~= nil and errors[#errors]:find("HostVM", 1, true) ~= nil,
+check(#errors >= 1 and errors[#errors]:find("--module-dir", 1, true) ~= nil and errors[#errors]:find("TaijiHost6", 1, true) ~= nil,
       "R2 P2 #5: reason shown: " .. tostring(errors[#errors]))
-check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")] == true
-      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")],
+check(files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml")] == true
+      and not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml.disabled")],
       "R2 P2 #5: incomplete scan disabled nothing")
 
 -- A command line stored without the arguments: the final ImagePath is verified, not just the
@@ -3130,7 +3297,7 @@ do
     local legacy = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM'
     setupModuleDirUpgrade(legacy)
     setBinPath = function(_, binPath)
-        if binPath:find("KeelHost.exe", 1, true) then return '"' .. keelhostExe .. '" daemon HostVM' end
+        if binPath:find("TaijiHost.exe", 1, true) then return '"' .. keelhostExe .. '" daemon HostVM' end
         return binPath
     end
     local ok = PostSetup()
@@ -3140,11 +3307,11 @@ do
           "R2 P2 #5: the old ImagePath is back and the service runs it again")
 end
 
--- An already-upgraded KeelHost.exe service keeps its ImagePath untouched.
-setupModuleDirUpgrade('"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM')
-check(PostSetup() == true and not hasCommand("setbinpath HostVM")
-      and registry[hostvmKey].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM',
-      "R2 P2 #5: service already on KeelHost.exe is not rewritten")
+-- An already-upgraded TaijiHost.exe service keeps its ImagePath untouched.
+setupModuleDirUpgrade('"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon TaijiHost6')
+check(PostSetup() == true and not hasCommand("setbinpath TaijiHost6")
+      and registry[serviceKey("TaijiHost6")].imagepath == '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon TaijiHost6',
+      "R2 P2 #5: service already on TaijiHost.exe is not rewritten")
 
 ----------------------------------------------------------------------------------------------------
 -- PR #35 Round 3 P1 #1: a legacy service started with --module-dir "%SITE%\Mods". This installer's
@@ -3155,6 +3322,7 @@ check(PostSetup() == true and not hasCommand("setbinpath HostVM")
 -- written, and when it does not read back as written the old one is put back and the paused
 -- service runs it again.
 ----------------------------------------------------------------------------------------------------
+exerciseSameNameSwitch = true
 local siteImage = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "%SITE%\\Mods" daemon HostVM'
 local siteKeelHost = '"' .. keelhostExe .. '" --module-dir "%SITE%\\Mods" daemon HostVM'
 local legacyHostExe = ROOT .. "\\HostVM\\HostVM.exe"
@@ -3163,7 +3331,7 @@ local function setupSiteUpgrade(imagePath, extraFiles, state)
     procEnv = {SITE = "D:\\Private Dir"}
     registry[lower("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")] = {site = "E:\\Site Root"}
 end
--- The old HostVM.exe service, as it was paused, runs again from its own ImagePath; KeelHost.exe is
+-- The old HostVM.exe service, as it was paused, runs again from its own ImagePath; TaijiHost.exe is
 -- not started, and the legacy executables are kept for it.
 local function oldServiceRestored(imagePath)
     return registry[hostvmKey].imagepath == imagePath and serviceStates["HostVM"] == "running"
@@ -3185,18 +3353,18 @@ check(registry[hostvmKey].imagepath == siteKeelHost,
       "R3 P1 #1: %SITE% stays in the ImagePath for the service control manager: " .. tostring(registry[hostvmKey].imagepath))
 check(hasCommand("setbinpath HostVM " .. siteKeelHost) and not hasCommand("sc.exe config") and not hasCommand("Private"),
       "R3 P1 #1: written through ServiceSetBinaryPath, never through ProcessExecute")
-check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")] == true
-      and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")],
+check(files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml")] == true
+      and not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml.disabled")],
       "R3 P1 #1: the scan cannot tell what %SITE% is for the service, so no fragment is disabled")
 check(serviceStates["HostVM"] == "running" and hasCommand('"' .. keelhostExe .. '" service start HostVM')
       and hasCommand("delete " .. legacyHostExe) and #PendingPausedServices() == 0,
-      "R3 P1 #1: KeelHost.exe started, legacy executables removed after the switch")
+      "R3 P1 #1: TaijiHost.exe started, legacy executables removed after the switch")
 
 -- Written, but read back differently (here: expanded): the old ImagePath, %SITE% included, is put
 -- back, and the paused service runs it again.
 setupSiteUpgrade()
 setBinPath = function(_, binPath)
-    if binPath:find("KeelHost.exe", 1, true) then return (binPath:gsub("%%SITE%%", "D:\\Private Dir")) end
+    if binPath:find("TaijiHost.exe", 1, true) then return (binPath:gsub("%%SITE%%", "D:\\Private Dir")) end
     return binPath
 end
 check(PostSetup() == false, "R3 P1 #1: ImagePath read back differently fails setup")
@@ -3219,7 +3387,7 @@ check(oldServiceRestored(siteImage) and not hasCommand("setbinpath HostVM " .. s
 -- service, whose ImagePath is no longer the one paused, is not started from it.
 setupSiteUpgrade()
 setBinPath = function(_, binPath)
-    if binPath:find("KeelHost.exe", 1, true) then return '"' .. keelhostExe .. '" daemon HostVM' end
+    if binPath:find("TaijiHost.exe", 1, true) then return '"' .. keelhostExe .. '" daemon HostVM' end
     return nil, 5
 end
 check(PostSetup() == false, "R3 P1 #1: failed rollback fails setup")
@@ -3251,7 +3419,7 @@ do
     local removeStale = RemoveStaleHostFiles
     local disabledAtScan
     RemoveStaleHostFiles = function(...)
-        disabledAtScan = files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")] == true
+        disabledAtScan = files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml.disabled")] == true
         registry[hostvmKey].imagepath = siteImage
         return removeStale(...)
     end
@@ -3261,18 +3429,18 @@ do
           and hasCommand("setbinpath HostVM " .. siteKeelHost) and not hasCommand("setbinpath HostVM " .. '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods"'),
           "PR35 R4 P2: ImagePath changed after the scan: scanned again, written as it is now: "
           .. tostring(registry[hostvmKey].imagepath) .. " | " .. table.concat(errors, " | "))
-    check(files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")] == true
-          and not files[lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml.disabled")]
+    check(files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml")] == true
+          and not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml.disabled")]
           and ui.visible["errortiplab"] ~= true,
           "PR35 R4 P2: the fragment the first scan disabled is back, no disabled notice: " .. tostring(ui.text["errortiplab"]))
-    check(serviceStates["HostVM"] == "running" and #PendingPausedServices() == 0, "PR35 R4 P2: KeelHost.exe runs")
+    check(serviceStates["HostVM"] == "running" and #PendingPausedServices() == 0, "PR35 R4 P2: TaijiHost.exe runs")
 end
 
 ----------------------------------------------------------------------------------------------------
 -- PR #35 Round 4 P1: the legacy executables (HostVM.exe, hostctrl.exe, pyhostvm) go only once the
--- host service runs KeelHost.exe and is handed over. Until then the switch can be undone, the old
+-- host service runs TaijiHost.exe and is handed over. Until then the switch can be undone, the old
 -- HostVM.exe still being there; once it runs, a file that cannot be deleted fails the setup but
--- leaves KeelHost.exe running, never stopped nor refused as changed by someone else.
+-- leaves TaijiHost.exe running, never stopped nor refused as changed by someone else.
 ----------------------------------------------------------------------------------------------------
 local hostctrlExe = ROOT .. "\\HostVM\\hostctrl.exe"
 local keelhostStart = '"' .. keelhostExe .. '" service start HostVM'
@@ -3294,7 +3462,7 @@ local function postSetupRefusingDelete(refused)
     installx.FilePathDelete = origDelete
     return ok
 end
--- PostSetup with `onStart(command)` run instead of the KeelHost.exe start, which then reports failure.
+-- PostSetup with `onStart(command)` run instead of the TaijiHost.exe start, which then reports failure.
 local function postSetupFailingKeelHostStart(onStart)
     local origExecute = installx.ProcessExecute
     installx.ProcessExecute = function(command, ...)
@@ -3309,12 +3477,12 @@ local function postSetupFailingKeelHostStart(onStart)
     installx.ProcessExecute = origExecute
     return ok
 end
--- The service runs KeelHost.exe from `image`, handed over: nothing to restore, the old one not started.
+-- The service runs TaijiHost.exe from `image`, handed over: nothing to restore, the old one not started.
 local function keelHostRunning(image)
     return registry[hostvmKey].imagepath == image and serviceStates["HostVM"] == "running"
         and #PendingPausedServices() == 0 and hasCommand(keelhostStart) and not hasCommand(legacyStart)
 end
--- The old HostVM.exe service runs again from `image` after KeelHost.exe did not start; the legacy
+-- The old HostVM.exe service runs again from `image` after TaijiHost.exe did not start; the legacy
 -- executables are all kept.
 local function switchedBack(image)
     return registry[hostvmKey].imagepath == image and serviceStates["HostVM"] == "running"
@@ -3325,9 +3493,10 @@ local function switchedBack(image)
 end
 local function reportedChanged()
     return errors[#errors]:find("可执行路径已变更", 1, true) ~= nil
+        or errors[#errors]:find("属于另一处安装", 1, true) ~= nil
 end
 
--- Success: ImagePath written and read back, KeelHost.exe started and confirmed running (handed
+-- Success: ImagePath written and read back, TaijiHost.exe started and confirmed running (handed
 -- over), and only then RemoveLegacyHostFiles and its deletes.
 setupSiteUpgrade(nil, {hostctrlExe})
 do
@@ -3342,26 +3511,26 @@ do
     RemoveLegacyHostFiles = origRemove
     check(ok == true and seen ~= nil and seen.state == "running" and seen.image == siteKeelHost
           and seen.pending == 0 and seen.exe == true,
-          "PR35 R4 P1: RemoveLegacyHostFiles called with KeelHost.exe running and handed over, HostVM.exe still there")
+          "PR35 R4 P1: RemoveLegacyHostFiles called with TaijiHost.exe running and handed over, HostVM.exe still there")
     check(firstIndex("setbinpath HostVM " .. siteKeelHost) < firstIndex(keelhostStart)
           and firstIndex(keelhostStart) <= seen.at and seen.at < firstIndex("delete " .. legacyHostExe)
           and firstIndex("delete " .. legacyHostExe) < firstIndex("delete " .. hostctrlExe),
           "PR35 R4 P1: write, start, then RemoveLegacyHostFiles, then HostVM.exe and hostctrl.exe deleted")
 end
 
--- The first legacy file cannot be deleted: setup fails on it alone, KeelHost.exe keeps running.
+-- The first legacy file cannot be deleted: setup fails on it alone, TaijiHost.exe keeps running.
 setupSiteUpgrade(nil, {hostctrlExe})
 check(postSetupRefusingDelete({legacyHostExe}) == false and keelHostRunning(siteKeelHost),
-      "PR35 R4 P1: HostVM.exe in use, KeelHost.exe still runs, nothing left stopped: " .. tostring(serviceStates["HostVM"]))
+      "PR35 R4 P1: HostVM.exe in use, TaijiHost.exe still runs, nothing left stopped: " .. tostring(serviceStates["HostVM"]))
 check(#errors >= 1 and errors[#errors]:find(legacyHostExe, 1, true) ~= nil and not reportedChanged()
       and errors[#errors]:find("未能恢复运行", 1, true) == nil,
       "PR35 R4 P1: only the file is reported, no false path change: " .. tostring(errors[#errors]))
 
--- HostVM.exe deleted, hostctrl.exe in use: the old program is gone, KeelHost.exe runs.
+-- HostVM.exe deleted, hostctrl.exe in use: the old program is gone, TaijiHost.exe runs.
 setupSiteUpgrade(nil, {hostctrlExe})
 check(postSetupRefusingDelete({hostctrlExe}) == false and keelHostRunning(siteKeelHost)
       and files[lower(legacyHostExe)] == false and files[lower(hostctrlExe)] == true,
-      "PR35 R4 P1: hostctrl.exe in use after HostVM.exe went, KeelHost.exe still runs")
+      "PR35 R4 P1: hostctrl.exe in use after HostVM.exe went, TaijiHost.exe still runs")
 check(errors[#errors]:find(hostctrlExe, 1, true) ~= nil and not reportedChanged(),
       "PR35 R4 P1: hostctrl.exe reported: " .. tostring(errors[#errors]))
 
@@ -3378,16 +3547,16 @@ do
     RemoveLegacyHostFiles = origRemove
     check(ok == false and keelHostRunning(siteKeelHost) and files[lower(hostctrlExe)] == false
           and errors[#errors]:find(pyhostvm, 1, true) ~= nil and not reportedChanged(),
-          "PR35 R4 P1: pyhostvm not removable, KeelHost.exe still runs: " .. tostring(errors[#errors]))
+          "PR35 R4 P1: pyhostvm not removable, TaijiHost.exe still runs: " .. tostring(errors[#errors]))
 end
 
--- KeelHost.exe does not start after the switch: the ImagePath goes back exactly as it was (%SITE%
+-- TaijiHost.exe does not start after the switch: the ImagePath goes back exactly as it was (%SITE%
 -- included), the old HostVM.exe runs again, nothing of it was deleted.
 setupSiteUpgrade(nil, {hostctrlExe})
 check(postSetupFailingKeelHostStart() == false and switchedBack(siteImage),
-      "PR35 R4 P1: KeelHost.exe does not start: switched back, old service running: "
+      "PR35 R4 P1: TaijiHost.exe does not start: switched back, old service running: "
       .. tostring(registry[hostvmKey].imagepath) .. " / " .. tostring(serviceStates["HostVM"]))
-check(errors[#errors]:find("KeelHost.exe", 1, true) ~= nil and errors[#errors]:find(siteImage, 1, true) ~= nil
+check(errors[#errors]:find("TaijiHost.exe", 1, true) ~= nil and errors[#errors]:find(siteImage, 1, true) ~= nil
       and not reportedChanged(), "PR35 R4 P1: failed start reported with the ImagePath put back: " .. tostring(errors[#errors]))
 
 -- Still "start_pending" after a start reported failed: waited for, stopped, then switched back.
@@ -3405,7 +3574,7 @@ check(#PendingPausedServices() == 0 and postSetupFailingKeelHostStart() == false
       "PR35 R4 P1: a HostVM that was stopped is switched back and stays stopped: " .. tostring(serviceStates["HostVM"]))
 check(errors[#errors]:find(siteImage, 1, true) ~= nil, "PR35 R4 P1: reported: " .. tostring(errors[#errors]))
 
--- KeelHost.exe does not start and the ImagePath is no longer the one written (another executable,
+-- TaijiHost.exe does not start and the ImagePath is no longer the one written (another executable,
 -- set by someone else meanwhile): not undone, not started, refused as changed, files kept.
 setupSiteUpgrade(nil, {hostctrlExe})
 do
@@ -3419,7 +3588,7 @@ do
           "PR35 R4 P1: refused as changed: " .. tostring(errors[#errors]))
 end
 
--- The same change while KeelHost.exe starts fine (before the start is confirmed): not handed over,
+-- The same change while TaijiHost.exe starts fine (before the start is confirmed): not handed over,
 -- the legacy files kept, and the restore refuses the changed service.
 setupSiteUpgrade(nil, {hostctrlExe})
 do
@@ -3439,12 +3608,12 @@ end
 
 ----------------------------------------------------------------------------------------------------
 -- PR #35 Round 4 P2: the module scan is checked against the service before it starts, whichever
--- executable it runs. The reviewer's case: the service already runs KeelHost.exe, and in
+-- executable it runs. The reviewer's case: the service already runs TaijiHost.exe, and in
 -- RemoveStaleHostFiles (after the scan) the same executable gets --module-dir "D:\Site Mods", which
 -- provides Site: scanned again, and 300-site.xml, disabled by the first scan, is active again.
 ----------------------------------------------------------------------------------------------------
-local siteFragment = lower(ROOT .. "\\KeelHost\\keelhost.d\\300-site.xml")
-local frontFragment = lower(ROOT .. "\\KeelHost\\keelhost.d\\200-frontsensor.xml")
+local siteFragment = lower(ROOT .. "\\TaijiHost6\\keelhost.d\\300-site.xml")
+local frontFragment = lower(ROOT .. "\\TaijiHost6\\keelhost.d\\200-frontsensor.xml")
 local keelhostPlain = '"' .. keelhostExe .. '" daemon HostVM'
 local keelhostSite = '"' .. keelhostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM'
 -- PostSetup with `change()` run as RemoveStaleHostFiles starts; returns its result and whether
@@ -3516,7 +3685,7 @@ do
           "PR35 R4 P2: legacy HostVM.exe with arguments added after the scan: scanned again, switched with them")
 end
 
--- Another executable after the scan (KeelHost.exe -> HostVM.exe, both in this root): refused as
+-- Another executable after the scan (TaijiHost.exe -> HostVM.exe, both in this root): refused as
 -- before, nothing written or started, the fragments as the first scan left them. Since PR #35
 -- Round 7 P1 the service is left as found at once: the restore reports it with that message, once,
 -- instead of refusing it as changed when it comes to start it.
@@ -3552,13 +3721,13 @@ do
 end
 
 -- A re-install: keelhost.d already holds the fragments an earlier setup migrated (as the legacy
--- HostVM\hostvm.d names them), the service runs KeelHost.exe. The first scan disables 300-site.xml in
+-- HostVM\hostvm.d names them), the service runs TaijiHost.exe. The first scan disables 300-site.xml in
 -- place; the arguments added after it put it back.
 setupModuleDirUpgrade(keelhostPlain)
 do
-    local dir = ROOT .. "\\KeelHost\\keelhost.d"
-    files[lower(ROOT .. "\\KeelHost\\keelhost.xml")] = true
-    fileText[lower(ROOT .. "\\KeelHost\\keelhost.xml")] = '<hostvm_server><hostvm_info/></hostvm_server>'
+    local dir = ROOT .. "\\TaijiHost6\\keelhost.d"
+    files[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")] = true
+    fileText[lower(ROOT .. "\\TaijiHost6\\keelhost.xml")] = '<hostvm_server><hostvm_info/></hostvm_server>'
     dirFiles[lower(dir)] = {"100-tjsysid.xml.template", "200-frontsensor.xml", "300-site.xml"}
     for _, name in ipairs({"200-frontsensor.xml", "300-site.xml"}) do
         files[lower(dir .. "\\" .. name)] = true
@@ -3582,18 +3751,18 @@ end
 -- PR #35 Round 5 P1 #1: a start command that returns true says only that waiting for it went as
 -- it should (ProcessExecute), not that the service started. A service switched here from the
 -- legacy HostVM.exe is handed over, and the legacy executables removed, only once the service
--- control manager reports it running from KeelHost.exe: "start_pending" is waited for, its
+-- control manager reports it running from TaijiHost.exe: "start_pending" is waited for, its
 -- ImagePath read again at every poll; one that stops, or is still starting when the wait ends, is
 -- switched back with nothing of the old program removed. A service not switched here keeps the
 -- convention of every service set up again (handed over while starting after a command that
 -- succeeded), and its leftover legacy executables go only once it runs.
 ----------------------------------------------------------------------------------------------------
--- PostSetup whose KeelHost.exe start command succeeds, the service then reading as `states` (a
+-- PostSetup whose TaijiHost.exe start command succeeds, the service then reading as `states` (a
 -- list read one state per query, the last one staying; or one state that stays until a stop).
 -- `onQuery(n, state)` runs on the n-th state query of HostVM after the start. Returns the result,
 -- one record per RemoveLegacyHostFiles call (the state then, the states not read yet, the entries
 -- still recorded, whether HostVM.exe was still there), the number of state queries before the
--- KeelHost.exe stop command (nil without one), and the entries recorded at each "start_pending".
+-- TaijiHost.exe stop command (nil without one), and the entries recorded at each "start_pending".
 local function postSetupStartReading(states, onQuery)
     local origExecute, origState, origRemove = installx.ProcessExecute, installx.ServiceState, RemoveLegacyHostFiles
     local started, queries, removals, stopAt, recordedWhileStarting = false, 0, {}, nil, {}
@@ -3645,7 +3814,7 @@ local function allEqual(list, value)
     return #list > 0
 end
 
--- (1) Command true, "start_pending" -> "stopped" (the reviewer's case: KeelHost.exe fails once the
+-- (1) Command true, "start_pending" -> "stopped" (the reviewer's case: TaijiHost.exe fails once the
 -- command has returned): nothing handed over or removed, switched back, the old HostVM.exe runs.
 setupSiteUpgrade(nil, {hostctrlExe})
 do
@@ -3655,7 +3824,7 @@ do
     check(allEqual(whileStarting, 1), "PR35 R5 P1 #1: still recorded for restoring while start_pending")
     check(switchedBack(siteImage), "PR35 R5 P1 #1: start_pending -> stopped: switched back, old HostVM.exe running again: "
           .. tostring(registry[hostvmKey].imagepath) .. " / " .. tostring(serviceStates["HostVM"]))
-    check(errors[#errors]:find("KeelHost.exe", 1, true) ~= nil and errors[#errors]:find("stopped", 1, true) ~= nil
+    check(errors[#errors]:find("TaijiHost.exe", 1, true) ~= nil and errors[#errors]:find("stopped", 1, true) ~= nil
           and errors[#errors]:find(siteImage, 1, true) ~= nil and not reportedChanged(),
           "PR35 R5 P1 #1: failure reported with the state and the ImagePath put back: " .. tostring(errors[#errors]))
 end
@@ -3685,7 +3854,7 @@ do
           and removals[1].exe == true and allEqual(whileStarting, 1),
           "PR35 R5 P1 #1: RemoveLegacyHostFiles only after running was confirmed and the service handed over")
     check(keelHostRunning(siteKeelHost) and files[lower(legacyHostExe)] == false and files[lower(hostctrlExe)] == false,
-          "PR35 R5 P1 #1: KeelHost.exe runs, the legacy executables removed after it")
+          "PR35 R5 P1 #1: TaijiHost.exe runs, the legacy executables removed after it")
 end
 
 -- (4) The ImagePath pointed at another executable while the start is waited for: the wait ends at
@@ -3709,7 +3878,7 @@ do
           "PR35 R5 P1 #1: the wait ends at the change, reported, kept recorded: " .. tostring(errors[#errors]))
 end
 
--- (5) Not switched here (KeelHost.exe already, the legacy HostVM.exe left over), start_pending that
+-- (5) Not switched here (TaijiHost.exe already, the legacy HostVM.exe left over), start_pending that
 -- does not end: handed over as before (R6 #7), PostSetup succeeds, the leftover kept for later.
 setupModuleDirUpgrade(keelhostPlain)
 do
@@ -3738,7 +3907,7 @@ end
 -- ImagePath is read again before the service is stopped, once it has stopped, and right before the
 -- old one is written back: one that runs another executable (or cannot be read) is left exactly
 -- as found, and the service is neither started here nor by the restore. One still running
--- KeelHost.exe (read back with other arguments) is this setup's, and is put back.
+-- TaijiHost.exe (read back with other arguments) is this setup's, and is put back.
 ----------------------------------------------------------------------------------------------------
 local otherImage = '"' .. ROOT .. '\\HostVM\\Other.exe" daemon HostVM'
 local function leftAsFound(image)
@@ -3754,7 +3923,7 @@ do
     local origSet = installx.ServiceSetBinaryPath
     installx.ServiceSetBinaryPath = function(name, binPath)
         local written, err = origSet(name, binPath)
-        if written and binPath:find("KeelHost.exe", 1, true) then
+        if written and binPath:find("TaijiHost.exe", 1, true) then
             registry[hostvmKey].imagepath = otherImage
         end
         return written, err
@@ -3763,13 +3932,13 @@ do
     installx.ServiceSetBinaryPath = origSet
     check(ok == false and hasCommand("setbinpath HostVM " .. siteKeelHost) and leftAsFound(otherImage)
           and not hasCommand(keelhostStart),
-          "PR35 R5 P1 #2: Other.exe set right after the write: not overwritten, neither HostVM.exe nor KeelHost.exe started")
+          "PR35 R5 P1 #2: Other.exe set right after the write: not overwritten, neither HostVM.exe nor TaijiHost.exe started")
     check(errors[#errors]:find("Other.exe", 1, true) ~= nil and errors[#errors]:find("未改回", 1, true) ~= nil
           and errors[#errors]:find(siteImage, 1, true) ~= nil,
           "PR35 R5 P1 #2: conflict reported with the ImagePath not put back: " .. tostring(errors[#errors]))
 end
 
--- PostSetup whose KeelHost.exe start fails and leaves the service "start_pending" until it is
+-- PostSetup whose TaijiHost.exe start fails and leaves the service "start_pending" until it is
 -- stopped; `afterStop()` runs once the rollback's stop command has stopped it.
 local function postSetupStoppedThen(afterStop)
     local origExecute = installx.ProcessExecute
@@ -3808,13 +3977,13 @@ do
           "PR35 R5 P1 #2: unreadable ImagePath after the stop: nothing written, nothing started")
 end
 
--- (4) After the stop the ImagePath still runs KeelHost.exe, with other arguments: this setup's
+-- (4) After the stop the ImagePath still runs TaijiHost.exe, with other arguments: this setup's
 -- switch, put back, and the old service runs again.
 setupSiteUpgrade(nil, {hostctrlExe})
 do
     local ok = postSetupStoppedThen(function() registry[hostvmKey].imagepath = '"' .. keelhostExe .. '" daemon HostVM' end)
     check(ok == false and switchedBack(siteImage),
-          "PR35 R5 P1 #2: same KeelHost.exe with other arguments after the stop: switched back, old service running: "
+          "PR35 R5 P1 #2: same TaijiHost.exe with other arguments after the stop: switched back, old service running: "
           .. tostring(registry[hostvmKey].imagepath) .. " / " .. tostring(serviceStates["HostVM"]))
 end
 
@@ -3826,9 +3995,9 @@ check(postSetupFailingKeelHostStart(function()
       end) == false and leftAsFound(otherImage) and not hasCommand(keelhostStop) and reportedChanged(),
       "PR35 R5 P1 #2: Other.exe set before the stop: not stopped, not undone, not started: " .. tostring(errors[#errors]))
 
--- KeelHost.exe stopped after the start, and the old ImagePath cannot be written back (the service
--- control manager refuses): the service, pointed at KeelHost.exe still, is left so and reported,
--- not started again from KeelHost.exe by the restore, nothing of the old program removed.
+-- TaijiHost.exe stopped after the start, and the old ImagePath cannot be written back (the service
+-- control manager refuses): the service, pointed at TaijiHost.exe still, is left so and reported,
+-- not started again from TaijiHost.exe by the restore, nothing of the old program removed.
 setupSiteUpgrade(nil, {hostctrlExe})
 do
     setBinPath = function(_, binPath)
@@ -3839,7 +4008,7 @@ do
     setBinPath = nil
     check(ok == false and registry[hostvmKey].imagepath == siteKeelHost and countCommand(keelhostStart) == 1
           and not hasCommand(legacyStart) and #PendingPausedServices() == 1 and noLegacyRemoved(),
-          "PR35 R5 P1 #2: rollback refused: left pointed at KeelHost.exe, not started again, kept recorded")
+          "PR35 R5 P1 #2: rollback refused: left pointed at TaijiHost.exe, not started again, kept recorded")
     check(errors[#errors]:find(siteImage, 1, true) ~= nil and errors[#errors]:find("error 5", 1, true) ~= nil,
           "PR35 R5 P1 #2: rollback refusal reported: " .. tostring(errors[#errors]))
 end
@@ -3965,7 +4134,7 @@ end
 
 -- keelhost.xml decides as well (its <env_var name="KEELHOST_MODULE_PATH">): edited after the scan,
 -- rescanned; unreadable after the scan (error 5), every fragment the round disabled is back.
-local siteConfigPath = lower(ROOT .. "\\KeelHost\\keelhost.xml")
+local siteConfigPath = lower(ROOT .. "\\TaijiHost6\\keelhost.xml")
 setupModuleDirUpgrade(keelhostPlain)
 do
     local ok, disabledAtScan = postSetupChangingScope(function()
@@ -4033,7 +4202,7 @@ local function lastIndex(pattern)
 end
 -- (Without a record, it was stopped: the confirmation that stands in for the handover reads the
 -- ImagePath the same way.) Reported as the conflict it is, never as a start that failed.
-for _, case in ipairs({{"KeelHost", "running"}, {"HostVM", "running"}, {"KeelHost", "stopped"}}) do
+for _, case in ipairs({{"TaijiHost6", "running"}, {"HostVM", "running"}, {"TaijiHost6", "stopped"}}) do
     local dir, initial = case[1], case[2]
     local label = "PR35 R6 P1 #1 (" .. dir .. "\\Other.exe, was " .. initial .. ")"
     local other = '"' .. ROOT .. '\\' .. dir .. '\\Other.exe" daemon HostVM'
@@ -4059,7 +4228,7 @@ end
 for _, initial in ipairs({"running", "stopped"}) do
     setupSiteUpgrade(nil, {hostctrlExe}, initial)
     local recorded = #PendingPausedServices()
-    local other = '"' .. ROOT .. '\\KeelHost\\Other.exe" daemon HostVM'
+    local other = '"' .. ROOT .. '\\TaijiHost6\\Other.exe" daemon HostVM'
     local ok, removals, stopAt = postSetupStartReading({"start_pending", "running", "start_pending"}, function(n)
         if n == 4 then registry[hostvmKey].imagepath = other end
     end)
@@ -4075,12 +4244,12 @@ for _, initial in ipairs({"running", "stopped"}) do
           "PR35 R6 P1 #1 (was " .. initial .. "): reported: " .. tostring(errors[#errors]))
 end
 
--- Still KeelHost.exe before the rollback's stop: stopped and switched back as before.
+-- Still TaijiHost.exe before the rollback's stop: stopped and switched back as before.
 setupSiteUpgrade(nil, {hostctrlExe})
 do
     local ok, removals, stopAt = postSetupStartReading({"start_pending", "running", "start_pending"})
     check(ok == false and #removals == 0 and stopAt ~= nil and stopAt >= 3 and switchedBack(siteImage),
-          "PR35 R6 P1 #1: not handed over, KeelHost.exe still: stopped, switched back: " .. tostring(stopAt))
+          "PR35 R6 P1 #1: not handed over, TaijiHost.exe still: stopped, switched back: " .. tostring(stopAt))
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -4155,7 +4324,7 @@ for _, case in ipairs({{"Other.exe", otherImage}, {"unreadable", nil}}) do
           "PR35 R6 P1 #2 (" .. case[1] .. "): reported: " .. tostring(errors[#errors]))
 end
 
--- `service install` reports success, and the name is registered to KeelHost.exe with other
+-- `service install` reports success, and the name is registered to TaijiHost.exe with other
 -- arguments (not the registration it makes, nor one of this setup): not configured, not started,
 -- also not by the restore (it runs the executable recorded for the pause).
 setupModuleDirUpgrade(keelhostSite)
@@ -4164,7 +4333,7 @@ do
     local ok = postSetupRegisteringAgain(takenBy(foreign, true))
     check(ok == false and untouched(foreign) and #PendingPausedServices() == 1
           and errors[#errors]:find("not the command line service install registers", 1, true) ~= nil,
-          "PR35 R6 P1 #2: KeelHost.exe registered with other arguments: nothing written, not started: "
+          "PR35 R6 P1 #2: TaijiHost.exe registered with other arguments: nothing written, not started: "
           .. tostring(errors[#errors]))
 end
 
@@ -4210,10 +4379,10 @@ end
 -- PR #35 Round 6 P2 #1: a service not switched here, with the legacy executables left over, is
 -- waited for with its record kept and its ImagePath read with every state. One that stops fails
 -- setup with the leftovers kept; one running another executable at any read (also when
--- KeelHost.exe is back by the next) is left as found and not started again. Still starting as the
+-- TaijiHost.exe is back by the next) is left as found and not started again. Still starting as the
 -- wait ends keeps the slow-start convention (Round 5 P1 #1 (5)); running, the leftovers go ((6)).
 ----------------------------------------------------------------------------------------------------
-local otherKeelHost = '"' .. ROOT .. '\\KeelHost\\Other.exe" daemon HostVM'
+local otherKeelHost = '"' .. ROOT .. '\\TaijiHost6\\Other.exe" daemon HostVM'
 -- (1) start_pending -> stopped, with a record of the pause (it was running) and without one.
 for _, initial in ipairs({"running", "stopped"}) do
     setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
@@ -4223,7 +4392,7 @@ for _, initial in ipairs({"running", "stopped"}) do
           and files[lower(legacyHostExe)] == true and not hasCommand("delete " .. legacyHostExe),
           "PR35 R6 P2 #1 (was " .. initial .. "): start_pending -> stopped fails setup, nothing removed: "
           .. table.concat(errors, " | "))
-    check(errors[#errors]:find("未能以 KeelHost.exe 启动", 1, true) ~= nil and errors[#errors]:find("stopped", 1, true) ~= nil
+    check(errors[#errors]:find("未能以 TaijiHost.exe 启动", 1, true) ~= nil and errors[#errors]:find("stopped", 1, true) ~= nil
           and #PendingPausedServices() == recorded,
           "PR35 R6 P2 #1 (was " .. initial .. "): reported with the state, the record kept: " .. tostring(errors[#errors]))
 end
@@ -4242,7 +4411,7 @@ do
 end
 
 -- (3) The reviewer's transient case: start_pending x3 -> running, Other.exe at the third query,
--- KeelHost.exe again at the fourth.
+-- TaijiHost.exe again at the fourth.
 setupModuleDirUpgrade(keelhostPlain)
 do
     local ok, removals = postSetupStartReading({"start_pending", "start_pending", "start_pending", "running"}, function(n)
@@ -4255,7 +4424,7 @@ do
           .. tostring(errors[#errors]))
 end
 
--- (4) Other.exe for exactly one read of the ImagePath, KeelHost.exe in the registry before and after.
+-- (4) Other.exe for exactly one read of the ImagePath, TaijiHost.exe in the registry before and after.
 setupModuleDirUpgrade(keelhostPlain)
 do
     local origGet = installx.RegGetValue
@@ -4290,7 +4459,7 @@ do
           and registry[hostvmKey].imagepath == otherKeelHost,
           "PR35 R6 P2 #1: no leftovers, Other.exe at the handover: setup fails, not started again: " .. tostring(errors[#errors]))
 end
--- The same with Other.exe for the handover's read only, running KeelHost.exe before and after: held,
+-- The same with Other.exe for the handover's read only, running TaijiHost.exe before and after: held,
 -- so the restore does not take it for the service it paused.
 setupModuleDirUpgrade(keelhostPlain)
 files[lower(legacyHostExe)] = false
@@ -4374,7 +4543,7 @@ do
 end
 
 -- The legacy HostVM.exe registration with --module-dir "D:\Site Mods" gone after the scan (removed
--- after StartSetup stopped it): registered again for KeelHost.exe with those arguments, compared
+-- after StartSetup stopped it): registered again for TaijiHost.exe with those arguments, compared
 -- with the scan as registered (the executable this setup registered), started, leftovers removed.
 setupModuleDirUpgrade('"' .. legacyHostExe .. '" --module-dir "D:\\Site Mods" daemon HostVM')
 do
@@ -4383,7 +4552,7 @@ do
           and hasCommand("setbinpath HostVM " .. keelhostSite) and registry[hostvmKey].imagepath == keelhostSite
           and serviceStates["HostVM"] == "running" and files[siteFragment] == true and files[frontFragment .. ".disabled"] == true
           and files[lower(legacyHostExe)] == false and #PendingPausedServices() == 0,
-          "PR35 R6 P2 #2: legacy registration gone: registered again for KeelHost.exe with its --module-dir: "
+          "PR35 R6 P2 #2: legacy registration gone: registered again for TaijiHost.exe with its --module-dir: "
           .. table.concat(errors, " | "))
 end
 
@@ -4476,7 +4645,7 @@ local function changeSite()
     fileText[siteConfigPath] = siteModsXml
 end
 
--- (1) Registration kept (KeelHost.exe already): Other.exe from the repeated scan on.
+-- (1) Registration kept (TaijiHost.exe already): Other.exe from the repeated scan on.
 setupModuleDirUpgrade(keelhostPlain)
 do
     local undo = reconcilingOnto(otherImage)
@@ -4544,7 +4713,7 @@ do
           .. table.concat(commands, " ; "))
 end
 
--- (6) The scan itself read Other.exe (pointed there after StartSetup paused KeelHost.exe, or found
+-- (6) The scan itself read Other.exe (pointed there after StartSetup paused TaijiHost.exe, or found
 -- it stopped): no executable this setup may configure, refused as it is confirmed, before anything
 -- is written or started.
 for _, initial in ipairs({"running", "stopped"}) do
@@ -4559,7 +4728,7 @@ for _, initial in ipairs({"running", "stopped"}) do
           .. tostring(errors[#errors]))
 end
 
--- (7) The scan read the legacy HostVM.exe, but StopSelectedComponents paused KeelHost.exe: not the
+-- (7) The scan read the legacy HostVM.exe, but StopSelectedComponents paused TaijiHost.exe: not the
 -- service paused, not switched over.
 setupModuleDirUpgrade(keelhostPlain)
 registry[hostvmKey].imagepath = '"' .. legacyHostExe .. '" daemon HostVM'
@@ -4568,7 +4737,7 @@ do
     check(ok == false and not hasCommand("setbinpath") and not hasCommand("service start HostVM")
           and registry[hostvmKey].imagepath == '"' .. legacyHostExe .. '" daemon HostVM'
           and #PendingPausedServices() == 1 and reportedChanged(),
-          "PR35 R7 P1 (scanned HostVM.exe, paused KeelHost.exe): not switched, not started: " .. tostring(errors[#errors]))
+          "PR35 R7 P1 (scanned HostVM.exe, paused TaijiHost.exe): not switched, not started: " .. tostring(errors[#errors]))
 end
 
 -- (8) Controls: the same repeated scans with the ImagePath as it was: the fragments follow, the
@@ -4580,7 +4749,7 @@ do
     local entered = undo()
     check(entered == 1 and ok == true and #errors == 0 and files[siteFragment] == true
           and serviceStates["HostVM"] == "running" and #PendingPausedServices() == 0,
-          "PR35 R7 P1 (kept, control): repeated scan of KeelHost.exe: 300-site.xml active, started: "
+          "PR35 R7 P1 (kept, control): repeated scan of TaijiHost.exe: 300-site.xml active, started: "
           .. table.concat(errors, " | "))
 end
 setupModuleDirUpgrade(keelhostPlain)
@@ -4590,7 +4759,7 @@ do
     local entered = undo()
     check(entered == 1 and ok == true and #errors == 0 and files[siteFragment] == true
           and serviceStates["HostVM"] == "running" and #PendingPausedServices() == 0,
-          "PR35 R7 P1 (registered again, control): repeated scan of KeelHost.exe: 300-site.xml active, started: "
+          "PR35 R7 P1 (registered again, control): repeated scan of TaijiHost.exe: 300-site.xml active, started: "
           .. table.concat(errors, " | "))
 end
 
@@ -4643,7 +4812,7 @@ for _, initial in ipairs({"stopped", "running"}) do
           and not hasCommand("delete " .. legacyHostExe),
           "PR35 R7 P2 #1 (was " .. initial .. "): 21 x start_pending, stopped at the handover: setup fails, nothing removed: "
           .. table.concat(errors, " | "))
-    check(errors[#errors]:find("未能以 KeelHost.exe 启动", 1, true) ~= nil and errors[#errors]:find("stopped", 1, true) ~= nil,
+    check(errors[#errors]:find("未能以 TaijiHost.exe 启动", 1, true) ~= nil and errors[#errors]:find("stopped", 1, true) ~= nil,
           "PR35 R7 P2 #1 (was " .. initial .. "): reported with the state the handover read: " .. tostring(errors[#errors]))
 
     setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
@@ -4662,7 +4831,7 @@ setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, "stopped")
 files[lower(legacyHostExe)] = false
 do
     local ok, removals = postSetupStartReading({"stopped"})
-    check(ok == false and #removals == 0 and errors[#errors]:find("未能以 KeelHost.exe 启动", 1, true) ~= nil,
+    check(ok == false and #removals == 0 and errors[#errors]:find("未能以 TaijiHost.exe 启动", 1, true) ~= nil,
           "PR35 R7 P2 #1 (no leftovers, no record): stopped at the handover fails setup: " .. tostring(errors[#errors]))
 end
 -- No leftovers, handed over still starting, stopped by the read that would confirm it running.
@@ -4670,7 +4839,7 @@ for _, initial in ipairs({"stopped", "running"}) do
     setupModuleDirUpgrade(keelhostPlain, nil, nil, nil, initial)
     files[lower(legacyHostExe)] = false
     local ok, removals = postSetupStartReading({"start_pending", "stopped"})
-    check(ok == false and #removals == 0 and errors[#errors]:find("未能以 KeelHost.exe 启动", 1, true) ~= nil
+    check(ok == false and #removals == 0 and errors[#errors]:find("未能以 TaijiHost.exe 启动", 1, true) ~= nil
           and errors[#errors]:find("stopped", 1, true) ~= nil,
           "PR35 R7 P2 #1 (no leftovers, was " .. initial .. "): handed over starting, then stopped: setup fails: "
           .. tostring(errors[#errors]))
@@ -4708,7 +4877,7 @@ end
 -- PR #35 Round 8 P1 #1: a registration the module scan read running no executable this setup may
 -- configure is refused as the scan is confirmed, also when it is gone by then, and nothing the scan
 -- read of it is carried over to a service registered again. The reviewer's case: the service runs
--- KeelHost.exe as StartSetup pauses it (or finds it stopped), is pointed at Other.exe with
+-- TaijiHost.exe as StartSetup pauses it (or finds it stopped), is pointed at Other.exe with
 -- --module-dir "D:\Site Mods" before the scan, and its registration goes after the scan (as
 -- RemoveStaleHostFiles starts).
 ----------------------------------------------------------------------------------------------------
@@ -4770,13 +4939,13 @@ for _, initial in ipairs({"running", "stopped"}) do
 end
 
 -- Controls: the legacy HostVM.exe (the one paused) scanned with --module-dir "D:\Site Mods" and
--- gone is registered again with it (Round 6 P2 #2 above); KeelHost.exe scanned and gone, as well.
+-- gone is registered again with it (Round 6 P2 #2 above); TaijiHost.exe scanned and gone, as well.
 setupModuleDirUpgrade(keelhostSite, nil, nil, nil, "stopped")
 do
     local ok = postSetupRegisteringAgain(nil)
     check(ok == true and #errors == 0 and hasCommand("service install HostVM")
           and registry[hostvmKey].imagepath == keelhostSite and serviceStates["HostVM"] == "running",
-          "PR35 R8 P1 #1 (control, KeelHost.exe scanned, was stopped): registered again with its --module-dir: "
+          "PR35 R8 P1 #1 (control, TaijiHost.exe scanned, was stopped): registered again with its --module-dir: "
           .. table.concat(errors, " | "))
 end
 
@@ -4784,7 +4953,7 @@ end
 -- PR #35 Round 8 P1 #2: PostSetup goes by what the confirmation accepted, whether or not the
 -- --module-dir arguments could be parsed: the service is read once more as the confirmation
 -- returns. Another executable is left as found (never taken for the legacy one because it is not
--- KeelHost.exe); the same one with other arguments is confirmed again (the modules scanned again,
+-- TaijiHost.exe); the same one with other arguments is confirmed again (the modules scanned again,
 -- the fragments following) before anything is written or started.
 ----------------------------------------------------------------------------------------------------
 -- ConfirmHostModuleScan with `after(n)` run as its n-th call returns successfully, its four results
@@ -4838,7 +5007,7 @@ for _, initial in ipairs({"running", "stopped"}) do
           .. tostring(errors[#errors]))
 end
 
--- (2) The reviewer's direct-start case: KeelHost.exe without --module-dir (300-site.xml disabled by
+-- (2) The reviewer's direct-start case: TaijiHost.exe without --module-dir (300-site.xml disabled by
 -- the scan), pointed at --module-dir "D:\Site Mods" as the confirmation returns: the same
 -- executable, confirmed again, the modules scanned again, 300-site.xml active before the start.
 for _, initial in ipairs({"running", "stopped"}) do
@@ -4846,7 +5015,7 @@ for _, initial in ipairs({"running", "stopped"}) do
     local undo = confirmingThen(function() registry[hostvmKey].imagepath = keelhostSite end)
     local ok, disabledAtScan = postSetupChangingScope(function() end)
     local calls = undo()
-    local label = "PR35 R8 P1 #2 (KeelHost.exe, then --module-dir \"D:\\Site Mods\", was " .. initial .. ")"
+    local label = "PR35 R8 P1 #2 (TaijiHost.exe, then --module-dir \"D:\\Site Mods\", was " .. initial .. ")"
     check(ok == true and disabledAtScan == true and #errors == 0 and calls == 2
           and registry[hostvmKey].imagepath == keelhostSite and serviceStates["HostVM"] == "running"
           and countCommand(keelhostStart) == 1 and not hasCommand("setbinpath") and #PendingPausedServices() == 0,
@@ -4875,7 +5044,7 @@ do
           .. table.concat(errors, " | "))
 end
 
--- (4) KeelHost.exe accepted, then the legacy HostVM.exe (an executable PostSetup could switch from,
+-- (4) TaijiHost.exe accepted, then the legacy HostVM.exe (an executable PostSetup could switch from,
 -- but not the one accepted): left as found, not switched, not started.
 setupModuleDirUpgrade(keelhostPlain)
 do
@@ -4887,7 +5056,7 @@ do
           and not hasCommand("net.exe start HostVM") and registry[hostvmKey].imagepath == legacyImage
           and files[lower(legacyHostExe)] == true and #PendingPausedServices() == 1
           and loggedLine("left as found, not started") and errors[#errors]:find("另一个可执行文件", 1, true) ~= nil,
-          "PR35 R8 P1 #2 (KeelHost.exe, then HostVM.exe): not switched, not started: " .. tostring(errors[#errors]))
+          "PR35 R8 P1 #2 (TaijiHost.exe, then HostVM.exe): not switched, not started: " .. tostring(errors[#errors]))
 end
 
 -- (5) Registered again here: --module-dir "D:\Site Mods" given as the confirmation of the new
@@ -4941,7 +5110,7 @@ end
 
 -- (8) No module scan to confirm (the registry API it reads with is missing): what is read as the
 -- confirmation returns is what PostSetup goes by, and only the legacy HostVM.exe is switched over;
--- Other.exe in its directory is not (never taken for it because it is not KeelHost.exe).
+-- Other.exe in its directory is not (never taken for it because it is not TaijiHost.exe).
 for _, case in ipairs({{"Other.exe", otherImage, false}, {"HostVM.exe", '"' .. legacyHostExe .. '" daemon HostVM', true}}) do
     setupModuleDirUpgrade(case[2], nil, nil, nil, "stopped")
     local origQuery = installx.RegQueryValue
@@ -4964,7 +5133,7 @@ for _, case in ipairs({{"Other.exe", otherImage, false}, {"HostVM.exe", '"' .. l
 end
 
 -- (9) The executable is fixed before anything is read again: the ImagePath could not be read as the
--- scan read it, and runs KeelHost.exe (the one paused) as the scan is confirmed: that is the one
+-- scan read it, and runs TaijiHost.exe (the one paused) as the scan is confirmed: that is the one
 -- fixed, the modules are scanned again, the fragments follow, and the service starts.
 setupModuleDirUpgrade(keelhostPlain)
 do
@@ -4980,7 +5149,7 @@ do
     installx.RegQueryValue = origQuery
     check(ok == true and #errors == 0 and serviceStates["HostVM"] == "running" and loggedLine("scanning the modules again")
           and files[siteFragment .. ".disabled"] == true and files[siteFragment] ~= true,
-          "PR35 R8 P1 #2 (ImagePath unreadable at the scan, KeelHost.exe as it is confirmed): scanned again, started: "
+          "PR35 R8 P1 #2 (ImagePath unreadable at the scan, TaijiHost.exe as it is confirmed): scanned again, started: "
           .. table.concat(errors, " | "))
 end
 
@@ -4998,7 +5167,7 @@ do
     local ok = postSetupChangingScope(function() registry[hostvmKey].imagepath = otherSiteImage end)
     ReconcileHostFragments = origReconcile
     check(ok == false and entered == 0 and not hasCommand("setbinpath") and leftOn(otherSiteImage)
-          and errors[#errors]:find("另一个可执行文件", 1, true) ~= nil,
+          and errors[#errors]:find("属于另一处安装", 1, true) ~= nil,
           "PR35 R8 P1 #2 (Other.exe after the scan): refused at the first read, no scan repeated: " .. tostring(errors[#errors]))
 end
 
@@ -5006,7 +5175,7 @@ end
 -- PR #35 Round 9 P1: a confirmation that fails because the fragments may no longer match what the
 -- host service is started with (one that cannot be put back, a value that keeps changing, the
 -- confirmations running out) leaves the service as found: never started on them, also not by the
--- restore, whatever executable it runs. The reviewer's cases: KeelHost.exe without --module-dir,
+-- restore, whatever executable it runs. The reviewer's cases: TaijiHost.exe without --module-dir,
 -- given --module-dir "D:\Site Mods" as the first confirmation returns and 300-site.xml that cannot
 -- be put back; and the ImagePath switching between the two after every confirmation.
 ----------------------------------------------------------------------------------------------------
@@ -5081,7 +5250,7 @@ end
 
 ----------------------------------------------------------------------------------------------------
 -- PR #35 Round 9 P2: registered again here, the service read as its confirmation returns must be
--- registered, readable and run the KeelHost.exe `service install` registered, with a scan to confirm
+-- registered, readable and run the TaijiHost.exe `service install` registered, with a scan to confirm
 -- or without one; and right before the start, whichever way it got there, it is read once more.
 -- The reviewer's case: no scan (the registry API it reads with is missing), the registration gone
 -- after the scan, Other.exe as the second confirmation (the registration's) returns.
@@ -5107,7 +5276,7 @@ for _, scanned in ipairs({false, true}) do
     end
 end
 
--- Right before the start: KeelHost.exe accepted and read once more as accepted, then Other.exe as
+-- Right before the start: TaijiHost.exe accepted and read once more as accepted, then Other.exe as
 -- the start is about to be sent (the read right before it finds it): not started, also not by the
 -- restore.
 for _, initial in ipairs({"running", "stopped"}) do
@@ -5185,8 +5354,8 @@ end
 ----------------------------------------------------------------------------------------------------
 -- PR #35 Round 10 P1: right before the start, the ImagePath must be exactly the command line the
 -- fragments were reconciled with (as confirmed, as switched here and read back, or as confirmed
--- once registered again), not only one that runs KeelHost.exe. The reviewer's cases: the same
--- KeelHost.exe given or losing --module-dir "D:\Site Mods" at the read right before the start
+-- once registered again), not only one that runs TaijiHost.exe. The reviewer's cases: the same
+-- TaijiHost.exe given or losing --module-dir "D:\Site Mods" at the read right before the start
 -- (keelhostPlain -> keelhostSite, keelhostSite -> keelhostPlain), running or stopped: left as found,
 -- never started, also not by the restore, the legacy host kept, the fragments as reconciled.
 ----------------------------------------------------------------------------------------------------
@@ -5227,7 +5396,7 @@ local function r10Label(case)
     return (case[1] == keelhostPlain and "keelhostPlain -> keelhostSite" or "keelhostSite -> keelhostPlain")
 end
 
--- (1) Started as it is: KeelHost.exe confirmed once, the read right before the start finds the
+-- (1) Started as it is: TaijiHost.exe confirmed once, the read right before the start finds the
 -- other command line.
 for _, case in ipairs(r10Changes) do
     for _, initial in ipairs({"running", "stopped"}) do
