@@ -18,7 +18,7 @@ local RES = {
 local _VERSION = "5.2.41.3"
 -- It also writes the file version of the Common\vcredist\vc_redist.x64.exe it packs: the programs
 -- need at least the VC++ runtime of the toolset that built them, which is the one bundled.
-local VC_REDIST_VERSION = "14.51.36231.0"
+local VC_REDIST_VERSION = "14.52.37029.0"
 local _dirCompany = "C:\\TaijiControl"
 local _dirExeHomeDir = _dirCompany .. "\\TaiJiMPC6"
 local _dirExeFullPath = _dirCompany .. "\\TaiJiMPC6\\TaiJiMPC.exe"
@@ -54,10 +54,10 @@ local _strResourceCN = {
 	SERVICE_CONFIG_FAILED = "Windows 服务 %s 配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
 	MODULE_ARGS_UNREADABLE = "无法读取 Windows 服务 %s 的 --module-dir 参数（%s），为免丢失站点模块目录未修改该服务，请检查其 ImagePath 后重试",
 	SERVICE_ROLLBACK_FAILED = "Windows 服务 %s 的原 ImagePath 未能恢复（应为 %s，当前 %s，%s），请手动恢复后重试",
-	SERVICE_SWITCH_START_FAILED = "Windows 服务 %s 改用 KeelHost.exe 后未能启动（状态 %s），旧版宿主文件均已保留",
+	SERVICE_SWITCH_START_FAILED = "Windows 服务 %s 改用 TaijiHost.exe 后未能启动（状态 %s），旧版宿主文件均已保留",
 	SERVICE_SWITCH_ROLLED_BACK = "已恢复其原 ImagePath：%s",
-	SERVICE_ROLLBACK_CONFLICT = "Windows 服务 %s 的 ImagePath 已被改为 %s，不再是本安装写入的 KeelHost.exe 命令行，为安全起见未改回其原 ImagePath（%s），也未启动该服务，请人工核查",
-	SERVICE_HOST_START_FAILED = "Windows 服务 %s 未能以 KeelHost.exe 启动（状态 %s），旧版宿主文件均已保留，请检查该服务后重试",
+	SERVICE_ROLLBACK_CONFLICT = "Windows 服务 %s 的 ImagePath 已被改为 %s，不再是本安装写入的 TaijiHost.exe 命令行，为安全起见未改回其原 ImagePath（%s），也未启动该服务，请人工核查",
+	SERVICE_HOST_START_FAILED = "Windows 服务 %s 未能以 TaijiHost.exe 启动（状态 %s），旧版宿主文件均已保留，请检查该服务后重试",
 	SERVICE_IMAGEPATH_CONFLICT = "Windows 服务 %s 的 ImagePath 不是本安装预期的命令行（%s；当前 %s，期望 %s），为安全起见未写入其 ImagePath、未启动该服务，也未清理旧版宿主文件，请人工核查",
 	SERVICE_CHANGED_SINCE_SCAN = "Windows 服务 %s 在模块扫描后被改为另一个可执行文件（扫描时 %s，现在 %s），为安全起见未修改也未启动该服务，请人工核查后重试",
 	MODULE_SCOPE_RESCAN_FAILED = "Windows 服务 %s 的模块搜索参数在扫描后已变化，按新参数调整配置片段失败：%s",
@@ -124,10 +124,10 @@ local _strResourceEN = {
 	SERVICE_CONFIG_FAILED = "Windows service %s configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
 	MODULE_ARGS_UNREADABLE = "Cannot read the --module-dir arguments of Windows service %s (%s). The service was left unchanged so that no site module directory is lost; check its ImagePath and retry",
 	SERVICE_ROLLBACK_FAILED = "The original ImagePath of Windows service %s could not be restored (expected %s, current %s, %s). Restore it manually and retry",
-	SERVICE_SWITCH_START_FAILED = "Windows service %s did not start from KeelHost.exe (state %s); the legacy host files were kept",
+	SERVICE_SWITCH_START_FAILED = "Windows service %s did not start from TaijiHost.exe (state %s); the legacy host files were kept",
 	SERVICE_SWITCH_ROLLED_BACK = "its original ImagePath was restored: %s",
-	SERVICE_ROLLBACK_CONFLICT = "The ImagePath of Windows service %s was changed to %s, which is no longer the KeelHost.exe command line this setup wrote; for safety its original ImagePath (%s) was not put back and the service was not started. Verify it manually",
-	SERVICE_HOST_START_FAILED = "Windows service %s did not start from KeelHost.exe (state %s); the legacy host files were kept. Check the service and retry",
+	SERVICE_ROLLBACK_CONFLICT = "The ImagePath of Windows service %s was changed to %s, which is no longer the TaijiHost.exe command line this setup wrote; for safety its original ImagePath (%s) was not put back and the service was not started. Verify it manually",
+	SERVICE_HOST_START_FAILED = "Windows service %s did not start from TaijiHost.exe (state %s); the legacy host files were kept. Check the service and retry",
 	SERVICE_IMAGEPATH_CONFLICT = "The ImagePath of Windows service %s is not the command line this setup expected (%s; current %s, expected %s); for safety it was not written, the service was not started and the legacy host files were kept. Verify it manually",
 	SERVICE_CHANGED_SINCE_SCAN = "Windows service %s was pointed at another executable after the module scan (scanned %s, now %s); for safety it was neither changed nor started. Verify it and retry",
 	MODULE_SCOPE_RESCAN_FAILED = "The module search arguments of Windows service %s changed after the module scan, and the config fragments could not be adjusted to them: %s",
@@ -168,7 +168,7 @@ local _strResourceEN = {
 local _strResource = _strResourceCN
 local _lang = 1  -- index into the {Chinese, English} name pairs below
 
-local KEELHOST_SERVICE = "KeelHost"
+local KEELHOST_SERVICE = "TaijiHost6"
 local LEGACY_HOSTVM_SERVICE = "HostVM"
 local PYKEELHOST_MARKER = "WinPy313\\python\\Lib\\site-packages\\pykeelhost\\tj010_start.py"
 local PYHOSTVM_DIR = "WinPy313\\python\\Lib\\site-packages\\pyhostvm"
@@ -245,24 +245,23 @@ local function ServiceExecutable(name)
         "SYSTEM\\CurrentControlSet\\Services\\" .. name, "ImagePath"))
 end
 
--- True when service `name` is registered to an executable under this install root's host directory.
--- "HostVM" may point under HostVM\ (pre-migration) or KeelHost\ (post-migration); "KeelHost" must
--- point under KeelHost\. Neither ever matches HostVM5\ or another install root.
+-- Match the complete executable, never a sibling or another product under the same root.
 function ServiceBelongsToInstallRoot(name)
     local exe = ServiceExecutable(name)
-    if exe == nil then return false end
-    local lname = tostring(name or ""):lower()
-    if lname == LEGACY_HOSTVM_SERVICE:lower() then
-        return IsUnderDir(exe, _dirCompany .. "\\HostVM") or IsUnderDir(exe, _dirCompany .. "\\KeelHost")
-    elseif lname == KEELHOST_SERVICE:lower() then
-        return IsUnderDir(exe, _dirCompany .. "\\KeelHost")
+    if not exe then return false end
+    local lname = name:lower()
+    if lname == "taijihost6" then
+        return SamePath(exe, _dirCompany .. "\\TaijiHost6\\TaijiHost.exe")
     end
-    return false
+    return (lname == "hostvm" and (SamePath(exe, _dirCompany .. "\\HostVM\\HostVM.exe")
+            or SamePath(exe, _dirCompany .. "\\TaijiHost6\\TaijiHost.exe")))
+        or ((lname == "keelhost" or lname == "hostvm")
+            and SamePath(exe, _dirCompany .. "\\KeelHost\\KeelHost.exe"))
 end
 
 local function ForeignServiceExists(name)
     local exe = ServiceExecutable(name)
-    return exe ~= nil and not ServiceBelongsToInstallRoot(name)
+    return (exe ~= nil or ServiceExists(name)) and not ServiceBelongsToInstallRoot(name)
 end
 
 local function HasLegacyHostVMFiles()
@@ -280,20 +279,7 @@ function IsLegacyHostVMSite()
     return ServiceBelongsToInstallRoot(LEGACY_HOSTVM_SERVICE) or HasLegacyHostVMFiles()
 end
 
--- The Windows service name this install root uses for the TaijiMPC6 host:
---   - Legacy sites (including already-migrated sites whose "HostVM" service now runs KeelHost.exe)
---     keep the "HostVM" service name.
---   - Fresh installs use "KeelHost".
 function ActiveHostServiceName()
-    if ServiceBelongsToInstallRoot(LEGACY_HOSTVM_SERVICE) then
-        return LEGACY_HOSTVM_SERVICE
-    end
-    if ServiceBelongsToInstallRoot(KEELHOST_SERVICE) then
-        return KEELHOST_SERVICE
-    end
-    if HasLegacyHostVMFiles() and not ForeignServiceExists(LEGACY_HOSTVM_SERVICE) then
-        return LEGACY_HOSTVM_SERVICE
-    end
     return KEELHOST_SERVICE
 end
 
@@ -350,9 +336,9 @@ local COMPONENTS = {
     }},
     { id = "TaijiMPC", name = {"TaijiMPC", "TaijiMPC"}, items = {
         -- keelhost.d\100-tjsysid.xml (and its template) carries the identification secret key.
-        { id = "KeelHost", res = 160, marker = "KeelHost\\KeelHost.exe", deps = {"Common.WinPy313", "Common.Ident"},
-          dirs = {"KeelHost"}, privateSubdirs = {KeelHost = {"keelhost.d"}},
-          name = {"KeelHost 服务", "KeelHost service"},
+        { id = "KeelHost", res = 160, marker = "TaijiHost6\\TaijiHost.exe", deps = {"Common.WinPy313", "Common.Ident"},
+          dirs = {"TaijiHost6"}, privateSubdirs = {TaijiHost6 = {"keelhost.d"}},
+          name = {"TaijiHost6 服务", "TaijiHost6 service"},
           desc = {"后台服务，运行 MPC 算法与辨识", "Background service running MPC and identification"} },
         -- Spelled as in the archive, which creates the directory when it is not there.
         { id = "TaijiMPC6", res = 161, marker = "TaiJiMPC6\\TaiJiMPC.exe", dirs = {"TaijiMPC6"},
@@ -444,7 +430,7 @@ function RefreshInstalledComponents()
     for _, item in ipairs(_order) do
         local present = installx.FilePathExists(_dirCompany .. "\\" .. item.marker) == true
         if not present and item.key == "TaijiMPC.KeelHost" then
-            present = IsLegacyHostVMSite()
+            present = IsLegacyHostVMSite() or installx.FilePathExists(_dirCompany .. "\\KeelHost\\KeelHost.exe")
         end
         _installed[item.key] = present
         local locked = LockedState(item)
@@ -1053,7 +1039,7 @@ local SERVICES = {
                           install = "TaiJiPYSim\\install_taijiopcsim.bat", python = {"TaiJiPYSim\\pySim.exe"}},
 }
 
-local _hostServiceName = nil     -- "KeelHost" on fresh installs, "HostVM" on legacy sites
+local _hostServiceName = nil     -- target service, independent of the previous registration
 -- The services this setup paused, in that order: {name, exe, expectedDirs, useHostExe, prevState,
 -- stopConfirmed}. An entry is recorded BEFORE its stop is requested, so a service whose stop only
 -- completes after StopSelectedComponents gave up waiting is still checked, and started again, by
@@ -1223,7 +1209,7 @@ local function ForgetSelectedService(name)
 end
 
 -- This setup has just pointed the service `name` of a selected component at `exe` and read the new
--- command line back as written (the HostVM.exe -> KeelHost.exe switch). The entry
+-- command line back as written (the HostVM.exe -> TaijiHost.exe switch). The entry
 -- StopSelectedComponents recorded for it follows, before the service is started: from now on
 -- RestorePausedServices restores the service as this setup configured it, instead of refusing it
 -- as changed by someone else. Returns the executable recorded before (nil when there is no entry),
@@ -1292,7 +1278,7 @@ local function HandOverSelectedService(name, commandOk)
 end
 
 local function KeelHost(args)
-    return installx.ProcessExecute("\"" .. _dirCompany .. "\\KeelHost\\KeelHost.exe\" " .. args)
+    return installx.ProcessExecute("\"" .. _dirCompany .. "\\TaijiHost6\\TaijiHost.exe\" " .. args)
 end
 
 -- Stops the processes running the executable at `path`, and only those: never one of the same
@@ -1335,7 +1321,8 @@ end
 -- ends a stray host process at its registered path. `selected`: the host is being upgraded, and
 -- PostSetup configures and starts it again (HandOverSelectedService); until then, and on every exit
 -- path that does not get there, RestorePausedServices restores it. Returns true or false, errMsg.
-local function PauseHostService(selected)
+local function PauseHostService(selected, _hostServiceName)
+    _hostServiceName = _hostServiceName or ActiveHostServiceName()
     if not ServiceBelongsToInstallRoot(_hostServiceName) then
         return true
     end
@@ -1346,9 +1333,7 @@ local function PauseHostService(selected)
         return false, prevState
     end
     if IsRunningState(prevState) then
-        local expectedDirs = (_hostServiceName:lower() == LEGACY_HOSTVM_SERVICE:lower())
-            and {_dirCompany .. "\\HostVM", _dirCompany .. "\\KeelHost"}
-            or {_dirCompany .. "\\KeelHost"}
+        local expectedDirs = {_dirCompany .. "\\HostVM", _dirCompany .. "\\KeelHost", _dirCompany .. "\\TaijiHost6"}
         return PauseService({
             name = _hostServiceName,
             exe = hostExe,
@@ -1396,13 +1381,22 @@ function StopSelectedComponents()
     end
 
     local hostFilesChange = ComponentSelected("Common.WinPy313") or ComponentSelected("Common.Ident")
-    if ComponentSelected("TaijiMPC.KeelHost") then
+    local upgrading = ComponentSelected("TaijiMPC.KeelHost")
+    if upgrading or hostFilesChange then
+        for _, name in ipairs({"HostVM", "KeelHost"}) do
+            if name ~= _hostServiceName then
+                local paused, pauseErr = PauseHostService(upgrading, name)
+                if not paused then return false, pauseErr end
+            end
+        end
+    end
+    if upgrading then
         local paused, pauseErr = PauseHostService(true)
         if not paused then
             return false, pauseErr
         end
         installx.LogPrint("Stop KeelHost process under " .. _dirCompany)
-        StopProcessAtPath(_dirCompany .. "\\KeelHost\\KeelHost.exe")
+        StopProcessAtPath(_dirCompany .. "\\TaijiHost6\\TaijiHost.exe")
         if installx.FilePathExists(_dirCompany .. "\\HostVM\\HostVM.exe") then
             StopProcessAtPath(_dirCompany .. "\\HostVM\\HostVM.exe")
         end
@@ -1422,26 +1416,31 @@ function StopSelectedComponents()
     -- sharing violations during extraction; RestorePausedServices() restarts it on EVERY exit
     -- path (success, prepare/unzip/postsetup failure, or cancel) without modifying its config.
     if pythonChanges and _installed["Common.WinPy313"] then
-        local hostvm5Exe = ServiceExecutable("HostVM5")
-        if hostvm5Exe ~= nil and IsUnderDir(hostvm5Exe, _dirCompany .. "\\HostVM5") then
-            local readable, prevState = ReadPausableServiceState("HostVM5")
-            if not readable then
-                return false, prevState
-            end
-            if IsRunningState(prevState) then
-                installx.LogPrint("Pause coexisting HostVM5 service (state=" .. tostring(prevState) .. ") during WinPy313 upgrade ...")
-                local paused, pauseErr = PauseService({
-                    name = "HostVM5",
-                    exe = hostvm5Exe,
-                    expectedDirs = {_dirCompany .. "\\HostVM5"},
-                    useHostExe = false,
-                    prevState = prevState,
-                }, function()
-                    installx.ProcessExecute("net.exe stop HostVM5", true, 60)
-                    StopProcessAtPath(hostvm5Exe)
-                end)
-                if not paused then
-                    return false, pauseErr
+        for _, name in ipairs({"HostVM5", "TaijiHost5"}) do
+            local hostvm5Exe = ServiceExecutable(name)
+            local ours = name == "TaijiHost5" and SamePath(hostvm5Exe, _dirCompany .. "\\TaijiHost5\\TaijiHost.exe")
+                or name == "HostVM5" and (SamePath(hostvm5Exe, _dirCompany .. "\\HostVM5\\HostVM.exe")
+                    or SamePath(hostvm5Exe, _dirCompany .. "\\HostVM5\\KeelHost.exe"))
+            if ours then
+                local readable, prevState = ReadPausableServiceState(name)
+                if not readable then
+                    return false, prevState
+                end
+                if IsRunningState(prevState) then
+                    installx.LogPrint("Pause coexisting HostVM5 service (state=" .. tostring(prevState) .. ") during WinPy313 upgrade ...")
+                    local paused, pauseErr = PauseService({
+                        name = name,
+                        exe = hostvm5Exe,
+                        expectedDirs = {_dirCompany .. "\\" .. name},
+                        useHostExe = false,
+                        prevState = prevState,
+                    }, function()
+                        installx.ProcessExecute("net.exe stop " .. name, true, 60)
+                        StopProcessAtPath(hostvm5Exe)
+                    end)
+                    if not paused then
+                        return false, pauseErr
+                    end
                 end
             end
         end
@@ -1687,7 +1686,7 @@ end
 
 local _projectsSecured = false  -- KeelHost's projects directories are secured in this run
 
--- "C:\\a\\KeelHost\\..\\b" -> "C:\\a\\b".
+-- "C:\\a\\TaijiHost6\\..\\b" -> "C:\\a\\b".
 local function CollapsePath(path)
     local parts = {}
     for part in path:gmatch("[^\\]+") do
@@ -1721,8 +1720,10 @@ local function OverlappingComponentDir(path)
             end
         end
     end
-    local legacyDir = _dirCompany .. "\\HostVM"
-    if Overlaps(path, legacyDir) then return legacyDir end
+    for _, name in ipairs({"HostVM", "KeelHost", "HostVM5", "TaijiHost5"}) do
+        local legacyDir = _dirCompany .. "\\" .. name
+        if Overlaps(path, legacyDir) then return legacyDir end
+    end
     return nil
 end
 
@@ -1747,7 +1748,7 @@ end
 -- KeelHost\keelhost.xml once present, else legacy HostVM\keelhost.xml or HostVM\hostvm.xml.
 local function ResolveHostConfigPath()
     local candidates = {
-        {_dirCompany .. "\\KeelHost\\keelhost.xml", _dirCompany .. "\\KeelHost"},
+        {_dirCompany .. "\\TaijiHost6\\keelhost.xml", _dirCompany .. "\\TaijiHost6"},
         {_dirCompany .. "\\HostVM\\keelhost.xml",   _dirCompany .. "\\HostVM"},
         {_dirCompany .. "\\HostVM\\hostvm.xml",     _dirCompany .. "\\HostVM"},
     }
@@ -1850,7 +1851,10 @@ function SecureInstallDirectories()
     for _, item in ipairs(_order) do
         if ComponentSelected(item.key) then
             if item.key == "TaijiMPC.KeelHost" then
-                addDir("KeelHost", {"keelhost.d"}, true)
+                addDir("TaijiHost6", {"keelhost.d"}, true)
+                if installx.FilePathExists(_dirCompany .. "\\KeelHost\\KeelHost.exe") then
+                    addDir("KeelHost", {"keelhost.d", "hostvm.d"}, false)
+                end
                 -- Always audit and lock down legacy HostVM\ (and its hostvm.d / keelhost.d) before
                 -- stopping services or copying any config/fragments/scripts into SYSTEM's KeelHost\.
                 -- Never create missing subdirs inside the legacy directory.
@@ -1888,6 +1892,28 @@ function SecureInstallDirectories()
     end
     if ComponentSelected("TaijiMPC.KeelHost") and ResolveHostConfigPath() ~= nil then
         return SecureHostProjects()
+    end
+    return true
+end
+
+-- The old tree remains a rollback copy. Both roots must have passed FilePathSecure.
+-- Copy only missing site files, never overlay a newer installation or import old binaries.
+local function CopyHostSite(src, dst)
+    local files = installx.FilePathListFiles(src)
+    local dirs = installx.FilePathListDirs(src)
+    if not files or not dirs then return false end
+    for _, name in ipairs(files) do
+        local lower = name:lower()
+        local target = dst .. "\\" .. name
+        if not lower:match("%.exe$") and not lower:match("%.dll$") and not lower:match("%.pyd$")
+            and not lower:match("%.bat$") and not installx.FilePathExists(target) then
+            if not installx.FilePathCopy(src .. "\\" .. name, target, true) then return false end
+        end
+    end
+    for _, name in ipairs(dirs) do
+        local target = dst .. "\\" .. name
+        if not installx.FilePathExists(target) and not installx.FilePathMkdir(target) then return false end
+        if not CopyHostSite(src .. "\\" .. name, target) then return false end
     end
     return true
 end
@@ -1955,6 +1981,12 @@ function PrepareInstall()
     local stopOk, stopErr = StopSelectedComponents()
     if not stopOk then
         return FailPrepare(stopErr)
+    end
+
+    local old, new = _dirCompany .. "\\KeelHost", _dirCompany .. "\\TaijiHost6"
+    if ComponentSelected("TaijiMPC.KeelHost") and installx.FilePathExists(old .. "\\KeelHost.exe")
+        and not installx.FilePathExists(new .. "\\TaijiHost.exe") then
+        if not CopyHostSite(old, new) then return FailPrepare(_strResource.KEELHOST_CONFIG_FAILED .. old) end
     end
 
     local resourceIDs = {}
@@ -2444,7 +2476,7 @@ function MigratePyScriptsForXml(xmlPath, isFragment)
                         end
                         if not unsafe then
                             local src = _dirCompany .. "\\HostVM\\" .. rel
-                            local dst = _dirCompany .. "\\KeelHost\\" .. rel
+                            local dst = _dirCompany .. "\\TaijiHost6\\" .. rel
                             if not installx.FilePathExists(dst) then
                                 if installx.FilePathExists(src) then
                                     local parent = dst:match("^(.*)\\[^\\]+$")
@@ -2471,7 +2503,7 @@ function MigratePyScriptsForXml(xmlPath, isFragment)
                             local relSub = rel:match("^(.*)\\[^\\]+$")
                             if relSub and relSub ~= "" then
                                 if not MigrateCompanionScriptsFromDir(_dirCompany .. "\\HostVM\\" .. relSub,
-                                                                      _dirCompany .. "\\KeelHost\\" .. relSub) then
+                                                                      _dirCompany .. "\\TaijiHost6\\" .. relSub) then
                                     return false
                                 end
                             end
@@ -2500,7 +2532,7 @@ function MigratePyScriptsForXml(xmlPath, isFragment)
         -- zvm_py puts the host executable directory (HostVM\ -> KeelHost\) first on sys.path, so
         -- sibling helper modules (e.g. py_file_monitor.py, mcp_launcher.py) in HostVM\ root must
         -- accompany migrated py entrypoints.
-        if not MigrateCompanionScriptsFromDir(_dirCompany .. "\\HostVM", _dirCompany .. "\\KeelHost") then
+        if not MigrateCompanionScriptsFromDir(_dirCompany .. "\\HostVM", _dirCompany .. "\\TaijiHost6") then
             return false
         end
     end
@@ -2514,10 +2546,10 @@ end
 -- or HostVM\hostvm.xml into KeelHost\keelhost.xml, and migrates relative py scripts + sibling
 -- helper modules. If a prior run crashed mid-migration, .keelhost-migration.pending causes retry
 -- to finish rewriting and script migration instead of silently keeping an incomplete config.
--- Any stray KeelHost\hostvm.xml is backed up and moved out of the way so KeelHost.exe starts.
+-- Any stray KeelHost\hostvm.xml is backed up and moved out of the way so TaijiHost.exe starts.
 -- Returns false when a site cannot get a valid KeelHost\keelhost.xml, after showing the error.
 function InstallHostConfig()
-    local keelhostDir = _dirCompany .. "\\KeelHost"
+    local keelhostDir = _dirCompany .. "\\TaijiHost6"
     local fragmentDir = keelhostDir .. "\\keelhost.d"
     local migrationPending = fragmentDir .. "\\.keelhost-migration.pending"
     local defaultConfig = keelhostDir .. "\\keelhost.default.xml"
@@ -2629,7 +2661,7 @@ function InstallHostConfig()
         end
     end
 
-    -- KeelHost.exe refuses to start if hostvm.xml exists in its directory.
+    -- TaijiHost.exe refuses to start if hostvm.xml exists in its directory.
     if installx.FilePathExists(strayHostVMConfig) then
         if not MoveToLegacyBackup(strayHostVMConfig, keelhostDir, "hostvm.xml") then
             ErrorHint(_strResource.KEELHOST_STALE_FAILED .. strayHostVMConfig)
@@ -3102,7 +3134,7 @@ function ParseXmlElements(xml)
 end
 
 -- "2.26.45.0" as hostvm/module_registry.cpp parseHostVersion() reads it (the form HOSTVM_VERSION and
--- `KeelHost.exe version` use): exactly four '.'-separated fields of one to three digits, each at
+-- `TaijiHost.exe version` use): exactly four '.'-separated fields of one to three digits, each at
 -- most 255, packed a byte each (3.26.12.2 is 0x031A0C02). As std::getline splits, a single trailing
 -- '.' ends the last field instead of starting an empty one. Returns the packed number, or nil.
 function ParseHostVersion(text)
@@ -3291,7 +3323,7 @@ function ExtractFragmentVmTypes(xml)
     return out, nil
 end
 
--- A module path as KeelHost resolves it: absolute, or relative to KeelHost.exe's directory (the
+-- A module path as KeelHost resolves it: absolute, or relative to TaijiHost.exe's directory (the
 -- daemon's working directory). nil for what this installer cannot resolve the same way (a path
 -- relative to a drive's current directory or to the root of the current drive, a share).
 local function ResolveUnderHostDir(hostDir, rawPath)
@@ -3447,7 +3479,7 @@ function ExtractServiceModuleArgs(imagePath)
     return dirs, nil, fragments
 end
 
--- The command line of the host service: KeelHost.exe, the --module-dir arguments in their order
+-- The command line of the host service: TaijiHost.exe, the --module-dir arguments in their order
 -- and `daemon <name>` (UPGRADING.md C.3). With `fragments` (from ExtractServiceModuleArgs) the
 -- arguments are written exactly as the old command line wrote them, so that the service control
 -- manager, which expands %VAR% in the ImagePath when it starts the service, gets the same text to
@@ -3557,7 +3589,7 @@ local function ReadHostServiceModuleScope(svcName, recordError)
     local svcKey = "SYSTEM\\CurrentControlSet\\Services\\" .. svcName
     local status, imagePath, info = ReadMachineRegistry(svcKey, "ImagePath")
     if status == "missing" and info == "key" then
-        -- Not registered yet: `KeelHost.exe service install` registers it without --module-dir.
+        -- Not registered yet: `TaijiHost.exe service install` registers it without --module-dir.
         scope.envSource = "system"
     else
         scope.exists = true
@@ -3723,7 +3755,7 @@ local function ModulePathKey(value)
 end
 
 -- hostvm/module_registry.cpp moduleSearchPath(): each entry of the KEELHOST_MODULE_PATH value, then
--- <hostvm_info module_dir>, then KeelHost\modules; relative ones under KeelHost.exe's directory, a
+-- <hostvm_info module_dir>, then KeelHost\modules; relative ones under TaijiHost.exe's directory, a
 -- directory listed twice kept once. KeelHost takes every entry literally (no %VAR% expansion, no
 -- trimming): an entry with leading or trailing blanks, or one it would resolve differently from
 -- this installer, is recorded as an error.
@@ -4002,14 +4034,14 @@ local function EvaluateModuleRegistry(keelhostDir, overrides, searchDirs, hostVe
             manifestsSeen = reg.manifestsSeen}
 end
 
--- The host version KeelHost compares min_host with: what `KeelHost.exe version` of the KeelHost.exe
+-- The host version KeelHost compares min_host with: what `TaijiHost.exe version` of the TaijiHost.exe
 -- this setup put in place prints (HOSTVM_VERSION, e.g. "3.26.12.2"; the executable carries no
 -- version resource). Returns the packed version and its text, or nil and why. Only output read
 -- to its end is taken: output cut off at the size limit (truncated), a failed pipe read
 -- (readError), or a pipe still open when the time was up (timedOut, held by something the program
 -- started) may hold part of a version, so the version is then unknown.
 function BundledHostVersion(keelhostDir)
-    local exe = keelhostDir .. "\\KeelHost.exe"
+    local exe = keelhostDir .. "\\TaijiHost.exe"
     local kind, probeErr = installx.FilePathProbe(exe)
     if kind ~= "file" then
         return nil, "cannot find " .. exe .. " (" .. tostring(kind) .. ", error " .. tostring(probeErr) .. ")"
@@ -4036,7 +4068,7 @@ end
 -- The --module-dir arguments of the host service the last scan relied on ({name, args, imagePath,
 -- imageKind}: imagePath is the ImagePath they were read from, nil when the service was not
 -- registered), so that PostSetup gives the service exactly these when it points it at
--- KeelHost.exe, and nothing when the ImagePath changed since; nil when the scan could not read them,
+-- TaijiHost.exe, and nothing when the ImagePath changed since; nil when the scan could not read them,
 -- and when the service ran an executable PostSetup may not configure (VerifiedHostExecutable).
 local _hostServiceModuleScope = nil
 -- What the host service was started with when the last module scan read it
@@ -4060,7 +4092,7 @@ local _hostInheritedModuleScope = nil
 local _hostConfirmedRegistration = nil
 
 -- `exe`, the executable of the host service `svcName` found registered, when PostSetup may
--- configure and start the service running it: KeelHost.exe, or the legacy HostVM.exe of the legacy
+-- configure and start the service running it: TaijiHost.exe, or the legacy HostVM.exe of the legacy
 -- HostVM service, and the executable StopSelectedComponents paused the service running, when it
 -- paused it. nil otherwise, also for no executable (an ImagePath that cannot be read).
 local function VerifiedHostExecutable(svcName, exe, keelhostExe)
@@ -4077,10 +4109,10 @@ local function VerifiedHostExecutable(svcName, exe, keelhostExe)
     return exe
 end
 
--- Scans installed KeelHost modules the way the KeelHost.exe this setup installs would see them when
+-- Scans installed KeelHost modules the way the TaijiHost.exe this setup installs would see them when
 -- the service control manager starts the host service: hostvm/hostvm_service.cpp
 -- (takeModuleDirArguments, onDaemonStart, loadModuleRegistry) and hostvm/module_registry.cpp
--- (moduleSearchPath, applyOverrides, scan, addPlugin) with the host version of that KeelHost.exe.
+-- (moduleSearchPath, applyOverrides, scan, addPlugin) with the host version of that TaijiHost.exe.
 --   1. Built-in "lua" module.
 --   2. keelhost.xml: <module_info name enable path> in document order, <hostvm_info module_dir>,
 --      and a global <env_var name="KEELHOST_MODULE_PATH"> (which replaces the service's value).
@@ -4198,7 +4230,7 @@ function CollectInstalledHostVmTypes(keelhostDir, expectExe)
     _hostModuleScanSnapshot = HostModuleScopeSnapshot(svcName, scope)
     _hostModuleScanSnapshot.keelhostDir = keelhostDir
     local verifiedExe = scope.exists
-                        and VerifiedHostExecutable(svcName, ImagePathExecutable(scope.imagePath), keelhostDir .. "\\KeelHost.exe")
+                        and VerifiedHostExecutable(svcName, ImagePathExecutable(scope.imagePath), keelhostDir .. "\\TaijiHost.exe")
                         or nil
     _hostServiceModuleScope = nil
     if scope.readable and verifiedExe then
@@ -4211,6 +4243,20 @@ function CollectInstalledHostVmTypes(keelhostDir, expectExe)
     elseif scope.exists then
         _hostInheritedModuleScope = {name = svcName, verified = false, readable = scope.readable,
                                      exe = ImagePathExecutable(scope.imagePath)}
+    end
+
+    -- The replacement service is not registered yet. Scan the old --module-dir arguments
+    -- now, before deciding whether any active site fragment can be disabled.
+    if not scope.exists and not _hostInheritedModuleScope then
+        for _, old in ipairs({"KeelHost", "HostVM"}) do
+            if ServiceBelongsToInstallRoot(old) then
+                local prior = ReadHostServiceModuleScope(old, recordError)
+                scope.moduleArgs = prior.moduleArgs
+                _hostInheritedModuleScope = {name = svcName, previous = old, verified = true,
+                    readable = prior.readable, imagePath = prior.imagePath, imageKind = prior.imageKind}
+                break
+            end
+        end
     end
 
     local function evaluate(baseEnv)
@@ -4420,13 +4466,13 @@ end
 -- relative vmtype="py" scripts they reference into KeelHost\. Any legacy fragment whose vmtype is
 -- not provided by an installed module in KeelHost\modules\ (or built-in lua) is backed up as
 -- `<name>.disabled` instead of activated. Any stray KeelHost\hostvm.d\ is migrated and moved to a
--- backup name so KeelHost.exe never refuses to start. Pending markers prevent partial migrations or
+-- backup name so TaijiHost.exe never refuses to start. Pending markers prevent partial migrations or
 -- template copies from being accepted as complete site config.
 -- Every fragment migrated, kept or disabled on the way is recorded in _hostFragmentRound, with the
 -- disabled-fragments notice: when the host service turns out to be started with other module search
 -- arguments than the scan read, ReconcileHostFragments decides on exactly those again.
 function InstallHostFragments()
-    local keelhostDir = _dirCompany .. "\\KeelHost"
+    local keelhostDir = _dirCompany .. "\\TaijiHost6"
     local directory = keelhostDir .. "\\keelhost.d"
     local pending = directory .. "\\.keelhost-fragments.pending"
     local legacyPending = directory .. "\\.hostvm-fragments.pending"
@@ -4477,7 +4523,7 @@ function InstallHostFragments()
         return true
     end
 
-    -- Migrate and back up any stray KeelHost\hostvm.d\ (KeelHost.exe refuses to start with it).
+    -- Migrate and back up any stray KeelHost\hostvm.d\ (TaijiHost.exe refuses to start with it).
     local strayDir = keelhostDir .. "\\hostvm.d"
     if installx.FilePathExists(strayDir) then
         local moved, badPath = MigrateFragmentsFromDir(strayDir, directory, installedVmTypes,
@@ -4817,7 +4863,7 @@ end
 -- The module scan of InstallHostFragments read what the host service `svcName` is started with
 -- (_hostModuleScanSnapshot), and the fragments it kept or disabled follow from that. PostSetup reads
 -- it again before it configures and starts the service, whether the service runs the legacy
--- HostVM.exe or KeelHost.exe already:
+-- HostVM.exe or TaijiHost.exe already:
 --   * the same, and settled: nothing to do;
 --   * the same executable with other --module-dir arguments, another KEELHOST_MODULE_PATH, or one
 --     read in another way (its ImagePath, the environment or keelhost.xml edited since the scan, a
@@ -4838,7 +4884,7 @@ end
 -- read made meanwhile nor from a scan repeated here: keelhostExe once PostSetup has registered the
 -- service, and when the scan found it not registered (`service install` registers that); otherwise
 -- the one the scan read (the one registered as this is called when the scan could not read it),
--- and only when it is KeelHost.exe, or the legacy HostVM.exe of the legacy HostVM service, and the
+-- and only when it is TaijiHost.exe, or the legacy HostVM.exe of the legacy HostVM service, and the
 -- one StopSelectedComponents paused (VerifiedHostExecutable). Every read compares the ImagePath
 -- with it before anything else, one that compares equal to the scan included, and so does every
 -- scan repeated here (ReconcileHostFragments). A service that runs another executable, or whose
@@ -4989,7 +5035,7 @@ end
 local STALE_KEELHOST_FILES = {
     {stale = "modules\\py\\zcepy.dll", replacement = "zcepy.dll"},
 }
--- Legacy files/dirs forbidden inside KeelHost\ (KeelHost.exe refuses to start with hostvm.xml or
+-- Legacy files/dirs forbidden inside KeelHost\ (TaijiHost.exe refuses to start with hostvm.xml or
 -- hostvm.d, and old binaries/scripts must not linger).
 local FORBIDDEN_KEELHOST_ENTRIES = {
     "HostVM.exe",
@@ -5021,7 +5067,7 @@ local function HasLegacyPyHostVMConsumer()
         return true, "migrated scripts still import pyhostvm (" .. list .. ")", "migrated_scripts", list
     end
     if installx.FileReadText and installx.FilePathListFiles then
-        for _, dir in ipairs({_dirCompany .. "\\KeelHost", _dirCompany .. "\\HostVM5"}) do
+        for _, dir in ipairs({_dirCompany .. "\\TaijiHost6", _dirCompany .. "\\TaijiHost5", _dirCompany .. "\\HostVM5"}) do
             if installx.FilePathExists(dir) then
                 local files = installx.FilePathListFiles(dir)
                 if type(files) == "table" then
@@ -5109,7 +5155,7 @@ end
 -- unselected component directories are never modified.
 -- Removes the legacy executables in HostVM\ (LEGACY_HOSTVM_BINARIES) and, when `cleanWinPy` is not
 -- false, the legacy pyhostvm in WinPy313 (CleanupLegacyPyHostVMInSitePackages). PostSetup does this
--- only once the host service runs KeelHost.exe: until then the paused HostVM service may have to
+-- only once the host service runs TaijiHost.exe: until then the paused HostVM service may have to
 -- be started again from its old command line. Returns true, or false and the message.
 function RemoveLegacyHostFiles(cleanWinPy)
     for _, rel in ipairs(LEGACY_HOSTVM_BINARIES) do
@@ -5130,7 +5176,7 @@ function RemoveLegacyHostFiles(cleanWinPy)
 end
 
 -- Whether one of the legacy executables RemoveLegacyHostFiles removes (LEGACY_HOSTVM_BINARIES) is
--- still there: the host service set up again is then confirmed running KeelHost.exe before they go.
+-- still there: the host service set up again is then confirmed running TaijiHost.exe before they go.
 local function LegacyHostBinariesPresent()
     for _, rel in ipairs(LEGACY_HOSTVM_BINARIES) do
         if installx.FilePathExists(_dirCompany .. "\\" .. rel) then
@@ -5142,7 +5188,7 @@ end
 
 -- `keepLegacy`: leave what RemoveLegacyHostFiles removes for PostSetup to remove later.
 function RemoveStaleHostFiles(cleanWinPy, keepLegacy)
-    local keelhostDir = _dirCompany .. "\\KeelHost\\"
+    local keelhostDir = _dirCompany .. "\\TaijiHost6\\"
     for _, file in ipairs(STALE_KEELHOST_FILES) do
         local path = keelhostDir .. file.stale
         if installx.FilePathExists(path) then
@@ -5161,7 +5207,7 @@ function RemoveStaleHostFiles(cleanWinPy, keepLegacy)
         if installx.FilePathExists(path) then
             local lowerEntry = entry:lower()
             if lowerEntry == "hostvm.xml" or lowerEntry == "hostvm.d" then
-                if not MoveToLegacyBackup(path, _dirCompany .. "\\KeelHost", entry) then
+                if not MoveToLegacyBackup(path, _dirCompany .. "\\TaijiHost6", entry) then
                     ErrorHint(_strResource.KEELHOST_STALE_FAILED .. path)
                     return false
                 end
@@ -5313,9 +5359,13 @@ end
 -- The x64 VC++ runtime this machine has, as "major.minor.build", or nil when it has none or the
 -- version cannot be read.
 local VC_RUNTIME_KEY = "SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"
-function InstalledVcRuntime()
+function InstalledVcRuntime(arch)
+    local key = VC_RUNTIME_KEY
+    if arch == "x86" then
+        key = "SOFTWARE\\WOW6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x86"
+    end
     local function value(name)
-        return tonumber(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, VC_RUNTIME_KEY, name))
+        return tonumber(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key, name))
     end
     if value("Installed") ~= 1 then
         return nil
@@ -5333,18 +5383,19 @@ end
 -- which such a runtime cannot do. vc_redist itself does not downgrade a newer runtime.
 -- Returns false, after telling the user, when the runtime is still too old afterwards: neither the
 -- client nor KeelHost would start.
-function InstallVcRuntime()
+function InstallVcRuntime(arch)
+    arch = arch or "x64"
     -- The registry keeps three fields, the redist's file version four.
     local required = VC_REDIST_VERSION:match("^(%d+%.%d+%.%d+)") or VC_REDIST_VERSION
-    local installed = InstalledVcRuntime()
+    local installed = InstalledVcRuntime(arch)
     if installed ~= nil and not VersionOlderThan(installed, required) then
         installx.LogPrint("Skip VC++ runtime, " .. installed .. " already installed")
         return true
     end
-    local redist = _dirCompany .. "\\Common\\vcredist\\vc_redist.x64.exe"
+    local redist = _dirCompany .. "\\Common\\vcredist\\vc_redist." .. arch .. ".exe"
     installx.LogPrint("Install VC++ runtime " .. VC_REDIST_VERSION .. ", installed " .. tostring(installed))
     installx.ProcessExecute("\"" .. redist .. "\" /install /quiet /norestart", true, 300)
-    installed = InstalledVcRuntime()
+    installed = InstalledVcRuntime(arch)
     if installed == nil or VersionOlderThan(installed, required) then
         ErrorHint(string.format(_strResource.VC_RUNTIME_OLD, installed or _strResource.VC_RUNTIME_NONE,
                                 required, redist))
@@ -5601,7 +5652,7 @@ local function RunPostSetupBody()
     -- Without keelhost.xml the host service cannot start, and a stale DLL or legacy hostvm.xml/d
     -- would break or block KeelHost. Checking them first means a failure stops before any runtime,
     -- service, registry or shortcut is touched.
-    -- The legacy HostVM executables stay until the host service runs KeelHost.exe (below).
+    -- The legacy HostVM executables stay until the host service runs TaijiHost.exe (below).
     if keelhost and (not InstallHostConfig() or not InstallHostFragments()
                      or not RemoveStaleHostFiles(winpy, true)) then
         return false
@@ -5621,7 +5672,7 @@ local function RunPostSetupBody()
     end
 
 	Progress(94)
-    if not InstallVcRuntime() then
+    if not InstallVcRuntime() or not InstallVcRuntime("x86") then
         return false
     end
 
@@ -5696,7 +5747,7 @@ local function RunPostSetupBody()
 	Progress(98)
     if keelhost then
         local svcName = _hostServiceName or ActiveHostServiceName()
-        local keelhostExe = _dirCompany .. "\\KeelHost\\KeelHost.exe"
+        local keelhostExe = _dirCompany .. "\\TaijiHost6\\TaijiHost.exe"
         local svcKey = "SYSTEM\\CurrentControlSet\\Services\\" .. svcName
         local function ReadImagePath()
             return installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, svcKey, "ImagePath")
@@ -5828,7 +5879,7 @@ local function RunPostSetupBody()
                                  tostring(ImagePathExecutable(image) or image or "(ImagePath unreadable)"))
         end
         if ServiceExists(svcName) and not ServiceBelongsToInstallRoot(svcName) then
-            return FailServices(string.format(_strResource.SERVICE_TAKEN, svcName, tostring(ServiceExecutable(svcName))))
+            return FailLeftAsFound(string.format(_strResource.SERVICE_TAKEN, svcName, tostring(ServiceExecutable(svcName))))
         end
         -- The host service as it is registered now: as a module scan reads it when the scan was
         -- confirmed (`confirmed` has its key, HostModuleScopeSnapshot), otherwise its ImagePath
@@ -5854,7 +5905,7 @@ local function RunPostSetupBody()
         -- a read made since that finds something else, whether or not the --module-dir arguments
         -- could be parsed. As the confirmation returns, the service is read once more:
         --   * as accepted: PostSetup goes on from that read;
-        --   * another executable, or none that can be read (KeelHost.exe or the legacy HostVM.exe
+        --   * another executable, or none that can be read (TaijiHost.exe or the legacy HostVM.exe
         --     included, when it is not the one accepted), or registered when the confirmation found
         --     it not registered: not the service scanned, left as found (FailLeftAsFound);
         --   * the same executable with another ImagePath, Environment, system environment or
@@ -5922,7 +5973,7 @@ local function RunPostSetupBody()
         -- (switched here), or as confirmed once registered again.
         local expectedStartImagePath = nil
         if registration.exists then
-            -- Started as it is when it runs KeelHost.exe; switched here when it runs the legacy
+            -- Started as it is when it runs TaijiHost.exe; switched here when it runs the legacy
             -- HostVM.exe of the legacy HostVM service, as paused; anything else (any other
             -- executable, also in the same directory) is not this setup's to switch or start, and is
             -- left as found. A command line whose --module-dir arguments cannot be parsed is not
@@ -5956,7 +6007,7 @@ local function RunPostSetupBody()
                 expectedStartImagePath = binPath
             end
         else
-            -- `service install` registers `"KeelHost.exe" daemon <name>`, as the scan assumed for a
+            -- `service install` registers `"TaijiHost.exe" daemon <name>`, as the scan assumed for a
             -- service that is not there. A registration a scan read and that is gone since (the
             -- legacy HostVM one, removed after StartSetup stopped it) gives its --module-dir
             -- arguments (_hostInheritedModuleScope); one whose ImagePath could not be read gives
@@ -5974,6 +6025,26 @@ local function RunPostSetupBody()
             -- (ConfirmHostModuleScan with registeredHere); the fragments and the finish page follow,
             -- and a fragment that cannot be moved fails setup with the service not started.
             local inherited = _hostInheritedModuleScope
+            if inherited and inherited.previous then
+                local old = inherited.previous
+                local key = "SYSTEM\\CurrentControlSet\\Services\\" .. old
+                local image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key, "ImagePath")
+                if not ServiceBelongsToInstallRoot(old) or image ~= inherited.imagePath then
+                    return FailLeftAsFound(IdentityChanged(image))
+                end
+            elseif not inherited then
+                for _, old in ipairs({"KeelHost", "HostVM"}) do
+                    if ServiceBelongsToInstallRoot(old) then
+                        local prior = ReadHostServiceModuleScope(old, installx.LogPrint)
+                        if not SamePath(ImagePathExecutable(prior.imagePath), ServiceExecutable(old)) then
+                            return FailLeftAsFound(IdentityChanged(prior.imagePath))
+                        end
+                        inherited = {name = svcName, verified = true, readable = prior.readable,
+                                     imagePath = prior.imagePath, imageKind = prior.imageKind}
+                        break
+                    end
+                end
+            end
             if inherited and inherited.name:lower() ~= svcName:lower() then inherited = nil end
             if inherited and not inherited.verified and inherited.exe then
                 -- The registration that went ran no executable this setup may configure: nothing of
@@ -6036,6 +6107,17 @@ local function RunPostSetupBody()
                                                  tostring(expectedStartImagePath)))
         end
         local previousExe = RetargetSelectedService(svcName, keelhostExe)
+        if svcName == KEELHOST_SERVICE then
+            installx.ProcessExecute("sc.exe config TaijiHost6 DisplayName= TaijiHost6", true, 30)
+            local display = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, svcKey, "DisplayName")
+            if display and display ~= svcName then
+                return FailServices(string.format(_strResource.SERVICE_CONFIG_FAILED, svcName, display, svcName))
+            end
+            local finalImage = ReadImagePath()
+            if finalImage ~= expectedStartImagePath or not finalImage:lower():match("%sdaemon%s+taijihost6%s*$") then
+                return FailLeftAsFound(IdentityChanged(finalImage))
+            end
+        end
         local commandOk = KeelHost("service start " .. svcName)
         -- What HandOverSelectedService says of the service when there is no record to hand over (it
         -- was not running when StopSelectedComponents paused it): "identity_conflict" and the
@@ -6066,7 +6148,7 @@ local function RunPostSetupBody()
         -- more times at most), and its ImagePath with every state. Returns "running"; "starting"
         -- when it still is as the wait ends; "failed" when it stopped, is gone, its state cannot be
         -- read, or it is in any other state a start does not lead to; or "conflict" as soon as one
-        -- read finds the ImagePath running another executable (or unreadable), even if KeelHost.exe
+        -- read finds the ImagePath running another executable (or unreadable), even if TaijiHost.exe
         -- would be back by the next: what ran meanwhile is not this setup's to hand over, stop or
         -- clean up after. Then the state, its error and, for "conflict", the ImagePath read.
         local function WaitHostServiceStart()
@@ -6116,14 +6198,14 @@ local function RunPostSetupBody()
                 return FailLeftAsFound(IdentityChanged(seen))
             end
             if handed == "ok" then
-                -- Only now, with the host service running KeelHost.exe, the legacy executables and
+                -- Only now, with the host service running TaijiHost.exe, the legacy executables and
                 -- pyhostvm go. Should that fail, the service keeps running as it was handed over.
                 local removed, removeErr = RemoveLegacyHostFiles(winpy)
                 if not removed then
                     return FailServices(removeErr)
                 end
             else
-                -- KeelHost.exe did not start: stopped, or still starting when the wait ended. The
+                -- TaijiHost.exe did not start: stopped, or still starting when the wait ended. The
                 -- service goes back to the ImagePath it had, whose executable is still there, and
                 -- FailServices restores it as it was paused (one that was stopped stays stopped).
                 -- Only over the command line this setup wrote: the ImagePath is read again right
@@ -6155,19 +6237,19 @@ local function RunPostSetupBody()
                 return FailServices(table.concat(parts, _strResource.HINT_SEP))
             end
         else
-            -- Not switched here: it runs KeelHost.exe already, or was registered again, so there is
+            -- Not switched here: it runs TaijiHost.exe already, or was registered again, so there is
             -- no ImagePath of the legacy HostVM.exe to go back to. Handed over as every service set
             -- up again here (no longer restored from _pausedServices), also while still
             -- "start_pending" after a command that succeeded; with no record, confirmed so. Another
             -- executable (or an ImagePath that cannot be read) is left as found and fails setup.
             -- With legacy executables left over (LegacyHostBinariesPresent), which go only once the
-            -- service runs KeelHost.exe, the start is waited for first, the record kept all along and
+            -- service runs TaijiHost.exe, the start is waited for first, the record kept all along and
             -- the ImagePath read with every state (WaitHostServiceStart):
-            --   * running, KeelHost.exe at every read: handed over, then the leftovers go;
+            --   * running, TaijiHost.exe at every read: handed over, then the leftovers go;
             --   * stopped, or any other state a start does not lead to: not handed over (the restore
             --     starts it once more, and reports it when it does not run), nothing removed, setup
             --     fails;
-            --   * another executable (or none that can be read) at any read, even if KeelHost.exe is
+            --   * another executable (or none that can be read) at any read, even if TaijiHost.exe is
             --     back by the next one: left as found, never started again, nothing removed, setup
             --     fails;
             --   * still starting when the wait ends: handed over after a command that succeeded (the
@@ -6182,7 +6264,8 @@ local function RunPostSetupBody()
             -- without the wait when there is no record either (with one, the restore starts it once
             -- more, and reports it when it does not run). The read that confirms a service handed
             -- over without leftovers decides the same way: there is no record of it any more.
-            local legacy = LegacyHostBinariesPresent()
+            local legacy = LegacyHostBinariesPresent() or ServiceBelongsToInstallRoot("KeelHost")
+                or (svcName ~= LEGACY_HOSTVM_SERVICE and ServiceBelongsToInstallRoot("HostVM"))
             local outcome, state, err, seen = "unwaited", nil, nil, nil
             if legacy then
                 outcome, state, err, seen = WaitHostServiceStart()
@@ -6221,6 +6304,14 @@ local function RunPostSetupBody()
                 runs = now == "ok"
             end
             if runs then
+                for _, old in ipairs({"KeelHost", "HostVM"}) do
+                    if old ~= svcName and not ServiceExists(old) then
+                        ForgetSelectedService(old)
+                    elseif old ~= svcName and ServiceBelongsToInstallRoot(old) and QueryServiceState(old) == "stopped" then
+                        ForgetSelectedService(old)
+                        installx.ProcessExecute("sc.exe delete " .. old, true, 30)
+                    end
+                end
                 local removed, removeErr = RemoveLegacyHostFiles(winpy)
                 if not removed then
                     return FailServices(removeErr)

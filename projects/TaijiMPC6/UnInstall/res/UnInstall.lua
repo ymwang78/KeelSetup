@@ -103,11 +103,13 @@ function ServiceBelongsToInstallRoot(name)
     local exe = serviceExecutable(name)
     if exe == nil then return false end
     local lname = tostring(name or ""):lower()
-    if lname == "keelhost" then
-        return isUnderDir(exe, _dirCompany .. "\\KeelHost")
-    elseif lname == "hostvm" then
-        return isUnderDir(exe, _dirCompany .. "\\KeelHost")
-            or isUnderDir(exe, _dirCompany .. "\\HostVM")
+    local path = normalizePath(exe)
+    if lname == "taijihost6" then
+        return path == normalizePath(_dirCompany .. "\\TaijiHost6\\TaijiHost.exe")
+    elseif lname == "keelhost" or lname == "hostvm" then
+        return path == normalizePath(_dirCompany .. "\\KeelHost\\KeelHost.exe")
+            or (lname == "hostvm" and (path == normalizePath(_dirCompany .. "\\HostVM\\HostVM.exe")
+                or path == normalizePath(_dirCompany .. "\\TaijiHost6\\TaijiHost.exe")))
     end
     return false
 end
@@ -115,9 +117,7 @@ end
 local function stopProcessAtPath(path)
     if installx.ProcessStopAtPath then
         installx.ProcessStopAtPath(path)
-    else
-        local exe = tostring(path):match("([^\\]+)$")
-        if exe then installx.ProcessKill(exe) end
+
     end
 end
 
@@ -133,6 +133,8 @@ local function removeOwnedHostService(svcName)
     local ctrlExe
     if installx.FilePathExists(regExe) then
         ctrlExe = regExe
+    elseif installx.FilePathExists(_dirCompany .. "\\TaijiHost6\\TaijiHost.exe") then
+        ctrlExe = _dirCompany .. "\\TaijiHost6\\TaijiHost.exe"
     elseif installx.FilePathExists(_dirCompany .. "\\KeelHost\\KeelHost.exe") then
         ctrlExe = _dirCompany .. "\\KeelHost\\KeelHost.exe"
     elseif installx.FilePathExists(_dirCompany .. "\\HostVM\\HostVM.exe") then
@@ -194,7 +196,16 @@ function PreSetup()
 
     -- 1. Stop running applications (only this install root's TaiJiMPC6 client).
     stopProcessAtPath(_dirCompany .. "\\TaiJiMPC6\\TaiJiMPC.exe")
-    installx.ProcessKill("TaiJiOPCSim.exe")
+    local keepShared = installx.FilePathExists(_dirCompany .. "\\TaijiHost5\\TaijiHost.exe")
+        or installx.FilePathExists(_dirCompany .. "\\HostVM5\\HostVM.exe")
+        or installx.FilePathExists(_dirCompany .. "\\HostVM5\\KeelHost.exe")
+        or installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaiJiMPC5", "UninstallString") ~= nil
+        or installx.FilePathExists(_dirCompany .. "\\TaiJiMPC5\\TaiJiMPC.exe")
+    removeOwnedHostService("TaijiHost6")
+    local host = _dirCompany .. "\\TaijiHost6\\TaijiHost.exe"
+    stopProcessAtPath(host)
+    deleteIfExists(host)
 
     -- 2. Stop and remove the KeelHost Windows service (and/or legacy HostVM service) only when
     --    its ImagePath belongs to this install root; never touch HostVM5 or another installation.
@@ -204,6 +215,21 @@ function PreSetup()
     if installx.FilePathExists(_dirCompany .. "\\HostVM\\HostVM.exe") then
         stopProcessAtPath(_dirCompany .. "\\HostVM\\HostVM.exe")
     end
+
+    -- Keep host configuration, scripts and project data for reinstallation.
+    deleteIfExists(_dirCompany .. "\\KeelHost\\KeelHost.exe")
+    deleteIfExists(_dirCompany .. "\\HostVM\\HostVM.exe")
+    if keepShared then
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", "TaiJiMPC6")
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl", "TaiJiMPC6")
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl", "TaiJiMPC6")
+        deleteIfExists(installx.FilePathGetSpecialLocation(CSIDL.COMMON_DESKTOPDIRECTORY) .. "\\TaiJiMPC6.lnk")
+        deleteIfExists(installx.FilePathGetSpecialLocation(CSIDL.COMMON_STARTMENU) .. "\\Programs\\TaijiControl\\TaiJiMPC6.lnk")
+        deleteIfExists(_dirCompany .. "\\TaiJiMPC6")
+        return
+    end
+    stopProcessAtPath(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe")
 
     -- 3. Unregister the OPC simulator COM server (registered with -RegServer).
     if installx.FilePathExists(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe") then
@@ -229,9 +255,12 @@ function PreSetup()
     installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Classes\\AppID", "TaiJiOPCSim.exe")
 
-    -- 7. Remove all product registry trees (InstallPath / TaiJiMPC6 / PythonEnv).
-    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software", "TaijiControl")
-    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node", "TaijiControl")
+    -- Remove only this product's values. Other products also use Software\TaijiControl.
+    for _, root in ipairs({"Software\\TaijiControl", "Software\\WOW6432Node\\TaijiControl"}) do
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, root, "TaiJiMPC6")
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, root, "PythonEnv")
+        installx.RegDeleteValue(HRootKey.HKEY_LOCAL_MACHINE, root, "InstallPath")
+    end
 
     -- 8. Remove autostart entry and the Add/Remove-Programs uninstall entry. The TaiJiMPC5 entry is
     --    left over from the earlier combined TaiJiMPC5 + TaiJiMPC6 packages; the shared directories it
@@ -254,12 +283,11 @@ function PreSetup()
     deleteIfExists(desktopDir .. "\\TaiJiMPC6.lnk")
 
     local startMenuDir = installx.FilePathGetSpecialLocation(CSIDL.COMMON_STARTMENU)
-    deleteIfExists(startMenuDir .. "\\Programs\\TaijiControl")
+    deleteIfExists(startMenuDir .. "\\Programs\\TaijiControl\\TaiJiMPC6.lnk")
 
     -- 11. Delete every install sub-directory except the one the running
     --      UnInstall.exe lives in (_dirExeHome); the native host removes that one.
     --      TaiJiMPC5 is the client left over from the combined packages.
-    deleteIfExists(_dirCompany .. "\\TaiJiMPC5")
     deleteIfExists(_dirCompany .. "\\TaiJiMPC6")
     deleteIfExists(_dirCompany .. "\\Tools")
     deleteIfExists(_dirCompany .. "\\WinPy313")
@@ -268,8 +296,6 @@ function PreSetup()
     deleteIfExists(_dirCompany .. "\\TaiJiDataClient")
     deleteIfExists(_dirCompany .. "\\TaijiPYSim")
     deleteIfExists(_dirCompany .. "\\TaiJiOPCSim")
-    deleteIfExists(_dirCompany .. "\\KeelHost")
-    deleteIfExists(_dirCompany .. "\\HostVM")
     deleteIfExists(_dirCompany .. "\\Common")
 
     installx.LogPrint("UnInstall PreSetup done, exe home left for native cleanup: " .. _dirExeHome)

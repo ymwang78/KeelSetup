@@ -13,7 +13,7 @@ local _VERSION = "5.3.43.37"
 -- apps/TaiJiMPC5/build_package.py writes the file version of the Common\vcredist\vc_redist.x64.exe it
 -- packs here at build time and restores it afterwards: the programs need at least the VC++ runtime of
 -- the toolset that built them, which is the one bundled.
-local VC_REDIST_VERSION = "14.51.36231.0"
+local VC_REDIST_VERSION = "14.52.37029.0"
 local _dirCompany = "C:\\TaijiControl"
 local _dirExeHomeDir = _dirCompany .. "\\TaiJiMPC5"
 local _dirExeFullPath = _dirCompany .. "\\TaiJiMPC5\\TaiJiMPC.exe"
@@ -33,11 +33,11 @@ local _strResourceCN = {
 	MKDIR_FAILED = "创建目录失败: ",
 	LOADING = "正在加载",
 	MPC5_PYTHON_MISSING = "缺少 MPC5 专用 Python 文件: ",
-	HOSTVM5_CONFIG_FAILED = "无法迁移或生成 HostVM5 配置文件: ",
-	HOSTVM5_STALE_FAILED = "无法删除旧版本留下的 HostVM5 文件: ",
-	HOSTVM5_SERVICE_FAILED = "HostVM5 服务配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
+	HOSTVM5_CONFIG_FAILED = "无法迁移或生成 TaijiHost5 配置文件: ",
+	HOSTVM5_STALE_FAILED = "无法删除旧版本留下的 TaijiHost5 文件: ",
+	HOSTVM5_SERVICE_FAILED = "TaijiHost5 服务配置未生效（当前指向 %s，期望 %s），请检查服务管理器是否占用并重试",
 	WINPY_MISSING_RUNTIME = "共享 WinPy313 正在使用，缺少 python313.dll。请先修复 Python 3.13 运行环境。",
-	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 HostVM5 无法启动。请重启计算机后以管理员身份运行 %s",
+	VC_RUNTIME_OLD = "VC++ 运行库升级失败：当前版本 %s，本程序需要 %s 或更新的版本，否则泰极MPC 和 TaijiHost5 无法启动。请重启计算机后以管理员身份运行 %s",
 	VC_RUNTIME_NONE = "未安装",
 }
 
@@ -50,11 +50,11 @@ local _strResourceEN = {
 	MKDIR_FAILED = "Make dir failed: ",
 	LOADING = "Loading",
 	MPC5_PYTHON_MISSING = "Missing MPC5 private Python file: ",
-	HOSTVM5_CONFIG_FAILED = "Failed to migrate or create the HostVM5 config: ",
-	HOSTVM5_STALE_FAILED = "Failed to delete a legacy HostVM5 file: ",
-	HOSTVM5_SERVICE_FAILED = "HostVM5 service configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
+	HOSTVM5_CONFIG_FAILED = "Failed to migrate or create the TaijiHost5 config: ",
+	HOSTVM5_STALE_FAILED = "Failed to delete a legacy TaijiHost5 file: ",
+	HOSTVM5_SERVICE_FAILED = "TaijiHost5 service configuration did not take effect (current %s, expected %s). Close Services MMC or resolve the conflict and retry",
 	WINPY_MISSING_RUNTIME = "Shared WinPy313 is in use but python313.dll is missing. Repair the Python 3.13 runtime first.",
-	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and HostVM5 need %s or newer to start. Restart the computer and run %s as administrator",
+	VC_RUNTIME_OLD = "Failed to update the VC++ runtime: it is %s, and Tai-Ji MPC and TaijiHost5 need %s or newer to start. Restart the computer and run %s as administrator",
 	VC_RUNTIME_NONE = "not installed",
 }
 
@@ -119,7 +119,8 @@ end
 -- hold files in WinPy313 and Common open, so StartSetup skips those directories when they already
 -- exist instead of stopping TaijiMPC6's host.
 function IsTaijiMPC6HostVMRunning()
-    return ServiceActiveUnderDir("KeelHost", "KeelHost")
+    return ServiceActiveUnderDir("TaijiHost6", "TaijiHost6")
+        or ServiceActiveUnderDir("KeelHost", "KeelHost")
         or ServiceActiveUnderDir("HostVM", "KeelHost")
         or ServiceActiveUnderDir("HostVM", "HostVM")
 end
@@ -273,7 +274,7 @@ end
 function KillProcesses()
 
 	installx.LogPrint("KillProcesses TaiJiOPCSim.exe ...")
-    installx.ProcessKill("TaiJiOPCSim.exe")
+    installx.ProcessStopAtPath(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe")
 
 	installx.LogPrint("Stop TaiJiMPC5 client: " .. _dirExeFullPath)
     installx.ProcessStopAtPath(_dirExeFullPath)
@@ -283,8 +284,7 @@ function KillProcesses()
 	local regExe = ServiceExecutable("HostVM5")
 	if regExe ~= nil then
 		if HostVM5ServiceIsOurs() then
-			-- Stop the owned HostVM5 service without deleting it so site-configured service account,
-			-- recovery policy, startup type and description are preserved (in-place sc.exe config in PostSetup).
+			-- Keep the old registration until the replacement has started.
 			local ctrlExe
 			if installx.FilePathExists(regExe) then
 				ctrlExe = regExe
@@ -318,6 +318,28 @@ function KillProcesses()
 
 	installx.LogPrint("Leave TaijiMPC6 KeelHost/HostVM running")
 
+end
+
+-- The old tree remains a rollback copy. Both roots must have passed FilePathSecure.
+-- Copy only missing site files, never overlay a newer installation or import old binaries.
+local function CopyHostSite(src, dst)
+    local files = installx.FilePathListFiles(src)
+    local dirs = installx.FilePathListDirs(src)
+    if not files or not dirs then return false end
+    for _, name in ipairs(files) do
+        local lower = name:lower()
+        local target = dst .. "\\" .. name
+        if not lower:match("%.exe$") and not lower:match("%.dll$") and not lower:match("%.pyd$")
+            and not lower:match("%.bat$") and not installx.FilePathExists(target) then
+            if not installx.FilePathCopy(src .. "\\" .. name, target, true) then return false end
+        end
+    end
+    for _, name in ipairs(dirs) do
+        local target = dst .. "\\" .. name
+        if not installx.FilePathExists(target) and not installx.FilePathMkdir(target) then return false end
+        if not CopyHostSite(src .. "\\" .. name, target) then return false end
+    end
+    return true
 end
 
 function StartSetup()
@@ -354,7 +376,34 @@ function StartSetup()
         return false
     end
 
+    local current = _dirCompany .. "\\TaijiHost5\\TaijiHost.exe"
+    local registered = ServiceExecutable("TaijiHost5")
+    if (registered or installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Services\\TaijiHost5", "") ~= nil) and not SamePath(registered, current) then
+        ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(registered), current))
+        return false
+    end
+    if not installx.FilePathSecure(_dirCompany .. "\\TaijiHost5", true, {"keelhost.d", "hostvm.d"}) then
+        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
+        return false
+    end
+    if registered then
+        installx.ProcessExecute("net.exe stop TaijiHost5", true, 60)
+        if installx.ServiceState("TaijiHost5") ~= "stopped" then
+            ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
+            return false
+        end
+    end
+    installx.ProcessStopAtPath(current)
     KillProcesses()
+    local old, new = _dirCompany .. "\\HostVM5", _dirCompany .. "\\TaijiHost5"
+    if installx.FilePathExists(old) and not installx.FilePathExists(new .. "\\TaijiHost.exe") then
+        if not installx.FilePathSecure(old, true, {"keelhost.d", "hostvm.d"})
+            or not CopyHostSite(old, new) then
+            ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. old)
+            return false
+        end
+    end
 
 	installx.LogPrint("Check Exists " .. _dirCompany .. " ...")
 	if not installx.FilePathExists(_dirCompany) then
@@ -380,9 +429,7 @@ function StartSetup()
 	local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
 	_installWinPy313 = not skipWinPy313
 
-	-- Product config HostVM5\keelhost.xml is always refreshed from Win32.7z on install and upgrade
-	-- (matching origin/main and TaijiMPC5#95). Legacy HostVM5\hostvm.xml / hostvm.d\ are backed up
-	-- and cleaned in PostSetup().
+	-- The package carries only keelhost.default.xml. Existing site configuration wins.
 	local resourceIDs = {RES.SOFT1}
 	local skipPrefixes = {}
 	if _installWinPy313 then
@@ -392,8 +439,10 @@ function StartSetup()
 		installx.LogPrint("Skip WinPy313.7z, shared service is running and directory already exists: " .. _dirWinPy313)
 	end
 	if skipCommon then
-		table.insert(skipPrefixes, "Common")
-		installx.LogPrint("Skip Common entries, TaijiMPC6 host service is running and directory already exists: " .. _dirCommon)
+        -- Preserve the loaded shared DLLs but refresh both runtime installers on upgrade.
+        for _, name in ipairs({"hasp", "Ident32", "lib", "opc", "icu"}) do
+            table.insert(skipPrefixes, "Common\\" .. name)
+        end
 	end
 	if skipDataClient then
 		table.insert(skipPrefixes, "TaiJiDataClient")
@@ -570,9 +619,13 @@ end
 -- The x64 VC++ runtime this machine has, as "major.minor.build", or nil when it has none or the
 -- version cannot be read.
 local VC_RUNTIME_KEY = "SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"
-function InstalledVcRuntime()
+function InstalledVcRuntime(arch)
+    local key = VC_RUNTIME_KEY
+    if arch == "x86" then
+        key = "SOFTWARE\\WOW6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x86"
+    end
     local function value(name)
-        return tonumber(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, VC_RUNTIME_KEY, name))
+        return tonumber(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key, name))
     end
     if value("Installed") ~= 1 then
         return nil
@@ -591,18 +644,19 @@ end
 -- newer runtime.
 -- Returns false, after telling the user, when the runtime is still too old afterwards: neither the
 -- clients nor HostVM would start.
-function InstallVcRuntime()
+function InstallVcRuntime(arch)
+    arch = arch or "x64"
     -- The registry keeps three fields, the redist's file version four.
     local required = VC_REDIST_VERSION:match("^(%d+%.%d+%.%d+)") or VC_REDIST_VERSION
-    local installed = InstalledVcRuntime()
+    local installed = InstalledVcRuntime(arch)
     if installed ~= nil and not VersionOlderThan(installed, required) then
         installx.LogPrint("Skip VC++ runtime, " .. installed .. " already installed")
         return true
     end
-    local redist = _dirCompany .. "\\Common\\vcredist\\vc_redist.x64.exe"
+    local redist = _dirCompany .. "\\Common\\vcredist\\vc_redist." .. arch .. ".exe"
     installx.LogPrint("Install VC++ runtime " .. VC_REDIST_VERSION .. ", installed " .. tostring(installed))
     installx.ProcessExecute("\"" .. redist .. "\" /install /quiet /norestart", true, 300)
-    installed = InstalledVcRuntime()
+    installed = InstalledVcRuntime(arch)
     if installed == nil or VersionOlderThan(installed, required) then
         ErrorHint(string.format(_strResource.VC_RUNTIME_OLD, installed or _strResource.VC_RUNTIME_NONE,
                                 required, redist))
@@ -788,7 +842,7 @@ local function HasLegacyPyHostVMConsumer()
         return true, "un-upgraded TaijiMPC6 service HostVM -> " .. hostvmSvcExe
     end
     if installx.FileReadText then
-        for _, dir in ipairs({_dirCompany .. "\\KeelHost", _dirCompany .. "\\HostVM5"}) do
+        for _, dir in ipairs({_dirCompany .. "\\TaijiHost6", _dirCompany .. "\\TaijiHost5", _dirCompany .. "\\KeelHost", _dirCompany .. "\\HostVM5"}) do
             if installx.FilePathExists(dir) then
                 local files = installx.FilePathListFiles(dir)
                 if files then
@@ -881,7 +935,7 @@ end
 --      (when HostVM5\zcepy.dll is present), extra module dirs under modules\ besides py, and
 --      legacy pyhostvm inside WinPy313\ (when WinPy313 was upgraded).
 function PrepareHostVM5Config()
-    local dir = _dirCompany .. "\\HostVM5"
+    local dir = _dirCompany .. "\\TaijiHost5"
     local siteConfig = dir .. "\\keelhost.xml"
     local defaultConfig = dir .. "\\keelhost.default.xml"
     local legacyConfig = dir .. "\\hostvm.xml"
@@ -889,7 +943,8 @@ function PrepareHostVM5Config()
     local fragmentDir = dir .. "\\keelhost.d"
 
     if not installx.FilePathExists(siteConfig) and installx.FilePathExists(defaultConfig) then
-        if not installx.FilePathCopy(defaultConfig, siteConfig, true) then
+        local seed = installx.FilePathExists(legacyConfig) and legacyConfig or defaultConfig
+        if not installx.FilePathCopy(seed, siteConfig, true) then
             ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. siteConfig)
             return false
         end
@@ -962,7 +1017,7 @@ function PrepareHostVM5Config()
                 ErrorHint(_strResource.HOSTVM5_STALE_FAILED .. path)
                 return false
             end
-            installx.LogPrint("Removed legacy HostVM5 file: " .. path)
+            installx.LogPrint("Removed legacy TaijiHost5 file: " .. path)
         end
     end
 
@@ -1023,7 +1078,7 @@ end
 -- The shared interpreter may belong to a running MPC6. Never install into its
 -- site-packages or rely on its version of pykeelhost when WinPy313 is skipped.
 local function CheckMpc5Python()
-    local host = _dirCompany .. "\\HostVM5\\"
+    local host = _dirCompany .. "\\TaijiHost5\\"
     for _, name in ipairs({
         "start_tjmpc5.py",
         "mpc5_python\\tj010_0432_start.py",
@@ -1048,7 +1103,7 @@ function PostSetup()
 
 	local percent = 94
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
-    if not InstallVcRuntime() then
+    if not InstallVcRuntime() or not InstallVcRuntime("x86") then
         return false
     end
 
@@ -1123,33 +1178,36 @@ function PostSetup()
 
 	local percent = 98
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
-	local hostvm5Exe = _dirCompany .. "\\HostVM5\\KeelHost.exe"
-	local regExe = ServiceExecutable("HostVM5")
-	if regExe == nil then
-		installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service install HostVM5")
-		if installx.FilePathExists(hostvm5Exe) then
-			local verified = ServiceExecutable("HostVM5")
-			if not SamePath(verified, hostvm5Exe) then
-				ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(verified), hostvm5Exe))
-				return false
-			end
-		end
-		installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service start HostVM5")
-	elseif HostVM5ServiceIsOurs() then
-		if not SamePath(regExe, hostvm5Exe) then
-			-- Update binPath in place (UPGRADING.md C.3) to preserve service account and recovery policy.
-			local binPath = '\\"' .. hostvm5Exe .. '\\" daemon HostVM5'
-			installx.ProcessExecute('sc.exe config HostVM5 binPath= "' .. binPath .. '"', true, 60)
-			local verified = ServiceExecutable("HostVM5")
-			if not SamePath(verified, hostvm5Exe) then
-				ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(verified), hostvm5Exe))
-				return false
-			end
-		end
-		installx.ProcessExecute("\"" .. hostvm5Exe .. "\" service start HostVM5")
-	else
-		installx.LogPrint("Skip HostVM5 service registration: belongs to another installation (" .. regExe .. ")")
-	end
+    local exe = _dirCompany .. "\\TaijiHost5\\TaijiHost.exe"
+    local function hostFailure()
+        ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(ServiceExecutable("TaijiHost5")), exe))
+        return false
+    end
+    if not installx.FilePathExists(exe) then return hostFailure() end
+    if not ServiceExecutable("TaijiHost5") then
+        installx.ProcessExecute('"' .. exe .. '" service install TaijiHost5', true, 60)
+    end
+    if not SamePath(ServiceExecutable("TaijiHost5"), exe) then return hostFailure() end
+    local key = "SYSTEM\\CurrentControlSet\\Services\\TaijiHost5"
+    local image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key, "ImagePath")
+    if not image or not image:lower():match("%sdaemon%s+taijihost5%s*$") then return hostFailure() end
+    installx.ProcessExecute("sc.exe config TaijiHost5 DisplayName= TaijiHost5", true, 30)
+    local display = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key, "DisplayName")
+    if (display and display ~= "TaijiHost5")
+        or installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key, "ImagePath") ~= image then return hostFailure() end
+    installx.ProcessExecute('"' .. exe .. '" service start TaijiHost5', true, 60)
+    for _ = 1, 60 do
+        if installx.ServiceState("TaijiHost5") ~= "start_pending" then break end
+        installx.Sleep(500)
+    end
+    if installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key, "ImagePath") ~= image or installx.ServiceState("TaijiHost5") ~= "running" then
+        return hostFailure()
+    end
+    if HostVM5ServiceIsOurs() then
+        if installx.ServiceState("HostVM5") ~= "stopped" then return hostFailure() end
+        installx.ProcessExecute("sc.exe delete HostVM5", true, 30)
+        if HostVM5ServiceIsOurs() then return hostFailure() end
+    end
 
 	local percent = 99
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )

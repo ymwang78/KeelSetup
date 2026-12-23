@@ -278,6 +278,9 @@ local function makeState(opts)
         end,
         ProcessExecute = function(cmd, hidden, wait)
             table.insert(state.executed, {cmd = cmd, hidden = hidden, wait = wait})
+            if cmd:find("service start TaijiHost5", 1, true) then state.services.taijihost5 = "running" end
+            if cmd:find("stop TaijiHost5", 1, true) then state.services.taijihost5 = "stopped" end
+            if cmd:find("stop HostVM5", 1, true) then state.services.hostvm5 = "stopped" end
             -- Reflect service remove/delete/install/config in the mock registry.
             local removed = cmd:match("service remove ([%w%._%-]+)$") or cmd:match("sc%.exe delete ([%w%._%-]+)$")
             if removed then
@@ -303,7 +306,13 @@ local function makeState(opts)
         ServiceState = function(name)
             return state.services[name:lower()]
         end,
-        RegGetValue = regGet,
+        RegGetValue = function(root, path, name)
+            if path:find("Runtimes\\x86", 1, true) then
+                path = "SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"
+            end
+            return regGet(root, path, name)
+        end,
+        FilePathSecure = function() return true end,
         RegGetDefaultValue = function() return nil end,
         RegSetValue = regSet,
         RegDeleteKey = regDeleteKey,
@@ -418,7 +427,8 @@ for _, spec in ipairs({
     local call = state.unzipCalls[1]
     assert(#call.ids == 1 and call.ids[1] == 134, "must skip WinPy313.7z and TaiJiDataSvc.7z for " .. spec.img)
     assert(listContains(call.skip, "WinPy313"), "must skip WinPy313 entries")
-    assert(listContains(call.skip, "Common"), "must skip Common entries")
+    assert(listContains(call.skip, "Common\\Ident32") and not listContains(call.skip, "Common"),
+           "skip loaded components, preserve runtime installer extraction")
     assert(listContains(call.skip, "TaiJiDataSvc"), "must skip TaiJiDataSvc entries")
 
     -- Progress for SOFT1 spans 5..90 when WinPy313.7z is skipped.
@@ -493,7 +503,7 @@ do
         },
         registry = {
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
-                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+                Installed = 1, Major = 14, Minor = 52, Bld = 37029,
             },
             ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
                 DrvPkgVersion = "10.33",
@@ -510,8 +520,8 @@ do
     assert(not listContains(state2.unzipCalls[1].skip, "HostVM5"))
     assert(env2.PostSetup() == false, "Missing private adapter must block HostVM5 startup")
     assert(state2.errorHint:find("start_tjmpc5.py", 1, true))
-    local host = "C:\\TaijiControl\\HostVM5\\"
-    for _, name in ipairs({"start_tjmpc5.py", "mpc5_python\\tj010_0432_start.py",
+    local host = "C:\\TaijiControl\\TaijiHost5\\"
+    for _, name in ipairs({"TaijiHost.exe", "start_tjmpc5.py", "mpc5_python\\tj010_0432_start.py",
         "mpc5_python\\tj010.ptl", "mpc5_python\\tj010_0432\\__init__.py"}) do
         state2.files[norm(host .. name)] = true
     end
@@ -649,18 +659,18 @@ end
 ----------------------------------------------------------------------------------------------------
 -- 8. Install: PostSetup does NOT run install_python_env.bat, writes WinPy313 PythonEnv,
 --    skips install_taijiopcsim.bat if TaiJiOPCSim service already exists, and installs & starts
---    HostVM5 via HostVM5\KeelHost.exe
+--    TaijiHost5 via TaijiHost5\TaijiHost.exe
 ----------------------------------------------------------------------------------------------------
 do
     local env, state = loadScript(INSTALL_SCRIPT, {
         files = {
-            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
-            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
-            "C:\\TaijiControl\\HostVM5\\keelhost.default.xml",
+            "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe",
+            "C:\\TaijiControl\\TaijiHost5\\keelhost.xml",
+            "C:\\TaijiControl\\TaijiHost5\\keelhost.default.xml",
         },
         registry = {
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
-                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+                Installed = 1, Major = 14, Minor = 52, Bld = 37029,
             },
             ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
                 DrvPkgVersion = "10.33",
@@ -684,12 +694,12 @@ do
 
     local installed5, started5 = false, false
     for _, e in ipairs(state.executed) do
-        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" service install HostVM5" then installed5 = true end
-        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" service start HostVM5" then started5 = true end
+        if e.cmd == "\"C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe\" service install TaijiHost5" then installed5 = true end
+        if e.cmd == "\"C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe\" service start TaijiHost5" then started5 = true end
         assert(not e.cmd:find("\\HostVM\\", 1, true), "must not touch TaijiMPC6 HostVM: " .. e.cmd)
         assert(not e.cmd:find("\\KeelHost\\", 1, true), "must not touch TaijiMPC6 KeelHost: " .. e.cmd)
     end
-    assert(installed5 and started5, "must install and start HostVM5 using KeelHost.exe")
+    assert(installed5 and started5, "must install and start TaijiHost5 using TaijiHost.exe")
     count = count + 1
 end
 
@@ -734,14 +744,17 @@ do
             "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm.pth",
         },
         dirFiles = {
+            ["C:\\TaijiControl\\TaijiHost5\\hostvm.d"] = {"100-site.xml"},
             ["C:\\TaijiControl\\HostVM5"] = {
-                "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+                "hostvm.xml", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll",
                 "concrt140.dll", "vcomp140.dll", "KeelHost.exe", "zcepy.dll",
             },
             ["C:\\TaijiControl\\HostVM5\\hostvm.d"] = {"100-site.xml"},
             ["C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages"] = {"pyhostvm.pth"},
         },
         dirSubdirs = {
+            ["C:\\TaijiControl\\HostVM5"] = {"hostvm.d", "modules"},
+            ["C:\\TaijiControl\\TaijiHost5\\modules"] = {"py", "TaijiMPC"},
             ["C:\\TaijiControl\\HostVM5\\modules"] = {"py", "TaijiMPC"},
             ["C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages"] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
         },
@@ -750,7 +763,7 @@ do
                 ImagePath = "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" daemon HostVM5",
             },
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
-                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+                Installed = 1, Major = 14, Minor = 52, Bld = 37029,
             },
             ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
                 DrvPkgVersion = "10.33",
@@ -773,33 +786,33 @@ do
     assert(state.unzipCalls[1].skip == nil or not listContains(state.unzipCalls[1].skip, "HostVM5\\keelhost.xml"),
            "must NOT skip product HostVM5\\keelhost.xml during Win32.7z extraction")
 
-    -- Simulate extraction of new HostVM5\KeelHost.exe, keelhost.xml, and keelhost.default.xml
-    state.files[norm("C:\\TaijiControl\\HostVM5\\KeelHost.exe")] = true
-    state.files[norm("C:\\TaijiControl\\HostVM5\\keelhost.xml")] = true
-    state.files[norm("C:\\TaijiControl\\HostVM5\\keelhost.default.xml")] = true
+    -- Simulate extraction of new TaijiHost5\TaijiHost.exe, keelhost.xml, and keelhost.default.xml
+    state.files[norm("C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe")] = true
+    state.files[norm("C:\\TaijiControl\\TaijiHost5\\keelhost.xml")] = true
+    state.files[norm("C:\\TaijiControl\\TaijiHost5\\keelhost.default.xml")] = true
     state.executed = {}
     assert(env.PostSetup() ~= false)
 
     -- R1-07: hostvm.d\100-site.xml migrated; hostvm.xml and hostvm.d moved to safe backup names.
-    assert(listContains(state.copied, "C:\\TaijiControl\\HostVM5\\hostvm.d\\100-site.xml -> C:\\TaijiControl\\HostVM5\\keelhost.d\\100-site.xml"),
-           "must migrate HostVM5\\hostvm.d\\100-site.xml")
-    assert(state.files[norm("C:\\TaijiControl\\HostVM5\\keelhost.xml")] == true)
-    assert(state.files[norm("C:\\TaijiControl\\HostVM5\\keelhost.d\\100-site.xml")] == true)
-    assert(state.files[norm("C:\\TaijiControl\\HostVM5\\legacy-backup-hostvm.xml")] == true,
-           "must back up HostVM5\\hostvm.xml to safe name")
-    assert(state.files[norm("C:\\TaijiControl\\HostVM5\\legacy-backup-hostvm.d")] == true,
-           "must back up HostVM5\\hostvm.d to safe name")
-    -- R1-05: Every legacy HostVM5 file/dir, app-local VC CRT, stale zcepy, extra module, and pyhostvm removed.
+    assert(listContains(state.copied, "C:\\TaijiControl\\TaijiHost5\\hostvm.d\\100-site.xml -> C:\\TaijiControl\\TaijiHost5\\keelhost.d\\100-site.xml"),
+           "must migrate TaijiHost5\\hostvm.d\\100-site.xml")
+    assert(state.files[norm("C:\\TaijiControl\\TaijiHost5\\keelhost.xml")] == true)
+    assert(state.files[norm("C:\\TaijiControl\\TaijiHost5\\keelhost.d\\100-site.xml")] == true)
+    assert(state.files[norm("C:\\TaijiControl\\TaijiHost5\\legacy-backup-hostvm.xml")] == true,
+           "must back up TaijiHost5\\hostvm.xml to safe name")
+    assert(state.files[norm("C:\\TaijiControl\\TaijiHost5\\legacy-backup-hostvm.d")] == true,
+           "must back up TaijiHost5\\hostvm.d to safe name")
+    -- R1-05: Every legacy TaijiHost5 file/dir, app-local VC CRT, stale zcepy, extra module, and pyhostvm removed.
     for _, legacy in ipairs({
         "HostVM.exe", "hostctrl.exe", "hostvm.xml", "hostvm.default.xml", "hostvm.d",
         "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll", "concrt140.dll", "vcomp140.dll",
         "xds_client.dll", "openblas_xoptcon.dll", "install_python_env.bat",
         "modules\\py\\zcepy.dll", "modules\\TaijiMPC",
     }) do
-        assert(not state.files[norm("C:\\TaijiControl\\HostVM5\\" .. legacy)],
-               "R1-05: must remove legacy HostVM5\\" .. legacy)
+        assert(not state.files[norm("C:\\TaijiControl\\TaijiHost5\\" .. legacy)],
+               "R1-05: must remove legacy TaijiHost5\\" .. legacy)
     end
-    assert(state.files[norm("C:\\TaijiControl\\HostVM5\\modules\\py")] == true, "must keep modules\\py")
+    assert(state.files[norm("C:\\TaijiControl\\TaijiHost5\\modules\\py")] == true, "must keep modules\\py")
     assert(not state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm")],
            "R2-02: must remove legacy WinPy313 pyhostvm when no legacy consumer remains")
     assert(not state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm-1.2.3.dist-info")],
@@ -807,65 +820,55 @@ do
     assert(not state.files[norm("C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm.pth")],
            "R2-02: must remove legacy pyhostvm.pth together with pyhostvm")
 
-    -- R1-06: In-place sc.exe config + start (no service remove/install).
-    local configuredInPlace, removedNew, installedNew, startedNew = false, false, false, false
-    for _, e in ipairs(state.executed) do
-        if e.cmd == 'sc.exe config HostVM5 binPath= "\\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\\" daemon HostVM5"' then
-            configuredInPlace = true
-        end
-        if e.cmd:find("service remove", 1, true) then removedNew = true end
-        if e.cmd:find("service install", 1, true) then installedNew = true end
-        if e.cmd == "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" service start HostVM5" then startedNew = true end
-    end
-    assert(configuredInPlace and not removedNew and not installedNew and startedNew,
-           "R1-06: must reconfigure HostVM5 in place via sc.exe config and start it")
-    assert(state.registry["system\\currentcontrolset\\services\\hostvm5"].imagepath
-           == '"C:\\TaijiControl\\HostVM5\\KeelHost.exe" daemon HostVM5')
+    assert(state.registry["system\\currentcontrolset\\services\\hostvm5"] == nil)
+    assert(state.registry["system\\currentcontrolset\\services\\taijihost5"].imagepath
+           == '"C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe" daemon TaijiHost5')
+    assert(state.services.taijihost5 == "running")
+    assert(state.files[norm("C:\\TaijiControl\\HostVM5\\hostvm.xml")], "rollback copy retained")
     count = count + 1
 end
 
-----------------------------------------------------------------------------------------------------
--- 8c. Install: Failure moving legacy HostVM5\hostvm.xml to backup aborts PostSetup before registry
+-- 8c. Install: Failure moving legacy TaijiHost5\hostvm.xml to backup aborts PostSetup before registry
 ----------------------------------------------------------------------------------------------------
 do
     local env, state = loadScript(INSTALL_SCRIPT, {
         files = {
-            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
-            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
-            "C:\\TaijiControl\\HostVM5\\hostvm.xml",
+            "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe",
+            "C:\\TaijiControl\\TaijiHost5\\keelhost.xml",
+            "C:\\TaijiControl\\TaijiHost5\\hostvm.xml",
         },
         failMove = {
-            "C:\\TaijiControl\\HostVM5\\hostvm.xml",
+            "C:\\TaijiControl\\TaijiHost5\\hostvm.xml",
         },
         registry = {
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
-                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+                Installed = 1, Major = 14, Minor = 52, Bld = 37029,
             },
         },
     })
-    assert(env.PostSetup() == false, "PostSetup must fail if legacy HostVM5\\hostvm.xml cannot be moved to backup")
+    assert(env.PostSetup() == false, "PostSetup must fail if legacy TaijiHost5\\hostvm.xml cannot be moved to backup")
     assert(state.errorHint and state.errorHint:find("hostvm.xml", 1, true))
     assert(state.registry["software\\taijicontrol\\taijimpc5"] == nil, "registry untouched on failure")
     count = count + 1
 end
 
 ----------------------------------------------------------------------------------------------------
--- 8d. Install: R1-08 — Subsequent upgrade of migrated HostVM5 refreshes product HostVM5\keelhost.xml
---     (aligned with origin/main and TaijiMPC5#95) and keeps HostVM5 service in place
+-- 8d. Install: R1-08 — Subsequent upgrade of migrated TaijiHost5 refreshes product TaijiHost5\keelhost.xml
+--     (aligned with origin/main and TaijiMPC5#95) and keeps TaijiHost5 service in place
 ----------------------------------------------------------------------------------------------------
 do
     local env, state = loadScript(INSTALL_SCRIPT, {
         files = {
             "C:\\TaijiControl",
-            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
-            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+            "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe",
+            "C:\\TaijiControl\\TaijiHost5\\keelhost.xml",
         },
         registry = {
-            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
-                ImagePath = "\"C:\\TaijiControl\\HostVM5\\KeelHost.exe\" daemon HostVM5",
+            ["SYSTEM\\CurrentControlSet\\Services\\TaijiHost5"] = {
+                ImagePath = "\"C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe\" daemon TaijiHost5",
             },
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
-                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+                Installed = 1, Major = 14, Minor = 52, Bld = 37029,
             },
             ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
                 DrvPkgVersion = "10.33",
@@ -873,39 +876,39 @@ do
         },
     })
     env.StartSetup()
-    assert(state.unzipCalls[1].skip == nil or not listContains(state.unzipCalls[1].skip, "HostVM5\\keelhost.xml"),
-           "R1-08: must allow Win32.7z to refresh product HostVM5\\keelhost.xml on upgrade")
+    assert(state.unzipCalls[1].skip == nil or not listContains(state.unzipCalls[1].skip, "TaijiHost5\\keelhost.xml"),
+           "R1-08: must allow Win32.7z to refresh product TaijiHost5\\keelhost.xml on upgrade")
     assert(env.PostSetup() ~= false)
     assert(#state.copied == 0)
     count = count + 1
 end
 
 ----------------------------------------------------------------------------------------------------
--- 8e. Install: R1-06 — Failed sc.exe config read-back aborts PostSetup without starting HostVM5
+-- 8e. Install: R1-06 — Failed sc.exe config read-back aborts PostSetup without starting TaijiHost5
 ----------------------------------------------------------------------------------------------------
 do
     local env, state = loadScript(INSTALL_SCRIPT, {
         files = {
-            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
-            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+            "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe",
+            "C:\\TaijiControl\\TaijiHost5\\keelhost.xml",
         },
         failServiceConfig = true,
         registry = {
-            ["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
-                ImagePath = "\"C:\\TaijiControl\\HostVM5\\HostVM.exe\" daemon HostVM5",
+            ["SYSTEM\\CurrentControlSet\\Services\\TaijiHost5"] = {
+                ImagePath = "\"C:\\TaijiControl\\TaijiHost5\\HostVM.exe\" daemon TaijiHost5",
             },
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
-                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+                Installed = 1, Major = 14, Minor = 52, Bld = 37029,
             },
             ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
                 DrvPkgVersion = "10.33",
             },
         },
     })
-    assert(env.PostSetup() == false, "R1-06: must fail PostSetup when HostVM5 ImagePath read-back mismatches")
-    assert(state.errorHint and state.errorHint:find("HostVM5", 1, true))
+    assert(env.PostSetup() == false, "R1-06: must fail PostSetup when TaijiHost5 ImagePath read-back mismatches")
+    assert(state.errorHint and state.errorHint:find("TaijiHost5", 1, true))
     for _, e in ipairs(state.executed) do
-        assert(not e.cmd:find("service start HostVM5", 1, true), "must not start service after failed reconfigure")
+        assert(not e.cmd:find("service start TaijiHost5", 1, true), "must not start service after failed reconfigure")
     end
     count = count + 1
 end
@@ -919,8 +922,8 @@ do
         files = {
             "C:\\TaijiControl",
             "C:\\TaijiControl\\HostVM\\HostVM.exe",
-            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
-            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+            "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe",
+            "C:\\TaijiControl\\TaijiHost5\\keelhost.xml",
             "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm",
             "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm-1.2.3.dist-info",
         },
@@ -932,7 +935,7 @@ do
                 ImagePath = "\"C:\\TaijiControl\\HostVM\\HostVM.exe\" daemon HostVM",
             },
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
-                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+                Installed = 1, Major = 14, Minor = 52, Bld = 37029,
             },
             ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
                 DrvPkgVersion = "10.33",
@@ -967,29 +970,29 @@ tj010_start.RegistMeta()
         files = {
             "C:\\TaijiControl",
             "C:\\TaijiControl\\KeelHost",
-            "C:\\TaijiControl\\KeelHost\\KeelHost.exe",
+            "C:\\TaijiControl\\KeelHost\\TaijiHost.exe",
             "C:\\TaijiControl\\KeelHost\\start_tjmpc6.py",
-            "C:\\TaijiControl\\HostVM5",
-            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
-            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
-            "C:\\TaijiControl\\HostVM5\\start_tjmpc5.py",
+            "C:\\TaijiControl\\TaijiHost5",
+            "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe",
+            "C:\\TaijiControl\\TaijiHost5\\keelhost.xml",
+            "C:\\TaijiControl\\TaijiHost5\\start_tjmpc5.py",
             "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm",
             "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm-1.2.3.dist-info",
         },
         fileText = {
             ["C:\\TaijiControl\\KeelHost\\start_tjmpc6.py"] = officialScript,
-            ["C:\\TaijiControl\\HostVM5\\start_tjmpc5.py"] = officialScript,
+            ["C:\\TaijiControl\\TaijiHost5\\start_tjmpc5.py"] = officialScript,
         },
         dirFiles = {
             ["C:\\TaijiControl\\KeelHost"] = {"start_tjmpc6.py"},
-            ["C:\\TaijiControl\\HostVM5"] = {"start_tjmpc5.py"},
+            ["C:\\TaijiControl\\TaijiHost5"] = {"start_tjmpc5.py"},
         },
         dirSubdirs = {
             ["C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages"] = {"pyhostvm", "pyhostvm-1.2.3.dist-info", "pykeelhost"},
         },
         registry = {
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
-                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+                Installed = 1, Major = 14, Minor = 52, Bld = 37029,
             },
             ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
                 DrvPkgVersion = "10.33",
@@ -1008,8 +1011,8 @@ tj010_start.RegistMeta()
             "C:\\TaijiControl",
             "C:\\TaijiControl\\KeelHost",
             "C:\\TaijiControl\\KeelHost\\custom_worker.py",
-            "C:\\TaijiControl\\HostVM5\\KeelHost.exe",
-            "C:\\TaijiControl\\HostVM5\\keelhost.xml",
+            "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe",
+            "C:\\TaijiControl\\TaijiHost5\\keelhost.xml",
             "C:\\TaijiControl\\WinPy313\\python\\Lib\\site-packages\\pyhostvm",
         },
         fileText = {
@@ -1023,7 +1026,7 @@ tj010_start.RegistMeta()
         },
         registry = {
             ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {
-                Installed = 1, Major = 14, Minor = 51, Bld = 36231,
+                Installed = 1, Major = 14, Minor = 52, Bld = 37029,
             },
             ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {
                 DrvPkgVersion = "10.33",
@@ -1154,7 +1157,7 @@ for _, hostExe in ipairs({"KeelHost.exe", "HostVM.exe"}) do
     assert(state.registry["system\\currentcontrolset\\control\\session manager\\environment"].path == "C:\\Windows")
     assert(state.registry["system\\currentcontrolset\\control\\session manager\\environment"].pythonhome == nil)
 
-    for _, dir in ipairs({"HostVM5", "WinPy313", "Win32", "TaiJiDataSvc", "TaiJiDataClient", "TaijiPYSim", "TaiJiOPCSim", "Common"}) do
+    for _, dir in ipairs({"WinPy313", "Win32", "TaiJiDataSvc", "TaiJiDataClient", "TaijiPYSim", "TaiJiOPCSim", "Common"}) do
         assert(listContainsLower(state.deleted, "C:\\TaijiControl\\" .. dir), "expected delete of " .. dir)
     end
     assert(listContainsLower(state.deleted, startMenuGroup .. "\\TaiJiMPC5.lnk"))
@@ -1271,7 +1274,7 @@ do
     assert(state.registry["system\\currentcontrolset\\control\\session manager\\environment"].pythonhome == "C:\\TaijiControl\\WinPy313\\python")
 
     -- Directories: only HostVM5 deleted; shared dirs and KeelHost / HostVM / TaiJiMPC6 kept.
-    assert(listContainsLower(state.deleted, "C:\\TaijiControl\\HostVM5"))
+    assert(not listContainsLower(state.deleted, "C:\\TaijiControl\\HostVM5"))
     for _, kept in ipairs({"WinPy313", "Win32", "TaiJiDataSvc", "TaiJiDataClient", "TaijiPYSim", "TaiJiOPCSim", "Common", "KeelHost", "HostVM", "TaiJiMPC6"}) do
         assert(not listContainsLower(state.deleted, "C:\\TaijiControl\\" .. kept), "must keep " .. kept)
     end
@@ -1313,7 +1316,7 @@ for _, spec in ipairs({
     assert(env.HasTaijiMPC6() == true, spec.img)
     env.PreSetup()
 
-    assert(listContainsLower(state.deleted, "D:\\Custom 目录\\HostVM5"))
+    assert(not listContainsLower(state.deleted, "D:\\Custom 目录\\HostVM5"))
     assert(not listContainsLower(state.deleted, "D:\\Custom 目录\\WinPy313"))
     assert(not listContainsLower(state.deleted, "D:\\Custom 目录\\Common"))
     assert(state.registry["software\\taijicontrol\\taijimpc5"] == nil)
@@ -1346,7 +1349,7 @@ do
     assert(env.HasTaijiMPC6() == true)
     env.PreSetup()
 
-    assert(listContainsLower(state.deleted, "C:\\TaijiControl\\HostVM5"))
+    assert(not listContainsLower(state.deleted, "C:\\TaijiControl\\HostVM5"))
     assert(not listContainsLower(state.deleted, "C:\\TaijiControl\\WinPy313"))
     assert(not listContainsLower(state.deleted, "C:\\TaijiControl\\TaiJiDataSvc"))
     assert(state.registry["software\\taijicontrol\\taijimpc5"] == nil)
