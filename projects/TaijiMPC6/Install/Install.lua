@@ -246,8 +246,7 @@ local function ServiceExecutable(name)
 end
 
 -- Match the complete executable, never a sibling or another product under the same root.
-function ServiceBelongsToInstallRoot(name)
-    local exe = ServiceExecutable(name)
+local function OwnsHostExecutable(name, exe)
     if not exe then return false end
     local lname = name:lower()
     if lname == "taijihost6" then
@@ -257,6 +256,10 @@ function ServiceBelongsToInstallRoot(name)
             or SamePath(exe, _dirCompany .. "\\TaijiHost6\\TaijiHost.exe")))
         or ((lname == "keelhost" or lname == "hostvm")
             and SamePath(exe, _dirCompany .. "\\KeelHost\\KeelHost.exe"))
+end
+
+function ServiceBelongsToInstallRoot(name)
+    return OwnsHostExecutable(name, ServiceExecutable(name))
 end
 
 local function ForeignServiceExists(name)
@@ -5657,6 +5660,7 @@ local function RunPostSetupBody()
 
     -- Persist the handoff before SCM registration. A process exit or failed deletion must
     -- never make an incomplete default command line authoritative on the next module scan.
+    local previousImages = {}
     local pendingName = "PendingTaijiHost6Source"
     local hklm = HRootKey.HKEY_LOCAL_MACHINE
     local function RegistrationRemoved(key)
@@ -5704,9 +5708,22 @@ local function RunPostSetupBody()
             if not ClearPending() then ErrorHint("Cannot clear TaijiHost6 migration marker.") return false end
         end
         for _, old in ipairs({"KeelHost", "HostVM"}) do
-            if ServiceBelongsToInstallRoot(old) and QueryServiceState(old) == "running" then
-                local ok, err = PauseHostService(true, old)
-                if not ok then ErrorHint(err) return false end
+            local status, image, kind = ReadMachineRegistry("SYSTEM\\CurrentControlSet\\Services\\" .. old, "ImagePath")
+            if status == "ok" and (kind == "sz" or kind == "expand_sz") and ImagePathExecutable(image) then
+                if OwnsHostExecutable(old, ImagePathExecutable(image)) then
+                    if not ServiceBelongsToInstallRoot(old) then
+                        ErrorHint("Cannot confirm service ownership: " .. old)
+                        return false
+                    end
+                    previousImages[old] = image
+                    if QueryServiceState(old) == "running" then
+                        local ok, err = PauseHostService(true, old)
+                        if not ok then ErrorHint(err) return false end
+                    end
+                end
+            elseif status ~= "missing" or kind ~= "key" then
+                ErrorHint("Cannot verify the legacy service registration: " .. old)
+                return false
             end
         end
     end
@@ -6265,6 +6282,33 @@ local function RunPostSetupBody()
                 end
             end
         end
+        local function RetirePreviousHosts()
+            if svcName ~= "TaijiHost6" then return true end
+            -- The replacement owns the port. Failure to read either key must not restart
+            -- a competing service, nor let cleanup remove a still-registered executable.
+            for _, old in ipairs({"KeelHost", "HostVM"}) do ForgetSelectedService(old) end
+            for _, old in ipairs({"KeelHost", "HostVM"}) do
+                local key = "SYSTEM\\CurrentControlSet\\Services\\" .. old
+                local status, image, kind = ReadMachineRegistry(key, "ImagePath")
+                local reason = "Cannot retire " .. old .. ". Legacy files retained. Retry setup."
+                if status == "ok" and (kind == "sz" or kind == "expand_sz") and ImagePathExecutable(image) then
+                    if previousImages[old] and previousImages[old] ~= image then return false, reason end
+                    if OwnsHostExecutable(old, ImagePathExecutable(image)) then
+                        if not previousImages[old] then return false, reason end
+                        local state = QueryServiceState(old)
+                        local again, current, currentKind = ReadMachineRegistry(key, "ImagePath")
+                        if state ~= "stopped" or again ~= "ok" or current ~= image or currentKind ~= kind
+                            or not installx.ProcessExecute("sc.exe delete " .. old, true, 30)
+                            or not RegistrationRemoved(key) then
+                            return false, reason
+                        end
+                    end
+                elseif status ~= "missing" or kind ~= "key" then
+                    return false, reason
+                end
+            end
+            return true
+        end
         if switched then
             -- Switched here from the legacy HostVM.exe, whose executables are still there for the
             -- switch to be undone. Whatever the start command returned (ProcessExecute reports how
@@ -6294,6 +6338,8 @@ local function RunPostSetupBody()
             if handed == "ok" then
                 -- Only now, with the host service running TaijiHost.exe, the legacy executables and
                 -- pyhostvm go. Should that fail, the service keeps running as it was handed over.
+                local retired, reason = RetirePreviousHosts()
+                if not retired then return FailServices(reason) end
                 local removed, removeErr = RemoveLegacyHostFiles(winpy)
                 if not removed then
                     return FailServices(removeErr)
@@ -6398,19 +6444,8 @@ local function RunPostSetupBody()
                 runs = now == "ok"
             end
             if runs then
-                for _, old in ipairs({"KeelHost", "HostVM"}) do
-                    if old ~= svcName and not ServiceExists(old) then
-                        ForgetSelectedService(old)
-                    elseif old ~= svcName and ServiceBelongsToInstallRoot(old) then
-                        -- Never restart a competing host after its replacement is running.
-                        ForgetSelectedService(old)
-                        if QueryServiceState(old) ~= "stopped" or not ServiceBelongsToInstallRoot(old)
-                            or not installx.ProcessExecute("sc.exe delete " .. old, true, 30)
-                            or ServiceExists(old) or ServiceExecutable(old) then
-                            return FailServices("Cannot retire " .. old .. ". Legacy files retained. Retry setup.")
-                        end
-                    end
-                end
+                local retired, reason = RetirePreviousHosts()
+                if not retired then return FailServices(reason) end
                 local removed, removeErr = RemoveLegacyHostFiles(winpy)
                 if not removed then
                     return FailServices(removeErr)

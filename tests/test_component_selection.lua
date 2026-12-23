@@ -3207,6 +3207,46 @@ for _, fault in ipairs({"module", "environment"}) do
     end
 end
 
+do
+    setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')
+    local query = installx.RegQueryValue
+    installx.RegQueryValue = function(root, path, name)
+        if lower(path) == hostvmKey then return nil, 5, "key" end
+        return query(root, path, name)
+    end
+    check(PostSetup() == false and not hasCommand("service install TaijiHost6")
+        and files[lower(ROOT .. "\\HostVM\\HostVM.exe")], "unreadable source blocks registration before scan")
+    installx.RegQueryValue = query
+end
+
+for _, phase in ipairs({"before", "after"}) do
+    local legacy = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM'
+    setupModuleDirUpgrade(legacy)
+    local execute, get, query = installx.ProcessExecute, installx.RegGetValue, installx.RegQueryValue
+    local denied = false
+    installx.ProcessExecute = function(cmd, ...)
+        if phase == "after" and cmd == "sc.exe delete HostVM" then denied = true return true end
+        local result = execute(cmd, ...)
+        if phase == "before" and cmd:find("service start TaijiHost6", 1, true) then denied = true end
+        return result
+    end
+    installx.RegGetValue = function(root, path, name)
+        if denied and lower(path) == hostvmKey then return nil end
+        return get(root, path, name)
+    end
+    installx.RegQueryValue = function(root, path, name)
+        if denied and lower(path) == hostvmKey then return nil, 5, "key" end
+        return query(root, path, name)
+    end
+    check(PostSetup() == false and denied and files[lower(ROOT .. "\\HostVM\\HostVM.exe")]
+        and serviceStates.HostVM == "stopped" and serviceStates.TaijiHost6 == "running"
+        and registry[hostvmKey].imagepath == legacy, phase .. " delete: unreadable service keeps program")
+    installx.ProcessExecute, installx.RegGetValue, installx.RegQueryValue = execute, get, query
+    StartSetup()
+    check(PostSetup() == true and registry[hostvmKey] == nil and not files[lower(ROOT .. "\\HostVM\\HostVM.exe")],
+        phase .. " delete: retry after access restored: " .. table.concat(errors, " | "))
+end
+
 -- Reviewer's case: HostVM.exe ... --module-dir "D:\Site Mods".
 setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')
 check(PostSetup() == true, "R2 P2 #5: upgrade with --module-dir succeeds: " .. table.concat(errors, " | "))
