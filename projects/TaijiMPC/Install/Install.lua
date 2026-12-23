@@ -347,13 +347,16 @@ end
 
 local pausedHost5
 function OnInstallAborted()
-    if pausedHost5 and SamePath(ServiceExecutable("HostVM5"), pausedHost5)
-        and installx.ServiceState("HostVM5") == "stopped" then
-        local state = installx.ServiceState("TaijiHost5")
-        if not state or state == "stopped" then
-            installx.ProcessExecute("net.exe start HostVM5", true, 60)
-            if installx.ServiceState("HostVM5") ~= "running" then
-                ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. pausedHost5)
+    local paused = pausedHost5
+    if not paused then return end
+    local key = "SYSTEM\\CurrentControlSet\\Services\\" .. paused.name
+    if installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key, "ImagePath") == paused.image
+        and installx.ServiceState(paused.name) == "stopped" then
+        local other = installx.ServiceState(paused.name == "HostVM5" and "TaijiHost5" or "HostVM5")
+        if not other or other == "stopped" then
+            installx.ProcessExecute("net.exe start " .. paused.name, true, 60)
+            if installx.ServiceState(paused.name) ~= "running" then
+                ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. paused.image)
                 return
             end
         end
@@ -407,19 +410,25 @@ local function StartHostSetup()
         return false
     end
     local old, new = _dirCompany .. "\\HostVM5", _dirCompany .. "\\TaijiHost5"
-    for _, name in ipairs({"keelhost.d", "hostvm.d"}) do
-        if not installx.FilePathSecure(new .. "\\" .. name, false) then
-            ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. new)
-            return false
-        end
-    end
     local migrating = installx.FilePathExists(old) and not installx.FilePathExists(current)
     if migrating and not installx.FilePathSecure(old, true, {"keelhost.d", "hostvm.d"}) then
         ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. old)
         return false
     end
-    pausedHost5 = HostVM5ServiceIsOurs() and installx.ServiceState("HostVM5") == "running"
-        and ServiceExecutable("HostVM5") or nil
+    -- Even an empty hostvm.d prevents KeelHost from starting.
+    if not installx.FilePathSecure(new .. "\\keelhost.d", false)
+        or (migrating and installx.FilePathExists(old .. "\\hostvm.d")
+            and not installx.FilePathSecure(new .. "\\hostvm.d", false)) then
+        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. new)
+        return false
+    end
+    pausedHost5 = nil
+    local name = registered and installx.ServiceState("TaijiHost5") == "running" and "TaijiHost5"
+        or (HostVM5ServiceIsOurs() and installx.ServiceState("HostVM5") == "running" and "HostVM5")
+    if name then
+        pausedHost5 = {name = name, image = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
+            "SYSTEM\\CurrentControlSet\\Services\\" .. name, "ImagePath")}
+    end
     if registered then
         installx.ProcessExecute("net.exe stop TaijiHost5", true, 60)
         if installx.ServiceState("TaijiHost5") ~= "stopped" then

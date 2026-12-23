@@ -231,6 +231,7 @@ installx = {
         if not failServiceConfig then
             local exe, svc = command:match('^"([^"]+)"%s+service%s+install%s+(%S+)')
             if exe and svc then
+                serviceStates[svc] = serviceStates[svc] or "stopped"
                 registry[lower("SYSTEM\\CurrentControlSet\\Services\\" .. svc)] = {
                     imagepath = '"' .. exe .. '" daemon ' .. svc,
                 }
@@ -3152,6 +3153,31 @@ local function setupModuleDirUpgrade(imagePath, extraFiles, extraText, extraSubd
 end
 local hostvmKey = lower("SYSTEM\\CurrentControlSet\\Services\\HostVM")
 local keelhostExe = ROOT .. "\\TaijiHost6\\TaijiHost.exe"
+
+for _, fault in ipairs({"module", "environment"}) do
+    local legacy = '"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM'
+    setupModuleDirUpgrade(legacy)
+    local originalEnv, originalExec = installx.SetServiceEnvironment, installx.ProcessExecute
+    if fault == "module" then
+        setBinPath = {error = 5}
+    else
+        registry[hostvmKey].environment = {"OTHER=site"}
+        installx.SetServiceEnvironment = function() return false end
+        installx.ProcessExecute = function(cmd, ...)
+            if cmd == "sc.exe delete TaijiHost6" then return true end
+            return originalExec(cmd, ...)
+        end
+    end
+    check(PostSetup() == false and serviceStates.HostVM == "running", fault .. " failure restores old host")
+    setBinPath = nil
+    installx.SetServiceEnvironment, installx.ProcessExecute = originalEnv, originalExec
+    check(PostSetup() == true and registry[serviceKey("TaijiHost6")].imagepath:find("D:\\Site Mods", 1, true)
+        and files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\300-site.xml")],
+        fault .. " retry preserves module path and active site fragment: " .. table.concat(errors, " | "))
+    if fault == "environment" then
+        check(registry[serviceKey("TaijiHost6")].environment[1] == "OTHER=site", "retry restores environment")
+    end
+end
 
 -- Reviewer's case: HostVM.exe ... --module-dir "D:\Site Mods".
 setupModuleDirUpgrade('"' .. ROOT .. '\\HostVM\\HostVM.exe" --module-dir "D:\\Site Mods" daemon HostVM')

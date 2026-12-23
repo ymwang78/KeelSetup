@@ -332,9 +332,36 @@ end
 local count = 0
 
 for _, prior in ipairs({"running", "stopped"}) do
+    local exe = "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe"
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {exe},
+        registry = {["SYSTEM\\CurrentControlSet\\Services\\TaijiHost5"] = {
+            ImagePath = '"' .. exe .. '" daemon TaijiHost5'}},
+        services = {TaijiHost5 = prior},
+    })
+    env.installx.FilePathSecure = function(path)
+        assert(not path:find("\\hostvm.d", 1, true), "must not create empty legacy directory")
+        return true
+    end
+    local run = env.installx.ProcessExecute
+    env.installx.ProcessExecute = function(cmd, ...)
+        if cmd == "net.exe start TaijiHost5" then
+            assert(prior == "running")
+            state.services.taijihost5 = "running"
+        end
+        return run(cmd, ...)
+    end
+    env.StartSetup()
+    assert(#state.unzipCalls == 1 and state.services.taijihost5 == "stopped")
+    env.OnInstallAborted()
+    assert(state.services.taijihost5 == prior)
+    count = count + 1
+end
+
+for _, prior in ipairs({"running", "stopped"}) do
     local root = "C:\\TaijiControl\\HostVM5"
     local env, state = loadScript(INSTALL_SCRIPT, {
-        files = {root, root .. "\\KeelHost.exe", root .. "\\site.xml"},
+        files = {root, root .. "\\KeelHost.exe", root .. "\\site.xml", root .. "\\hostvm.d"},
         dirFiles = {[root] = {"site.xml"}},
         registry = {["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
             ImagePath = '"' .. root .. '\\KeelHost.exe" daemon HostVM5'}},

@@ -5655,8 +5655,41 @@ local function RunPostSetupBody()
     local client = ComponentSelected("TaijiMPC.TaijiMPC6")
     local winpy = ComponentSelected("Common.WinPy313")
 
-    -- A retry after a failed PostSetup may have restored the old service already.
+    -- Persist the handoff before SCM registration. A process exit or failed deletion must
+    -- never make an incomplete default command line authoritative on the next module scan.
+    local pendingName = "PendingTaijiHost6Source"
+    local hklm = HRootKey.HKEY_LOCAL_MACHINE
+    local function ClearPending()
+        installx.RegDeleteValue(hklm, COMPONENTS_KEY, pendingName)
+        return not installx.RegGetValue(hklm, COMPONENTS_KEY, pendingName)
+    end
     if keelhost and ActiveHostServiceName() == "TaijiHost6" then
+        local pending = installx.RegGetValue(hklm, COMPONENTS_KEY, pendingName)
+        if pending then
+            if (pending ~= "KeelHost" and pending ~= "HostVM") or not ServiceBelongsToInstallRoot(pending) then
+                ErrorHint("Cannot confirm the source of the interrupted TaijiHost6 migration.")
+                return false
+            end
+            if ServiceExists("TaijiHost6") then
+                local key = "SYSTEM\\CurrentControlSet\\Services\\TaijiHost6"
+                local image = installx.RegGetValue(hklm, key, "ImagePath")
+                local exe = _dirCompany .. "\\TaijiHost6\\TaijiHost.exe"
+                local args = image and SplitWindowsCommandLine(image)
+                local prior = ReadHostServiceModuleScope(pending, installx.LogPrint)
+                local dirs, _, fragments = ExtractServiceModuleArgs(prior.imagePath)
+                local expected = dirs and HostServiceCommandLine(exe, "TaijiHost6", dirs, fragments)
+                local default = args and #args == 3 and args[2] == "daemon" and args[3]:lower() == "taijihost6"
+                if not ServiceBelongsToInstallRoot("TaijiHost6") or (not default and image ~= expected)
+                    or QueryServiceState("TaijiHost6") ~= "stopped"
+                    or installx.RegGetValue(hklm, key, "ImagePath") ~= image
+                    or not installx.ProcessExecute("sc.exe delete TaijiHost6", true, 30)
+                    or ServiceExists("TaijiHost6") then
+                    ErrorHint("Incomplete TaijiHost6 registration. Check the stopped service and retry setup.")
+                    return false
+                end
+            end
+            if not ClearPending() then ErrorHint("Cannot clear TaijiHost6 migration marker.") return false end
+        end
         for _, old in ipairs({"KeelHost", "HostVM"}) do
             if ServiceBelongsToInstallRoot(old) and QueryServiceState(old) == "running" then
                 local ok, err = PauseHostService(true, old)
@@ -6090,6 +6123,12 @@ local function RunPostSetupBody()
                     return FailLeftAsFound("Legacy service configuration changed or is unreadable. Retry setup.")
                 end
             end
+            local handoff = svcName == "TaijiHost6" and inherited and inherited.previous
+                and (#dirs > 0 or inherited.environment ~= nil)
+            if handoff and (not installx.RegSetValue(hklm, COMPONENTS_KEY, pendingName, inherited.previous)
+                or installx.RegGetValue(hklm, COMPONENTS_KEY, pendingName) ~= inherited.previous) then
+                return FailServices("Cannot record the TaijiHost6 migration.")
+            end
             local installed = KeelHost("service install " .. svcName)
             local image = ReadImagePath()
             if not installed or not IsInstalledCommandLine(image) then
@@ -6112,6 +6151,9 @@ local function RunPostSetupBody()
             end
             if #dirs > 0 and not SetHostBinPath(dirs, fragments, image) then
                 return false
+            end
+            if handoff and not ClearPending() then
+                return FailServices("Cannot complete the TaijiHost6 migration. Retry setup.")
             end
             local registered = ConfirmRegistration(true)
             if not registered then
