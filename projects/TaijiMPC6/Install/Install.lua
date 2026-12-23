@@ -5659,20 +5659,33 @@ local function RunPostSetupBody()
     -- never make an incomplete default command line authoritative on the next module scan.
     local pendingName = "PendingTaijiHost6Source"
     local hklm = HRootKey.HKEY_LOCAL_MACHINE
+    local function RegistrationRemoved(key)
+        local result, _, stage = ReadMachineRegistry(key, "ImagePath")
+        return result == "missing" and stage == "key"
+    end
     local function ClearPending()
         installx.RegDeleteValue(hklm, COMPONENTS_KEY, pendingName)
-        return not installx.RegGetValue(hklm, COMPONENTS_KEY, pendingName)
+        return ReadMachineRegistry(COMPONENTS_KEY, pendingName) == "missing"
     end
     if keelhost and ActiveHostServiceName() == "TaijiHost6" then
-        local pending = installx.RegGetValue(hklm, COMPONENTS_KEY, pendingName)
-        if pending then
+        local status, pending, kind = ReadMachineRegistry(COMPONENTS_KEY, pendingName)
+        if status == "error" or (status == "ok" and (kind ~= "sz" or type(pending) ~= "string")) then
+            ErrorHint("Cannot read the TaijiHost6 migration marker. Verify registry access and retry setup.")
+            return false
+        end
+        if status == "ok" then
             if (pending ~= "KeelHost" and pending ~= "HostVM") or not ServiceBelongsToInstallRoot(pending) then
                 ErrorHint("Cannot confirm the source of the interrupted TaijiHost6 migration.")
                 return false
             end
-            if ServiceExists("TaijiHost6") then
-                local key = "SYSTEM\\CurrentControlSet\\Services\\TaijiHost6"
-                local image = installx.RegGetValue(hklm, key, "ImagePath")
+            local key = "SYSTEM\\CurrentControlSet\\Services\\TaijiHost6"
+            local targetStatus, image, detail = ReadMachineRegistry(key, "ImagePath")
+            if targetStatus == "error" or (targetStatus == "missing" and detail ~= "key")
+                or (targetStatus == "ok" and type(image) ~= "string") then
+                ErrorHint("Cannot verify the incomplete TaijiHost6 registration. Retry setup.")
+                return false
+            end
+            if targetStatus == "ok" then
                 local exe = _dirCompany .. "\\TaijiHost6\\TaijiHost.exe"
                 local args = image and SplitWindowsCommandLine(image)
                 local prior = ReadHostServiceModuleScope(pending, installx.LogPrint)
@@ -5683,7 +5696,7 @@ local function RunPostSetupBody()
                     or QueryServiceState("TaijiHost6") ~= "stopped"
                     or installx.RegGetValue(hklm, key, "ImagePath") ~= image
                     or not installx.ProcessExecute("sc.exe delete TaijiHost6", true, 30)
-                    or ServiceExists("TaijiHost6") then
+                    or not RegistrationRemoved(key) then
                     ErrorHint("Incomplete TaijiHost6 registration. Check the stopped service and retry setup.")
                     return false
                 end
@@ -6125,9 +6138,12 @@ local function RunPostSetupBody()
             end
             local handoff = svcName == "TaijiHost6" and inherited and inherited.previous
                 and (#dirs > 0 or inherited.environment ~= nil)
-            if handoff and (not installx.RegSetValue(hklm, COMPONENTS_KEY, pendingName, inherited.previous)
-                or installx.RegGetValue(hklm, COMPONENTS_KEY, pendingName) ~= inherited.previous) then
-                return FailServices("Cannot record the TaijiHost6 migration.")
+            if handoff then
+                local written = installx.RegSetValue(hklm, COMPONENTS_KEY, pendingName, inherited.previous)
+                local status, source, kind = ReadMachineRegistry(COMPONENTS_KEY, pendingName)
+                if not written or status ~= "ok" or kind ~= "sz" or source ~= inherited.previous then
+                    return FailServices("Cannot record the TaijiHost6 migration.")
+                end
             end
             local installed = KeelHost("service install " .. svcName)
             local image = ReadImagePath()

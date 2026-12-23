@@ -45,6 +45,7 @@ installx = setmetatable({
         return {}
     end,
     RegGetValue = function() return nil end,
+    RegQueryValue = function() return nil, 2, "key" end,
     FileReadText = function() return nil, 2 end,
     LogPrint = function(message) table.insert(logs, message) end,
 }, {

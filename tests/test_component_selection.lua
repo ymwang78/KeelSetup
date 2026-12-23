@@ -3171,6 +3171,34 @@ for _, fault in ipairs({"module", "environment"}) do
     check(PostSetup() == false and serviceStates.HostVM == "running", fault .. " failure restores old host")
     setBinPath = nil
     installx.SetServiceEnvironment, installx.ProcessExecute = originalEnv, originalExec
+    local originalQuery = installx.RegQueryValue
+    for _, denial in ipairs({"access", "type", "target"}) do
+        installx.RegQueryValue = function(root, path, name)
+            if name == "PendingTaijiHost6Source" then
+                if denial == "access" then return nil, 5, "key" end
+                if denial == "type" then return false, "type3" end
+            end
+            if denial == "target" and lower(path) == serviceKey("TaijiHost6") and name == "ImagePath" then
+                return nil, 5, "key"
+            end
+            return originalQuery(root, path, name)
+        end
+        check(PostSetup() == false and registry[hostvmKey].imagepath == legacy
+            and not files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\300-site.xml.disabled")],
+            fault .. " refuses ambiguous registration or marker: " .. denial)
+    end
+    local originalDelete = installx.RegDeleteValue
+    installx.RegDeleteValue = function(root, path, name)
+        if name == "PendingTaijiHost6Source" then
+            installx.RegQueryValue = function() return nil, 5, "key" end
+            return false
+        end
+        return originalDelete(root, path, name)
+    end
+    installx.RegQueryValue = originalQuery
+    check(PostSetup() == false and registry[hostvmKey].imagepath == legacy,
+        fault .. " cannot mistake access denied for marker deletion")
+    installx.RegDeleteValue, installx.RegQueryValue = originalDelete, originalQuery
     check(PostSetup() == true and registry[serviceKey("TaijiHost6")].imagepath:find("D:\\Site Mods", 1, true)
         and files[lower(ROOT .. "\\TaijiHost6\\keelhost.d\\300-site.xml")],
         fault .. " retry preserves module path and active site fragment: " .. table.concat(errors, " | "))
