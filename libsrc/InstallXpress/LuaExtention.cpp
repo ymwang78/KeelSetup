@@ -1410,6 +1410,43 @@ static int l_RegGetDefaultValue(lua_State* L)
     return 1;
 }
 
+// Preserve the service's REG_MULTI_SZ without shell expansion or delimiter conversion.
+// Only an existing service key can be updated, never recreate a removed registration.
+extern "C"
+static int l_SetServiceEnvironment(lua_State* L)
+{
+    const char* name = luaL_checkstring(L, 1);
+    luaL_checktype(L, 2, LUA_TTABLE);
+    std::wstring data;
+    const size_t count = lua_rawlen(L, 2);
+    for (size_t i = 1; i <= count; ++i) {
+        lua_rawgeti(L, 2, static_cast<lua_Integer>(i));
+        size_t length = 0;
+        const char* entry = lua_tolstring(L, -1, &length);
+        if (!entry || !length || strlen(entry) != length) {
+            lua_pop(L, 1);
+            lua_pushboolean(L, 0);
+            return 1;
+        }
+        data.append(Utf82Unicode(entry));
+        data.push_back(L'\0');
+        lua_pop(L, 1);
+    }
+    if (data.empty()) data.push_back(L'\0');
+    data.push_back(L'\0');
+    HKEY key = nullptr;
+    const std::wstring path = L"SYSTEM\\CurrentControlSet\\Services\\" + Utf82Unicode(name);
+    LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0, KEY_SET_VALUE, &key);
+    if (status == ERROR_SUCCESS) {
+        status = RegSetValueExW(key, L"Environment", 0, REG_MULTI_SZ,
+                                reinterpret_cast<const BYTE*>(data.data()),
+                                static_cast<DWORD>(data.size() * sizeof(wchar_t)));
+        RegCloseKey(key);
+    }
+    lua_pushboolean(L, status == ERROR_SUCCESS);
+    return 1;
+}
+
 extern "C"
 static int l_RegSetValue(lua_State* L) 
 {
@@ -2049,6 +2086,7 @@ static const luaL_Reg reglib[] = {
     {"RegQueryValue", l_RegQueryValue},
     {"RegGetDefaultValue", l_RegGetDefaultValue},
     {"RegSetValue", l_RegSetValue},
+    {"SetServiceEnvironment", l_SetServiceEnvironment},
     {"RegDeleteValue", l_RegDeleteValue},
     {"RegDeleteKey", l_RegDeleteKey},
 

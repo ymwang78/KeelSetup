@@ -329,8 +329,11 @@ local function CopyHostSite(src, dst)
     for _, name in ipairs(files) do
         local lower = name:lower()
         local target = dst .. "\\" .. name
-        if not lower:match("%.exe$") and not lower:match("%.dll$") and not lower:match("%.pyd$")
-            and not lower:match("%.bat$") and not installx.FilePathExists(target) then
+        -- A site module can consist of a manifest, DLL, Python extensions and helper scripts.
+        local obsolete = lower == "keelhost.exe" or lower == "hostvm.exe" or lower == "hostctrl.exe"
+            or lower == "install.bat" or lower == "uninstall.bat" or lower == "console.bat"
+            or lower == "keelhost.default.xml" or lower == "hostvm.default.xml"
+        if not obsolete and not installx.FilePathExists(target) then
             if not installx.FilePathCopy(src .. "\\" .. name, target, true) then return false end
         end
     end
@@ -342,7 +345,23 @@ local function CopyHostSite(src, dst)
     return true
 end
 
-function StartSetup()
+local pausedHost5
+function OnInstallAborted()
+    if pausedHost5 and SamePath(ServiceExecutable("HostVM5"), pausedHost5)
+        and installx.ServiceState("HostVM5") == "stopped" then
+        local state = installx.ServiceState("TaijiHost5")
+        if not state or state == "stopped" then
+            installx.ProcessExecute("net.exe start HostVM5", true, 60)
+            if installx.ServiceState("HostVM5") ~= "running" then
+                ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. pausedHost5)
+                return
+            end
+        end
+    end
+    pausedHost5 = nil
+end
+
+local function StartHostSetup()
 
 	installx.LogPrint("Require Admin Promote ...")
     isAdmin = installx.RunAsAdmin()
@@ -387,6 +406,20 @@ function StartSetup()
         ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
         return false
     end
+    local old, new = _dirCompany .. "\\HostVM5", _dirCompany .. "\\TaijiHost5"
+    for _, name in ipairs({"keelhost.d", "hostvm.d"}) do
+        if not installx.FilePathSecure(new .. "\\" .. name, false) then
+            ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. new)
+            return false
+        end
+    end
+    local migrating = installx.FilePathExists(old) and not installx.FilePathExists(current)
+    if migrating and not installx.FilePathSecure(old, true, {"keelhost.d", "hostvm.d"}) then
+        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. old)
+        return false
+    end
+    pausedHost5 = HostVM5ServiceIsOurs() and installx.ServiceState("HostVM5") == "running"
+        and ServiceExecutable("HostVM5") or nil
     if registered then
         installx.ProcessExecute("net.exe stop TaijiHost5", true, 60)
         if installx.ServiceState("TaijiHost5") ~= "stopped" then
@@ -396,10 +429,8 @@ function StartSetup()
     end
     installx.ProcessStopAtPath(current)
     KillProcesses()
-    local old, new = _dirCompany .. "\\HostVM5", _dirCompany .. "\\TaijiHost5"
-    if installx.FilePathExists(old) and not installx.FilePathExists(new .. "\\TaijiHost.exe") then
-        if not installx.FilePathSecure(old, true, {"keelhost.d", "hostvm.d"})
-            or not CopyHostSite(old, new) then
+    if migrating then
+        if not CopyHostSite(old, new) then
             ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. old)
             return false
         end
@@ -1031,25 +1062,12 @@ function PrepareHostVM5Config()
         installx.LogPrint("Removed stale HostVM5\\modules\\py\\zcepy.dll")
     end
 
-    -- Remove every module directory under HostVM5\modules\ except "py" (TaijiMPC5#95).
+    -- Only retire known product modules. Unknown modules belong to the site.
     local modulesDir = dir .. "\\modules"
     if installx.FilePathExists(modulesDir) then
-        local extraMods, seenMod = {}, {}
-        if installx.FilePathListDirs then
-            local subdirs = installx.FilePathListDirs(modulesDir)
-            if subdirs then
-                table.sort(subdirs)
-                for _, name in ipairs(subdirs) do
-                    if name:lower() ~= "py" and not seenMod[name:lower()] then
-                        seenMod[name:lower()] = true
-                        table.insert(extraMods, name)
-                    end
-                end
-            end
-        end
+        local extraMods = {}
         for _, name in ipairs(HOSTVM5_LEGACY_EXTRA_MODULES) do
-            if not seenMod[name:lower()] and installx.FilePathExists(modulesDir .. "\\" .. name) then
-                seenMod[name:lower()] = true
+            if installx.FilePathExists(modulesDir .. "\\" .. name) then
                 table.insert(extraMods, name)
             end
         end
@@ -1096,7 +1114,7 @@ local function CheckMpc5Python()
     return true
 end
 
-function PostSetup()
+local function FinishHostSetup()
     if not _installWinPy313 and not CheckMpc5Python() then
         return false
     end
@@ -1203,6 +1221,7 @@ function PostSetup()
     if installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key, "ImagePath") ~= image or installx.ServiceState("TaijiHost5") ~= "running" then
         return hostFailure()
     end
+    pausedHost5 = nil
     if HostVM5ServiceIsOurs() then
         if installx.ServiceState("HostVM5") ~= "stopped" then return hostFailure() end
         installx.ProcessExecute("sc.exe delete HostVM5", true, 30)
@@ -1224,6 +1243,16 @@ function PostSetup()
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
 
 end
+
+local function RunHostStep(step)
+    local ok, result = pcall(step)
+    if not ok or result == false then OnInstallAborted() end
+    if not ok then error(result) end
+    return result
+end
+
+function StartSetup() return RunHostStep(StartHostSetup) end
+function PostSetup() return RunHostStep(FinishHostSetup) end
 
 function _FinishInstall()
     local runSelected = installx.DuiOptionSelect("runbtn")

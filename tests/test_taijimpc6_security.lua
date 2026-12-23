@@ -128,6 +128,8 @@ installx = {
     DuiMessage = function() return true end,
     ProcessExecute = function(command)
         table.insert(commands, "exec " .. command)
+        local deleted = command:match("^sc%.exe delete (%S+)$")
+        if deleted then registry["system\\currentcontrolset\\services\\" .. lower(deleted)] = nil end
         local action, name = command:match('service%s+(st%a+)%s+(%S+)$')
         if not action then action, name = command:match('^net%.exe%s+(st%a+)%s+(%S+)') end
         if action == "start" then serviceStates[lower(name)] = "running" end

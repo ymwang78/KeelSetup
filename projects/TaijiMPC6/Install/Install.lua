@@ -1905,8 +1905,11 @@ local function CopyHostSite(src, dst)
     for _, name in ipairs(files) do
         local lower = name:lower()
         local target = dst .. "\\" .. name
-        if not lower:match("%.exe$") and not lower:match("%.dll$") and not lower:match("%.pyd$")
-            and not lower:match("%.bat$") and not installx.FilePathExists(target) then
+        -- A site module can consist of a manifest, DLL, Python extensions and helper scripts.
+        local obsolete = lower == "keelhost.exe" or lower == "hostvm.exe" or lower == "hostctrl.exe"
+            or lower == "install.bat" or lower == "uninstall.bat" or lower == "console.bat"
+            or lower == "keelhost.default.xml" or lower == "hostvm.default.xml"
+        if not obsolete and not installx.FilePathExists(target) then
             if not installx.FilePathCopy(src .. "\\" .. name, target, true) then return false end
         end
     end
@@ -3622,6 +3625,7 @@ local function ReadHostServiceModuleScope(svcName, recordError)
                 scope.serviceEnvState = "error type " .. tostring(envKind)
                 recordError("Environment of service " .. svcName .. " is " .. tostring(envKind) .. ", not REG_MULTI_SZ")
             else
+                scope.environment = env
                 local found, count, values = nil, 0, {}
                 for _, entry in ipairs(env) do
                     local name, value = tostring(entry):match("^([^=]+)=(.*)$")
@@ -4252,8 +4256,10 @@ function CollectInstalledHostVmTypes(keelhostDir, expectExe)
             if ServiceBelongsToInstallRoot(old) then
                 local prior = ReadHostServiceModuleScope(old, recordError)
                 scope.moduleArgs = prior.moduleArgs
+                scope.envValue, scope.envSource = prior.envValue, prior.envSource
                 _hostInheritedModuleScope = {name = svcName, previous = old, verified = true,
-                    readable = prior.readable, imagePath = prior.imagePath, imageKind = prior.imageKind}
+                    readable = prior.readable, imagePath = prior.imagePath, imageKind = prior.imageKind,
+                    environment = prior.environment, environmentState = prior.serviceEnvState}
                 break
             end
         end
@@ -5649,6 +5655,16 @@ local function RunPostSetupBody()
     local client = ComponentSelected("TaijiMPC.TaijiMPC6")
     local winpy = ComponentSelected("Common.WinPy313")
 
+    -- A retry after a failed PostSetup may have restored the old service already.
+    if keelhost and ActiveHostServiceName() == "TaijiHost6" then
+        for _, old in ipairs({"KeelHost", "HostVM"}) do
+            if ServiceBelongsToInstallRoot(old) and QueryServiceState(old) == "running" then
+                local ok, err = PauseHostService(true, old)
+                if not ok then ErrorHint(err) return false end
+            end
+        end
+    end
+
     -- Without keelhost.xml the host service cannot start, and a stale DLL or legacy hostvm.xml/d
     -- would break or block KeelHost. Checking them first means a failure stops before any runtime,
     -- service, registry or shortcut is touched.
@@ -6039,7 +6055,8 @@ local function RunPostSetupBody()
                         if not SamePath(ImagePathExecutable(prior.imagePath), ServiceExecutable(old)) then
                             return FailLeftAsFound(IdentityChanged(prior.imagePath))
                         end
-                        inherited = {name = svcName, verified = true, readable = prior.readable,
+                        inherited = {name = svcName, previous = old, verified = true, readable = prior.readable,
+                                     environment = prior.environment, environmentState = prior.serviceEnvState,
                                      imagePath = prior.imagePath, imageKind = prior.imageKind}
                         break
                     end
@@ -6065,6 +6082,14 @@ local function RunPostSetupBody()
                 installx.LogPrint("ERROR: --module-dir of service " .. svcName .. ": " .. tostring(argsErr))
                 return FailServices(string.format(_strResource.MODULE_ARGS_UNREADABLE, svcName, tostring(argsErr)))
             end
+            if inherited and inherited.previous then
+                local prior = ReadHostServiceModuleScope(inherited.previous, installx.LogPrint)
+                if prior.imagePath ~= inherited.imagePath or prior.serviceEnvState:match("^error")
+                    or prior.serviceEnvState ~= inherited.environmentState
+                    or table.concat(prior.environment or {}, "\0") ~= table.concat(inherited.environment or {}, "\0") then
+                    return FailLeftAsFound("Legacy service configuration changed or is unreadable. Retry setup.")
+                end
+            end
             local installed = KeelHost("service install " .. svcName)
             local image = ReadImagePath()
             if not installed or not IsInstalledCommandLine(image) then
@@ -6073,6 +6098,17 @@ local function RunPostSetupBody()
                             or "not the command line service install registers"
                 return FailLeftAsFound(string.format(_strResource.SERVICE_IMAGEPATH_CONFLICT, svcName, why,
                                                      tostring(image), HostServiceCommandLine(keelhostExe, svcName, {})))
+            end
+            if inherited and inherited.environment then
+                local written = installx.SetServiceEnvironment(svcName, inherited.environment)
+                local actual = ReadHostServiceModuleScope(svcName, installx.LogPrint)
+                if not written or not actual.environment or actual.imagePath ~= image
+                    or table.concat(actual.environment, "\0") ~= table.concat(inherited.environment, "\0") then
+                    if ReadImagePath() == image and QueryServiceState(svcName) == "stopped" then
+                        installx.ProcessExecute("sc.exe delete " .. svcName, true, 30)
+                    end
+                    return FailLeftAsFound("Could not preserve the service Environment. Retry setup.")
+                end
             end
             if #dirs > 0 and not SetHostBinPath(dirs, fragments, image) then
                 return false
@@ -6307,9 +6343,14 @@ local function RunPostSetupBody()
                 for _, old in ipairs({"KeelHost", "HostVM"}) do
                     if old ~= svcName and not ServiceExists(old) then
                         ForgetSelectedService(old)
-                    elseif old ~= svcName and ServiceBelongsToInstallRoot(old) and QueryServiceState(old) == "stopped" then
+                    elseif old ~= svcName and ServiceBelongsToInstallRoot(old) then
+                        -- Never restart a competing host after its replacement is running.
                         ForgetSelectedService(old)
-                        installx.ProcessExecute("sc.exe delete " .. old, true, 30)
+                        if QueryServiceState(old) ~= "stopped" or not ServiceBelongsToInstallRoot(old)
+                            or not installx.ProcessExecute("sc.exe delete " .. old, true, 30)
+                            or ServiceExists(old) or ServiceExecutable(old) then
+                            return FailServices("Cannot retire " .. old .. ". Legacy files retained. Retry setup.")
+                        end
                     end
                 end
                 local removed, removeErr = RemoveLegacyHostFiles(winpy)

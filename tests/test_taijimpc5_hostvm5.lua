@@ -331,6 +331,35 @@ end
 
 local count = 0
 
+for _, prior in ipairs({"running", "stopped"}) do
+    local root = "C:\\TaijiControl\\HostVM5"
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {root, root .. "\\KeelHost.exe", root .. "\\site.xml"},
+        dirFiles = {[root] = {"site.xml"}},
+        registry = {["SYSTEM\\CurrentControlSet\\Services\\HostVM5"] = {
+            ImagePath = '"' .. root .. '\\KeelHost.exe" daemon HostVM5'}},
+        services = {HostVM5 = prior},
+    })
+    local private = {}
+    env.installx.FilePathSecure = function(path, readable)
+        if not readable then private[path] = true end
+        return true
+    end
+    env.installx.FilePathCopy = function() return false end
+    local run = env.installx.ProcessExecute
+    env.installx.ProcessExecute = function(cmd, ...)
+        if cmd == "net.exe start HostVM5" then
+            assert(prior == "running")
+            state.services.hostvm5 = "running"
+        end
+        return run(cmd, ...)
+    end
+    assert(env.StartSetup() == false and state.services.hostvm5 == prior)
+    assert(private["C:\\TaijiControl\\TaijiHost5\\keelhost.d"] and private["C:\\TaijiControl\\TaijiHost5\\hostvm.d"])
+    assert(#state.unzipCalls == 0)
+    count = count + 1
+end
+
 ----------------------------------------------------------------------------------------------------
 -- 1. Install: KillProcesses stops only TaiJiMPC5\TaiJiMPC.exe and owned HostVM5\KeelHost.exe
 ----------------------------------------------------------------------------------------------------

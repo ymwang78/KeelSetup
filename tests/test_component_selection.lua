@@ -113,6 +113,7 @@ installx = {
         if values == nil then return nil, 2, "key" end
         local v = values[lower(name)]
         if v == nil then return nil, 2, "value" end
+        if type(v) == "table" then return v, "multi_sz" end
         if type(v) == "number" then return v, "dword" end
         if type(v) == "boolean" then return v and 1 or 0, "dword" end
         return v, lower(name) == "imagepath" and (imagePathKind or "expand_sz") or "sz"
@@ -133,6 +134,10 @@ installx = {
             return 0, "3.26.12.2\r\n", false, 0, false
         end
         return nil, 2
+    end,
+    SetServiceEnvironment = function(name, values)
+        registry[lower("SYSTEM\\CurrentControlSet\\Services\\" .. name)].environment = values
+        return true
     end,
     RegSetValue = function(root, path, name, value)
         table.insert(commands, "reg " .. path .. "|" .. name .. "=" .. tostring(value))
@@ -196,6 +201,11 @@ installx = {
     ProcessExecute = function(command)
         command = command:gsub("%%([^%%]+)%%", function(name) return procEnv and procEnv[name:upper()] end)
         table.insert(commands, "exec " .. command)
+        local deleted = command:match("^sc%.exe delete (%S+)$")
+        if deleted then
+            registry[lower("SYSTEM\\CurrentControlSet\\Services\\" .. deleted)] = nil
+            serviceStates[deleted] = nil
+        end
         local stopSvc = command:match('^net%.exe%s+stop%s+(%S+)')
             or command:match('^"[^"]+"%s+service%s+stop%s+(%S+)')
         if stopSvc then
@@ -622,15 +632,40 @@ scenario({
     keelhostXml = false,
     serviceSpecs = {KeelHost = {"running", '"' .. ROOT .. '\\KeelHost\\KeelHost.exe" daemon KeelHost'}},
     files = {ROOT .. "\\KeelHost\\KeelHost.exe", ROOT .. "\\KeelHost\\keelhost.xml"},
-    dirFiles = {[ROOT .. "\\KeelHost"] = {"KeelHost.exe", "keelhost.xml", "site.py"}},
+    dirFiles = {[ROOT .. "\\KeelHost"] = {"KeelHost.exe", "keelhost.xml", "site.py", "custom.pyd", "site.dll"}},
     args = {components = "TaijiMPC.KeelHost"},
 })
+registry[lower("SYSTEM\\CurrentControlSet\\Services\\KeelHost")].environment =
+    {"OTHER=a=b", "KEELHOST_MODULE_PATH=D:\\Site Mods"}
 StartSetup()
+check(files[lower(ROOT .. "\\TaijiHost6\\custom.pyd")] and files[lower(ROOT .. "\\TaijiHost6\\site.dll")],
+      "preserve native extensions")
 check(hasCommand("service stop KeelHost") and files[lower(ROOT .. "\\TaijiHost6\\site.py")]
     and not files[lower(ROOT .. "\\TaijiHost6\\KeelHost.exe")], "migrate site data only")
 files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
 check(PostSetup() and hasCommand("service start TaijiHost6") and hasCommand("sc.exe delete KeelHost")
     and files[lower(ROOT .. "\\KeelHost\\keelhost.xml")], "KeelHost registration retired after start")
+
+local migratedEnv = registry[lower("SYSTEM\\CurrentControlSet\\Services\\TaijiHost6")].environment
+check(migratedEnv and migratedEnv[1] == "OTHER=a=b" and migratedEnv[2] == "KEELHOST_MODULE_PATH=D:\\Site Mods",
+      "preserve the complete service environment")
+
+do
+    scenario({installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313"},
+        services = {"HostVM"}, files = {ROOT .. "\\HostVM\\HostVM.exe"},
+        args = {components = "TaijiMPC.KeelHost"}})
+    StartSetup()
+    files[lower(ROOT .. "\\TaijiHost6\\TaijiHost.exe")] = true
+    local execute = installx.ProcessExecute
+    installx.ProcessExecute = function(command, ...)
+        if command == "sc.exe delete HostVM" then return true end -- command ran, SCM refused deletion
+        return execute(command, ...)
+    end
+    check(PostSetup() == false and files[lower(ROOT .. "\\HostVM\\HostVM.exe")]
+        and serviceStates.HostVM == "stopped" and serviceStates.TaijiHost6 == "running",
+        "failed deletion leaves the old program and does not restart a competing service")
+    installx.ProcessExecute = execute
+end
 
 -- Legacy site first upgrade: existing HostVM service (pointing to HostVM\HostVM.exe), HostVM\hostvm.xml,
 -- and HostVM\hostvm.d\100-tjsysid.xml. Installer detects it as installed, preserves "HostVM" service
