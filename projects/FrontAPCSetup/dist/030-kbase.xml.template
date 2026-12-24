@@ -7,8 +7,10 @@
          vmname="kbase01": the instance and its home, <projects_dir of keelhost.xml>\kbase01, which
          keeps its config (kbase_server.json: REST 7842, data 7843, OPC servers off), its license
          (license\) and its data (data\).
-         vmaddr="", vmport="0": KeelHost picks the instance's control port on the host interfaces;
+         vmaddr="", vmport="7844": the instance's own RPC port, fixed inside FrontAPC's range
+         (7840-7849). With vmport="0" KeelHost would take the first free port from its automatic
+         range, which starts at 22500's neighbours, the range of the HostVM/TaijiMPC6 instances.
          FrontSensor (kbase://127.0.0.1:7840/kbase01) and KeelDeck find it through the control
          port 7840. -->
-    <subvm_info vmtype="KeelBase" vmname="kbase01" vmpath="kbase" vmaddr="" vmport="0" />
+    <subvm_info vmtype="KeelBase" vmname="kbase01" vmpath="kbase" vmaddr="" vmport="7844" />
 </hostvm_fragment>

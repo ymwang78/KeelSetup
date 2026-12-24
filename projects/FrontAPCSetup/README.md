@@ -79,10 +79,13 @@ FrontAPC 以独立 OEM 厂家的产品发布，不挂在 KeelCon 名下。安装
 | 7841/TCP | KeelHost 事件（storm） |
 | 7842/TCP | kbase01 的 REST（`Data\kbase01\kbase_server.json` 的 `rest_port`） |
 | 7843/TCP | kbase01 的数据端口（`data_port`） |
-| 7844–7849/TCP | 预留给现场需要固定端口的实例 |
+| 7844/TCP | kbase01 的实例 RPC（030 片段的 `vmport`；KeelDeck 的“控制通道”） |
+| 7845–7849/TCP | 预留给现场需要固定端口的实例 |
 
 避开了 TaijiMPC6 的 22500/22501、KeelBaseSetup 的 7820–7829、KeelDeck/KeelCon 默认的 7830/7831，以及
-Clash 默认代理端口 7890/7891。fs01、kbase01 的实例 RPC 端口由 KeelHost 分配（片段里 `vmport="0"`）。
+Clash 默认代理端口 7890/7891。kbase01 的实例 RPC 端口固定为 7844。fs01 的片段（#38 起）写的是 `vmport="0"`，由 KeelHost
+从它的自动范围里挑，这个范围紧挨着 22500，和 HostVM/TaijiMPC6 的实例在同一段（实测本机分到 22509/22510 附近，被占用时
+顺延）；见“已知限制”。
 kbase01 的 OPC UA（默认 4840）、OPC DA、OPC HDA 都关着，`opcda_register_on_start` 也关着：官方 KeelBase 用的是
 同一个 OPC DA ProgID，两份都开会抢注册。
 命令行工具连这份 KeelHost 要带 `--host 127.0.0.1:7840`（frontsensorctrl 默认连 22500）。
@@ -213,8 +216,8 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
 
 KeelBase 装进 FrontAPC 自己的 KeelHost（服务 `FrontAPC`），不另开服务：
 
-- **实例**：`keelhost.d\030-kbase.xml`（`vmtype="KeelBase" vmname="kbase01" vmpath="kbase" vmport="0"`），实例目录
-  `Data\kbase01\`。片段已存在、或现场在别处声明了 kbase01 就不生成；030 片段与现场声明部分重合（例如只有
+- **实例**：`keelhost.d\030-kbase.xml`（`vmtype="KeelBase" vmname="kbase01" vmpath="kbase" vmport="7844"`），实例目录
+  `Data\kbase01\`，实例 RPC 端口 7844。片段已存在、或现场在别处声明了 kbase01 就不生成；030 片段与现场声明部分重合（例如只有
   kbase01 却不是 KeelBase）时在启动服务前失败，什么都不覆盖。
 - **端口种子**：首次生成片段、且 `Data\kbase01\` 里还没有 `kbase_server.json`（或旧的 `config.json`）时，把
   `Host\kbase_server.json.template` 复制过去：REST 7842、数据 7843，OPC 全关。`keelhost.xml` 的 `projects_dir`
@@ -428,6 +431,9 @@ lua tests/test_frontapc_setup.lua
   共用；插件内嵌的翻译里还有 KeelCon 字样（“登录 KeelCon”等）。这两处都要改 KeelBase 插件的二进制，安装包没动。
 - 关掉 KeelCon 登录的 `keeldeck_core.dll` 下，KeelBasePlugin 的“登录 KeelCon / 在线激活”用不了，只能离线激活。
 - kbase01 的 OPC DA 要是现场打开，会与官方 KeelBase 抢同一个 ProgID；默认关着。
+- fs01 的实例 RPC 端口（`vmport="0"`，#38 起）从 KeelHost 的自动范围里分，和 HostVM 的实例同一段。端口被占时 KeelHost
+  会顺延，所以不会起不来，但 FrontAPC 先启动时可能占掉 HostVM 那边固定端口的实例要用的端口。要彻底分开，得把
+  fs01 也固定在 7845 之类的端口；已装的机器上 `020-frontsensor.xml` 归现场，升级不改，需要现场或 Owner 决定。
 - Python 只有标准库：脚本沙箱只允许标准库模块，所以不带 TaijiMPC6 那份 WinPy313 的第三方包。
 - 不签名，也不接 KeelLock，与 TaijiMPC6 相同。FrontSensor 没有授权检查。
 - 建模器主线上的 `FrontSensor_zh_CN.ts` 还没有译文，界面是英文。
