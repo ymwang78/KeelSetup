@@ -453,7 +453,7 @@ function LoadComponents()
             item.group = group
             item.key = group.id .. "." .. item.id
             item.control = "item_" .. group.id .. "_" .. item.id
-            item.info = installx.PackageInfo(item.res)
+            item.info, item.why = installx.PackageInfo(item.res)
             if item.info == nil then
                 installx.LogPrint("Component " .. item.key .. " not in this installer (resource " .. item.res .. ")")
             end
@@ -490,8 +490,8 @@ end
 -- KeelHost requires WinPy313 to provide pykeelhost without legacy pyhostvm: a legacy WinPy313 on
 -- disk does not satisfy KeelHost and must be upgraded together with it.
 local function DepSatisfied(item, dep)
-    -- 辨识组件可以不带：本安装器没带它时不挡 TaijiHost6。
-    if dep == "Common.Ident" and _items[dep].info == nil then return true end
+    -- 辨识组件可以不带：本安装器确实没带它时不挡 TaijiHost6；带了但读不出来的照旧挡住。
+    if item.key == "TaijiMPC.KeelHost" and dep == "Common.Ident" and _items[dep].why == "missing" then return true end
     if not _installed[dep] then return false end
     if item.key == "TaijiMPC.KeelHost" and dep == "Common.WinPy313" then
         return WinPyHasPyKeelHost()

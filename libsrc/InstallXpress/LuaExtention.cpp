@@ -1770,9 +1770,9 @@ static int l_SetupFailed(lua_State* L)
     return 1;
 }
 
-// PackageInfo(resourceID): nil when the installer has no INSTALLSOFT resource with that ID,
-// otherwise {size = unpacked bytes, entries = files and directories}, read from the 7z header
-// only. Lets a script show sizes, check disk space and hide components a build left out.
+// PackageInfo(resourceID): {size = unpacked bytes, entries = files and directories}, read from the
+// 7z header only; otherwise nil and why: "missing" when the installer has no INSTALLSOFT resource
+// with that ID, "unreadable" when it has one that cannot be read or the lookup itself failed. Lets a script show sizes, check disk space and hide components a build left out.
 extern "C"
 static int l_PackageInfo(lua_State* L)
 {
@@ -1783,8 +1783,12 @@ static int l_PackageInfo(lua_State* L)
     unsigned entries = 0;
     CUnZip7z unzip;
     if (resource == nullptr || !unzip.get_package_info(resource, size, entries)) {
+        bool missing = frame != nullptr
+            && ::FindResource(_pPaintManager->GetResourceDll(), MAKEINTRESOURCE(resourceID), _T("INSTALLSOFT")) == NULL
+            && ::GetLastError() >= ERROR_RESOURCE_DATA_NOT_FOUND && ::GetLastError() <= ERROR_RESOURCE_LANG_NOT_FOUND;
         lua_pushnil(L);
-        return 1;
+        lua_pushstring(L, missing ? "missing" : "unreadable");
+        return 2;
     }
     lua_createtable(L, 0, 2);
     lua_pushinteger(L, (lua_Integer)size);

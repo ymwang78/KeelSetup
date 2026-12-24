@@ -90,7 +90,8 @@ RunBatchFile = function(path) table.insert(commands, "bat " .. path) return true
 ErrorHint = function(message) table.insert(errors, message) end
 installx = {
     PackageInfo = function(res)
-        if missing[res] or SIZES[res] == nil then return nil end
+        if missing[res] or SIZES[res] == nil then return nil, "missing" end
+        if unreadable[res] then return nil, "unreadable" end
         return {size = SIZES[res] * MB, entries = 10}
     end,
     FilePathExists = function(path)
@@ -421,6 +422,8 @@ local function scenario(options)
     freeBytes = 100 * 1024 * MB
     for _, key in ipairs(options.installed or {}) do installed[key] = true end
     for _, res in ipairs(options.missing or {}) do missing[res] = true end
+    unreadable = {}
+    for _, res in ipairs(options.unreadable or {}) do unreadable[res] = true end
     -- services: registered and running; stoppedServices: registered but stopped;
     -- serviceSpecs: {name = {state, imagePath}} for custom ImagePath testing.
     serviceStates = {}
@@ -569,6 +572,14 @@ check(#errors == 0 and selection() == "Common.Runtime,Common.WinPy313,TaijiMPC.K
 scenario({missing = {151, 170}})
 check(ComponentSelected("TaijiMPC.KeelHost") and not ComponentSelected("DataService.Svr"),
       "neither identification nor data server: " .. selection())
+scenario({missing = {170}})
+check(ComponentSelected("Common.Ident") and ComponentSelected("TaijiMPC.KeelHost")
+      and not ComponentSelected("DataService.Svr"), "only the data server missing: " .. selection())
+-- A package that is there but cannot be read is not the same as one left out.
+scenario({unreadable = {151}})
+check(not ComponentSelected("Common.Ident") and not ComponentSelected("TaijiMPC.KeelHost"),
+      "unreadable identification archive: " .. selection())
+check(SelectComponent("TaijiMPC.KeelHost", true) == false, "TaijiHost6 refused while identification is unreadable")
 
 -- /components: exactly the named groups and items plus what they need and the required runtime.
 scenario({args = {components = "TaijiMPC, dataservice.client"}})
