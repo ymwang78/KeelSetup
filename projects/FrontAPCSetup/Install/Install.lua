@@ -74,6 +74,10 @@ local KB_FRAGMENT_TEMPLATE = KB_FRAGMENT .. ".template"
 local KB_INSTANCE = "kbase01"
 local KB_PORTS_TEMPLATE = "kbase_server.json.template"
 local FS_INSTANCE = "fs01"
+-- fs01's own RPC port (vmport of its fragment), inside FrontAPC's range 7840-7849. FrontAPCSetup
+-- up to 1.26.12.30 wrote vmport="0" (KeelHost's automatic range, beside HostVM's 22500);
+-- upgrades change that to this port (FixFrontSensorPort).
+local FS_PORT = "7845"
 local FS_CTL = "frontsensorctrl.exe"
 -- The KeelBase migration under PRODUCT_KEY: "1" from just before this setup creates kbase01's fragment
 -- until its database ports are seeded and fs01 points at it, then "0" (done, or abandoned because
@@ -106,13 +110,13 @@ local _strResourceCN = {
 	MIGRATION_UNREADABLE = "KeelBase 迁移记录 HKLM\\%s 的 %s 读不出来或不合要求（%s）：它应当是 REG_SZ 类型的 0 或 1。",
 	MIGRATION_BEFORE_START = "服务没有启动。请以管理员身份重新运行安装程序；记录的类型或取值不对时，请先确认迁移做到了哪一步，再改成 REG_SZ 的 0（已做完）或 1（未做完）",
 	MIGRATION_AFTER_START = "服务已经启动，但 FrontSensor 实例 fs01 的默认归档没有处理。请以管理员身份重新运行安装程序",
-	ARCHIVE_DEFAULT_FAILED = "服务已启动，但没能把 FrontSensor 实例 %s 的归档指向本机的 KeelBase 实例（%s）：%s。重新运行安装程序会再试一次，也可以手动执行 %s",
+	ARCHIVE_DEFAULT_FAILED = "服务已启动，但没能把 FrontSensor 实例 %s 的归档指向本机的 KeelBase 实例（%s）：%s。重新运行安装程序会再试一次，也可以手动执行 %s。fs01 不应答时，请检查它的端口 7845 是否被其它程序占用（Host\\log 下 fs01 的日志里会有 EADDRINUSE）：实例端口 7842–7845 被占时服务照常运行，但对应的实例起不来",
 	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s）。FrontAPC 的服务名固定为 FrontAPC，请先卸载那一处，或安装到那个目录",
 	SERVICE_FIXED = "FrontAPC 的服务名固定为 FrontAPC，不支持 /service=: ",
 	BAD_PATH = "安装路径必须是本机磁盘上的绝对路径，且不含 .、..、短文件名（如 PROGRA~1）或以点、空格结尾的目录名: ",
 	UNSAFE_PATH = "无法安全地使用安装目录（%s，错误 %s）：路径上或目录里有链接点，或者目录、或目录里的文件是其他用户创建的。请检查并删除它，或换一个目录",
 	PROCESS_NOT_STOPPED = "无法关闭 %s（错误 %s）。请退出该程序后重试",
-	SERVICE_NOT_STARTED = "FrontAPC 服务 %s 没有启动起来（状态 %s），请查看 %s 下的日志",
+	SERVICE_NOT_STARTED = "FrontAPC 服务 %s 没有启动起来（状态 %s），请查看 %s 下的日志。本产品使用 TCP 端口 7840–7845（控制面 7840、事件 7841、kbase01 7842–7844、fs01 7845），7840/7841 被其它程序占用时服务起不来，请检查",
 	SERVICE_CONFIG_FAILED = "无法更新 FrontAPC 服务 %s 的可执行路径为 %s，请检查服务状态后重试",
 	SERVICE_NOT_STOPPED = "FrontAPC 服务 %s 没有停下来（状态 %s），没有改动任何文件。请停止该服务后重试",
 	ALREADY_INSTALLED_PATH = "FrontAPC 已安装在 %s，一台机器只能装一份。请装到该目录（升级或修复），或先卸载它",
@@ -161,13 +165,13 @@ local _strResourceEN = {
 	MIGRATION_UNREADABLE = "The KeelBase migration record HKLM\\%s value %s cannot be read or is not valid (%s): it must be a REG_SZ 0 or 1. ",
 	MIGRATION_BEFORE_START = "The service was not started. Run setup again as an administrator; if the record has the wrong type or value, find out how far the migration got, then set it to a REG_SZ 0 (done) or 1 (not done)",
 	MIGRATION_AFTER_START = "The service started, but the default archive of the FrontSensor instance fs01 was not dealt with. Run setup again as an administrator",
-	ARCHIVE_DEFAULT_FAILED = "The service started, but the FrontSensor instance %s could not be pointed at this machine's KeelBase instance (%s): %s. Running setup again tries once more, or run %s by hand",
+	ARCHIVE_DEFAULT_FAILED = "The service started, but the FrontSensor instance %s could not be pointed at this machine's KeelBase instance (%s): %s. Running setup again tries once more, or run %s by hand. If fs01 does not answer, check whether another program holds its port 7845 (fs01's log in Host\\log then says EADDRINUSE): with an instance port of 7842-7845 taken the service runs, but that instance does not start",
 	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). FrontAPC's service is always named FrontAPC: uninstall that installation, or install into its directory",
 	SERVICE_FIXED = "FrontAPC's service is always named FrontAPC; /service= is not supported: ",
 	BAD_PATH = "The install path must be an absolute path on a local drive, without ., .., 8.3 short names (such as PROGRA~1) or names ending in a dot or space: ",
 	UNSAFE_PATH = "Cannot use the install path safely (%s, error %s): a junction or link is on the way or inside, or another user created the directory or a file in it. Check and delete it, or choose another path",
 	PROCESS_NOT_STOPPED = "Could not stop %s (error %s). Close the program and try again",
-	SERVICE_NOT_STARTED = "The FrontAPC service %s did not start (state %s); see the logs in %s",
+	SERVICE_NOT_STARTED = "The FrontAPC service %s did not start (state %s); see the logs in %s. FrontAPC uses TCP ports 7840-7845 (control 7840, events 7841, kbase01 7842-7844, fs01 7845); another program holding 7840 or 7841 keeps the service from starting, so check them",
 	SERVICE_CONFIG_FAILED = "Could not configure the FrontAPC service %s to run %s; check the service state and try again",
 	SERVICE_NOT_STOPPED = "The FrontAPC service %s did not stop (state %s); no file was changed. Stop the service and try again",
 	ALREADY_INSTALLED_PATH = "FrontAPC is already installed in %s, and a machine has only one. Install into that directory (upgrade or repair), or uninstall it first",
@@ -297,8 +301,8 @@ local COMPONENTS = {
     { id = "FrontAPC", name = {"FrontAPC", "FrontAPC"}, items = {
         { id = "Server", res = 160, marker = "Host\\modules\\FrontSensor\\kh_frontsensor.dll",
           name = {"FrontSensor 在线服务", "FrontSensor online service"},
-          desc = {"FrontAPC 专用的 KeelHost 服务（Windows 服务 FrontAPC，端口 7840/7841）、FrontSensor 模块和默认实例 fs01，以及 FrontAPC 自带的 KeelBase 历史库（实例 kbase01，端口 7842/7843，数据在 Data\\kbase01），fs01 默认归档到这里",
-                  "FrontAPC's own KeelHost service (Windows service FrontAPC, ports 7840/7841), the FrontSensor module and the default instance fs01, and FrontAPC's own KeelBase historian (instance kbase01, ports 7842/7843, data in Data\\kbase01) that fs01 archives to by default"} },
+          desc = {"FrontAPC 专用的 KeelHost 服务（Windows 服务 FrontAPC，端口 7840/7841）、FrontSensor 模块和默认实例 fs01（端口 7845），以及 FrontAPC 自带的 KeelBase 历史库（实例 kbase01，端口 7842/7843，数据在 Data\\kbase01），fs01 默认归档到这里",
+                  "FrontAPC's own KeelHost service (Windows service FrontAPC, ports 7840/7841), the FrontSensor module and the default instance fs01 (port 7845), and FrontAPC's own KeelBase historian (instance kbase01, ports 7842/7843, data in Data\\kbase01) that fs01 archives to by default"} },
         { id = "Python", res = 161, marker = "Host\\modules\\WinPy313\\python\\Lib\\encodings\\__init__.py",
           deps = {"FrontAPC.Server"},
           name = {"Python 脚本运行时", "Python script runtime"},
@@ -2164,14 +2168,122 @@ local function CreateFragment(fragmentRel, templateRel, label, failedText)
     return false
 end
 
+-- 020-frontsensor.xml as FrontAPCSetup wrote it (up to 1.26.12.30 with vmport="0"; after
+-- FixFrontSensorPort with FS_PORT), reduced by FragmentShape: the root and fs01's declaration as
+-- its only child, the attributes in the template's order.
+local FS_SHAPE = '<hostvm_fragment><subvm_info vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm" vmaddr="" vmport="%s"/></hostvm_fragment>'
+
+-- A fragment's text reduced to compare it with FS_SHAPE: comments taken out, white space
+-- normalised (none between tags, one between attributes, none around "=" or before "/>"), a
+-- UTF-8 byte order mark dropped. Everything else stays, so CDATA, nested or repeated elements,
+-- other or repeated attributes, single quotes or an XML declaration make it differ. Returns nil
+-- and the reason for a comment that is not closed.
+local function FragmentShape(text)
+    local parts, pos = {}, 1
+    while true do
+        local first = text:find("<!--", pos, true)
+        if first == nil then
+            table.insert(parts, text:sub(pos))
+            break
+        end
+        local close = text:find("-->", first + 4, true)
+        if close == nil then return nil, "it has an unterminated comment" end
+        table.insert(parts, text:sub(pos, first - 1))
+        table.insert(parts, " ")
+        pos = close + 3
+    end
+    local shape = table.concat(parts):gsub("^\239\187\191", "")
+    shape = shape:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""):gsub("> <", "><")
+    shape = shape:gsub(" ?= ?", "="):gsub(" ?/>", "/>")
+    return shape
+end
+
+-- The text of 020-frontsensor.xml with fs01's vmport="0" changed to FS_PORT and a comment saying
+-- so put before the element, when the fragment is exactly what FrontAPCSetup wrote (FS_SHAPE with
+-- "0": nothing but comments and white space differ). Any other fragment is the site's, or not one
+-- this setup can be sure of, and is left as it is: returns nil and the reason.
+function FrontSensorPortFixed(text)
+    local shape, problem = FragmentShape(text)
+    if shape == nil then return nil, problem end
+    if shape == FS_SHAPE:format(FS_PORT) then return nil, FS_INSTANCE .. " already has vmport=\"" .. FS_PORT .. "\"" end
+    if shape ~= FS_SHAPE:format("0") then
+        return nil, "it is not the fragment FrontAPCSetup wrote (only " .. FS_INSTANCE
+                    .. ", as FrontSensor, with vmport=\"0\"), so its vmport is the site's"
+    end
+    -- That shape has one <subvm_info outside the comments, with one vmport="0".
+    local element, pos = nil, 1
+    while element == nil do
+        local comment = text:find("<!--", pos, true)
+        local found = text:find("<subvm_info", pos, true)
+        if comment and comment < found then
+            pos = text:find("-->", comment + 4, true) + 3
+        else
+            element = found
+        end
+    end
+    local close = text:find("/>", element, true)
+    local first, last = text:sub(element, close):find('vmport%s*=%s*"0"')
+    local zero = element + last - 2
+    local lineStart = element
+    while lineStart > 1 and text:sub(lineStart - 1, lineStart - 1):match("[ \t]") do lineStart = lineStart - 1 end
+    local indent = text:sub(lineStart, element - 1)
+    if lineStart > 1 and text:sub(lineStart - 1, lineStart - 1):match("[\r\n]") == nil then indent = "" end
+    local newline = text:find("\r\n", 1, true) and "\r\n" or "\n"
+    local note = "<!-- FrontAPCSetup changed vmport from \"0\" (KeelHost's automatic range, beside the "
+                 .. "HostVM instances' 225xx) to " .. FS_PORT .. ", fs01's fixed port in FrontAPC's range 7840-7849. -->"
+    local fixed = text:sub(1, element - 1) .. note .. newline .. indent .. text:sub(element, zero - 1)
+                  .. FS_PORT .. text:sub(zero + 1)
+    if FragmentShape(fixed) ~= FS_SHAPE:format(FS_PORT) then
+        return nil, "the change would not give the fragment FrontAPCSetup writes now"
+    end
+    return fixed
+end
+
+-- An existing 020-frontsensor.xml is the site's, but the vmport="0" an earlier FrontAPCSetup wrote
+-- for fs01 is this setup's default, not a choice: when the fragment is still exactly what it
+-- wrote (FrontSensorPortFixed) and KeelHost's own reader agrees that it declares fs01 alone, as
+-- FrontSensor, the value becomes FS_PORT. Any other fragment stays as it is, logged with the
+-- reason. The fragment is rewritten whole (FileWriteText: a flushed temporary file renamed over
+-- it), so an interrupted run leaves the old or the new fragment, never half of one, and the next
+-- run finishes the change (or finds FS_PORT and leaves it). Never fails setup: a fragment it
+-- cannot read or write is logged and fs01 keeps its automatic port until setup runs again.
+local function FixFrontSensorPort()
+    local fragment = Join(_dirHost, FS_FRAGMENT)
+    local text, readError = installx.FileReadText(fragment)
+    if text == nil then
+        installx.LogPrint("fs01 port: cannot read " .. fragment .. " (Win32 error " .. tostring(readError)
+                          .. "), its vmport is left as it is")
+        return
+    end
+    local fixed, why = FrontSensorPortFixed(text)
+    if fixed ~= nil then
+        local subvms = installx.HostVMSubvmTypes(fragment, true)
+        if subvms == nil or #subvms ~= 1 or not DeclaresSubvm(subvms, FS_INSTANCE, "FrontSensor") then
+            fixed, why = nil, "KeelHost's reader does not find " .. FS_INSTANCE .. " alone in it"
+        end
+    end
+    if fixed == nil then
+        installx.LogPrint("fs01 port: " .. fragment .. " kept, " .. why)
+        return
+    end
+    local ok, writeError = installx.FileWriteText(fragment, fixed)
+    if ok then
+        installx.LogPrint("fs01 port: changed vmport=\"0\" (automatic) to vmport=\"" .. FS_PORT .. "\" in " .. fragment)
+    else
+        installx.LogPrint("fs01 port: could not rewrite " .. fragment .. " (Win32 error " .. tostring(writeError)
+                          .. "), fs01 keeps vmport=\"0\"; running setup again retries")
+    end
+end
+
 -- The instance fs01: keelhost.d\020-frontsensor.xml from its template, on the first install
--- (PlanFragment, CreateFragment).
+-- (PlanFragment, CreateFragment); an existing one gets fs01's fixed port (FixFrontSensorPort).
 function InstallFrontSensorFragment()
     if not MigrateLegacyFragments() then
         return false
     end
     local plan = PlanFragment(FS_FRAGMENT, FS_FRAGMENT_TEMPLATE, "FrontSensor",
                               _strResource.FRAGMENT_FAILED, _strResource.FRAGMENT_CONFLICT)
+    if plan == "exists" then FixFrontSensorPort() end
     if plan ~= "create" then return plan ~= false end
     return CreateFragment(FS_FRAGMENT, FS_FRAGMENT_TEMPLATE, "FrontSensor", _strResource.FRAGMENT_FAILED)
 end
@@ -2722,6 +2834,9 @@ function PostSetup()
         -- up, which the installer reports, and a silent install exits with an error, rather than
         -- claim a working install.
         if not ServiceStaysRunning(_serviceName) then
+            installx.LogPrint("Service " .. _serviceName .. " did not stay running; FrontAPC uses TCP ports "
+                              .. "7840-7845 (control 7840, events 7841, kbase01 7842-7844, fs01 " .. FS_PORT
+                              .. "), check whether another program holds one of them")
             ErrorHint(string.format(_strResource.SERVICE_NOT_STARTED, _serviceName,
                                     tostring(installx.ServiceState(_serviceName)), Join(_dirHost, "log")))
             return false

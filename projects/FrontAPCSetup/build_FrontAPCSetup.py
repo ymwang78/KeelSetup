@@ -607,6 +607,57 @@ def collect_keelbase_files(args, guarded_files=None):
     return files
 
 
+# FrontAPC's TCP ports (README "端口"), inside 7840-7849 and apart from HostVM/TaijiMPC6 (22500/22501
+# and the instances' automatic range beside them), KeelBaseSetup (7820-7829) and KeelDeck/KeelCon
+# (7830/7831). Install.lua's messages name the same ports.
+PORT_PLAN = {
+    "control": 7840,        # keelhost.xml hostvm_info vmport (zmis; KeelDeck's DefaultLinkPort)
+    "events": 7841,         # keelhost.xml hostvm_info stormport
+    "kbase01 REST": 7842,   # kbase_server.json rest_port
+    "kbase01 data": 7843,   # kbase_server.json data_port
+    "kbase01 RPC": 7844,    # 030-kbase.xml vmport
+    "fs01 RPC": 7845,       # 020-frontsensor.xml vmport
+}
+
+
+def port_plan(host_config, fs_fragment=FRAGMENT_TEMPLATE, kb_fragment=KB_FRAGMENT_TEMPLATE,
+              kb_ports=KB_PORTS_TEMPLATE):
+    """The ports the seeds this build ships give FrontAPC, by PORT_PLAN's names (None where a seed
+    does not say, or not as a number)."""
+    def number(value):
+        return int(value) if isinstance(value, str) and value.isdigit() else (
+            value if isinstance(value, int) and not isinstance(value, bool) else None)
+
+    def subvm_port(path, name):
+        # As KeelHost reads a fragment: the root <hostvm_fragment> and its direct <subvm_info>
+        # children only (a nested or CDATA sample declares nothing).
+        root = ElementTree.parse(path).getroot()
+        if root.tag != "hostvm_fragment":
+            return None
+        ports = [e.get("vmport") for e in root.findall("subvm_info") if e.get("vmname") == name]
+        return number(ports[0]) if len(ports) == 1 else None
+
+    host_root = ElementTree.parse(host_config).getroot()
+    info = host_root.find("hostvm_info") if host_root.tag == "hostvm_server" else None
+    kb = json.loads(Path(kb_ports).read_text(encoding="utf-8-sig"))
+    return {
+        "control": number(info.get("vmport")) if info is not None else None,
+        "events": number(info.get("stormport")) if info is not None else None,
+        "kbase01 REST": number(kb.get("rest_port")),
+        "kbase01 data": number(kb.get("data_port")),
+        "kbase01 RPC": subvm_port(kb_fragment, KB_INSTANCE_NAME),
+        "fs01 RPC": subvm_port(fs_fragment, INSTANCE_NAME),
+    }
+
+
+def check_port_plan(plan):
+    """The shipped seeds must give FrontAPC exactly PORT_PLAN: Install.lua, the README and the
+    installer's messages promise those ports (fs01 on 7845, not KeelHost's automatic range)."""
+    wrong = [f"{name}: {plan.get(name)} (expected {port})" for name, port in PORT_PLAN.items() if plan.get(name) != port]
+    if wrong:
+        raise SystemExit("The shipped configuration seeds do not give FrontAPC its ports:\n  " + "\n  ".join(wrong))
+
+
 def collect_components(args, modeler_files, guarded_files=None):
     """The archives and what goes into each, with the paths they get under the install path
     (default C:\\FrontAPC): Host\\ is FrontAPC's own KeelHost with the FrontSensor and KeelBase modules,
@@ -1143,6 +1194,8 @@ def write_build_manifest(target, version, args, archive_hashes, installer_path, 
         "archives": archive_hashes,
         "installer": {"name": Path(target).name, "sha256": hashlib.sha256(Path(installer_path).read_bytes()).hexdigest()},
         "binaries_with_build_paths": foreign_pdb_paths,
+        # The TCP ports the shipped seeds give FrontAPC (checked against PORT_PLAN before staging).
+        "ports": port_plan(args.host_config),
     }
     if protected:
         # What the Guard tools were built from (the root key itself is never recorded).
@@ -1514,6 +1567,7 @@ def main(argv=None):
                 check_package_definitions(components)
                 check_sources(components)
                 check_server_modules(components)
+                check_port_plan(port_plan(args.host_config))
                 stage(components, STAGE_ROOT)
 
             print("\n== 3. Check")

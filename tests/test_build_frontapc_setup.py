@@ -481,5 +481,59 @@ class RedactionTest(unittest.TestCase):
         self.assert_clean(stderr.getvalue())
 
 
+class PortPlanTest(unittest.TestCase):
+    """The shipped seeds give FrontAPC 7840-7845, fs01 on 7845 (not KeelHost's automatic range)."""
+
+    def test_shipped_seeds_follow_the_plan(self):
+        plan = builder.port_plan(builder.HOST_CONFIG_SEED)
+        self.assertEqual(plan, builder.PORT_PLAN)
+        self.assertEqual(plan["fs01 RPC"], 7845)
+        builder.check_port_plan(plan)
+
+    def test_fs01_on_the_automatic_range_fails_the_build(self):
+        with tempfile.TemporaryDirectory() as work:
+            fragment = Path(work) / "020-frontsensor.xml.template"
+            text = builder.FRAGMENT_TEMPLATE.read_text(encoding="utf-8")
+            fragment.write_text(text.replace('vmport="7845" />', 'vmport="0" />'), encoding="utf-8")
+            plan = builder.port_plan(builder.HOST_CONFIG_SEED, fs_fragment=fragment)
+            self.assertEqual(plan["fs01 RPC"], 0)
+            with self.assertRaises(SystemExit) as raised:
+                builder.check_port_plan(plan)
+            self.assertIn("fs01 RPC: 0 (expected 7845)", str(raised.exception))
+
+    def test_missing_or_repeated_instance_reads_as_none(self):
+        with tempfile.TemporaryDirectory() as work:
+            fragment = Path(work) / "f.xml"
+            fragment.write_text('<hostvm_fragment><subvm_info vmname="fs01" vmport="7845"/>'
+                                '<subvm_info vmname="fs01" vmport="7845"/></hostvm_fragment>', encoding="utf-8")
+            self.assertIsNone(builder.port_plan(builder.HOST_CONFIG_SEED, fs_fragment=fragment)["fs01 RPC"])
+            fragment.write_text('<hostvm_fragment><subvm_info vmname="fs02" vmport="7845"/></hostvm_fragment>',
+                                encoding="utf-8")
+            self.assertIsNone(builder.port_plan(builder.HOST_CONFIG_SEED, fs_fragment=fragment)["fs01 RPC"])
+
+    def test_only_the_roots_direct_children_count(self):
+        # Review round 1: a nested or CDATA sample is not a declaration, and another root is not a fragment.
+        with tempfile.TemporaryDirectory() as work:
+            fragment = Path(work) / "f.xml"
+            cases = {
+                '<hostvm_fragment><disabled><subvm_info vmname="fs01" vmport="7845"/></disabled></hostvm_fragment>': None,
+                '<hostvm_fragment><![CDATA[<subvm_info vmname="fs01" vmport="7845"/>]]></hostvm_fragment>': None,
+                '<hostvm_server><subvm_info vmname="fs01" vmport="7845"/></hostvm_server>': None,
+                '<hostvm_fragment><disabled><subvm_info vmname="fs01" vmport="0"/></disabled>'
+                '<subvm_info vmname="fs01" vmport="7845"/></hostvm_fragment>': 7845,
+            }
+            for text, expected in cases.items():
+                fragment.write_text(text, encoding="utf-8")
+                self.assertEqual(builder.port_plan(builder.HOST_CONFIG_SEED, fs_fragment=fragment)["fs01 RPC"], expected, text)
+
+    def test_host_config_with_another_root_reads_as_none(self):
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work) / "keelhost.xml"
+            config.write_text('<other><hostvm_info vmport="7840" stormport="7841"/></other>', encoding="utf-8")
+            plan = builder.port_plan(config)
+            self.assertIsNone(plan["control"])
+            self.assertIsNone(plan["events"])
+
+
 if __name__ == "__main__":
     unittest.main()
