@@ -87,6 +87,7 @@ local _strResourceCN = {
 	NOTHING_SELECTED = "请至少选择一个组件",
 	UNKNOWN_COMPONENT = "未知组件: ",
 	UNAVAILABLE_COMPONENT = "本安装包无法安装的组件: ",
+	UNREADABLE_COMPONENT = "安装包已损坏，请重新下载。读不出的组件: ",
 	OPCSIM_REMOVED = "TaijiSim.OPCSim 已移除，请改用 PySim (TaijiSim.PYSim)",
 	HINT_ADDED = "已同时选择 %s（%s 需要）",
 	HINT_REMOVED = "已同时取消 %s（它需要 %s）",
@@ -157,6 +158,7 @@ local _strResourceEN = {
 	NOTHING_SELECTED = "Select at least one component",
 	UNKNOWN_COMPONENT = "Unknown component: ",
 	UNAVAILABLE_COMPONENT = "Components this installer cannot install: ",
+	UNREADABLE_COMPONENT = "This installer is damaged, download it again. Components that cannot be read: ",
 	OPCSIM_REMOVED = "TaijiSim.OPCSim has been removed; please use PySim (TaijiSim.PYSim) instead",
 	HINT_ADDED = "Also selected %s (needed by %s)",
 	HINT_REMOVED = "Also deselected %s (it needs %s)",
@@ -391,8 +393,8 @@ local _items = {}      -- "Group.Item" -> item
 local _selected = {}   -- "Group.Item" -> true when it is to be installed in this run
 local _installed = {}  -- "Group.Item" -> true when its marker exists under the install path
 local _hint = nil      -- what the last click selected or deselected besides the clicked item
-local _argError = nil  -- what is wrong with /path and /components; StartSetup refuses while it is set
-local _argProblems = {}  -- its parts, {text = message, path = true for the /path one}
+local _argError = nil  -- what is wrong with /path, /components or the installer itself; StartSetup refuses while it is set
+local _argProblems = {}  -- its parts, {text = message, path = true for the /path one, broken = true: cannot be cleared}
 
 local function SetArgError()
     local texts = {}
@@ -447,6 +449,7 @@ end
 -- everything for a fresh install, the installed components for an upgrade.
 function LoadComponents()
     _order, _items, _selected, _installed, _hint = {}, {}, {}, {}, nil
+    local unreadable = {}
     for _, group in ipairs(COMPONENTS) do
         group.control = "grp_" .. group.id
         for _, item in ipairs(group.items) do
@@ -454,12 +457,19 @@ function LoadComponents()
             item.key = group.id .. "." .. item.id
             item.control = "item_" .. group.id .. "_" .. item.id
             item.info, item.why = installx.PackageInfo(item.res)
-            if item.info == nil then
+            if item.why == "unreadable" then
+                table.insert(unreadable, item.key)
+                installx.LogPrint("Component " .. item.key .. " cannot be read (resource " .. item.res .. ")")
+            elseif item.info == nil then
                 installx.LogPrint("Component " .. item.key .. " not in this installer (resource " .. item.res .. ")")
             end
             table.insert(_order, item)
             _items[item.key] = item
         end
+    end
+    if #unreadable > 0 then
+        table.insert(_argProblems,
+            {text = _strResource.UNREADABLE_COMPONENT .. table.concat(unreadable, ", "), broken = true})
     end
     RefreshInstalledComponents()
     local upgrade = false
@@ -954,9 +964,13 @@ function OnSelChanged(btnName, isSelected)
     -- The option has already flipped itself; the page is redrawn from the selection either way.
     -- Once the user picks components, a bad /components argument no longer matters (a bad /path
     -- was already replaced by the recorded or default root, shown on the page).
+    -- A damaged installer is not a matter of selection: that problem stays.
     if _argError then
-        _argError, _argProblems = nil, {}
-        installx.DuiVisible("errortiplab", false)
+        for i = #_argProblems, 1, -1 do
+            if not _argProblems[i].broken then table.remove(_argProblems, i) end
+        end
+        SetArgError()
+        if _argError then ErrorHint(_argError) else installx.DuiVisible("errortiplab", false) end
     end
     local notes = NewNotes()
     if groupId then

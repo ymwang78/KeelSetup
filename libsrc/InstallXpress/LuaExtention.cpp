@@ -1783,9 +1783,12 @@ static int l_PackageInfo(lua_State* L)
     unsigned entries = 0;
     CUnZip7z unzip;
     if (resource == nullptr || !unzip.get_package_info(resource, size, entries)) {
-        bool missing = frame != nullptr
-            && ::FindResource(_pPaintManager->GetResourceDll(), MAKEINTRESOURCE(resourceID), _T("INSTALLSOFT")) == NULL
-            && ::GetLastError() >= ERROR_RESOURCE_DATA_NOT_FOUND && ::GetLastError() <= ERROR_RESOURCE_LANG_NOT_FOUND;
+        bool missing = false;
+        if (frame != nullptr
+            && ::FindResource(_pPaintManager->GetResourceDll(), MAKEINTRESOURCE(resourceID), _T("INSTALLSOFT")) == NULL) {
+            const DWORD error = ::GetLastError();
+            missing = error >= ERROR_RESOURCE_DATA_NOT_FOUND && error <= ERROR_RESOURCE_LANG_NOT_FOUND;
+        }
         lua_pushnil(L);
         lua_pushstring(L, missing ? "missing" : "unreadable");
         return 2;
