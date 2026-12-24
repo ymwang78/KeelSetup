@@ -91,6 +91,27 @@ TEST_F(HostVMConfigTest, ReadsPyVmPathsAndIgnoresCommentsAndNonPy) {
     ASSERT_TRUE(readHostVMPyVmPaths(path.wstring(), L"hostvm_fragment", paths));
     ASSERT_EQ(paths, (std::vector<std::wstring>{L"start_tjmpc5.py", L"scripts/start_hostpy.py"}));
 }
+TEST_F(HostVMConfigTest, ReadsSubvmTypesInOrderAndIgnoresComments) {
+    std::ofstream file(path, std::ios::binary);
+    file << "<hostvm_fragment>"
+         << "<!-- <subvm_info vmtype='KeelBase' vmname='old'/> -->"
+         << "<subvm_info vmtype='KeelBase' vmname='kbase01' vmpath='kbase'/>"
+         << "<subvm_info vmname='notype'/>"
+         << "<subvm_info vmtype='py' vmname='kbase02'/>"
+         << "</hostvm_fragment>";
+    file.close();
+    std::vector<std::pair<std::wstring, std::wstring>> subvms;
+    ASSERT_TRUE(readHostVMSubvmTypes(path.wstring(), L"hostvm_fragment", subvms));
+    using Pair = std::pair<std::wstring, std::wstring>;
+    ASSERT_EQ(subvms, (std::vector<Pair>{{L"kbase01", L"KeelBase"}, {L"notype", L""}, {L"kbase02", L"py"}}));
+    // The wrong root, a subvm_info without vmname and a missing file fail the read.
+    EXPECT_FALSE(readHostVMSubvmTypes(path.wstring(), L"hostvm_server", subvms));
+    std::ofstream bad(path, std::ios::binary);
+    bad << "<hostvm_fragment><subvm_info vmtype='KeelBase'/></hostvm_fragment>";
+    bad.close();
+    EXPECT_FALSE(readHostVMSubvmTypes(path.wstring(), L"hostvm_fragment", subvms));
+    EXPECT_FALSE(readHostVMSubvmTypes(path.wstring() + L".missing", L"hostvm_fragment", subvms));
+}
 TEST_F(HostVMConfigTest, ReadsElementAttributeOnLogCollector) {
     std::ofstream file(path, std::ios::binary);
     file << "<hostvm_server><hostvm_info projects_dir='../P'/>"

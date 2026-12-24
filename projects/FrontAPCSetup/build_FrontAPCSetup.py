@@ -1,27 +1,42 @@
 #!/usr/bin/env python3
 """Build the FrontAPC Windows installer, FrontAPCSetup_<version>.exe.
 
-FrontAPC is the FrontSensor soft-sensor product: its own KeelHost service with the FrontSensor module,
-KeelDeck with SoftSensorPlugin only, and the offline modeler FrontSensor.exe. The layout and the
-checks follow projects/KeelBaseSetup/build_KeelBaseSetup.py (see README.md for the inputs).
+FrontAPC is the FrontSensor soft-sensor product: its own KeelHost service with the FrontSensor module
+and FrontAPC's own KeelBase historian (the KeelBase module, instance kbase01), KeelDeck with
+SoftSensorPlugin and KeelBasePlugin only, and the offline modeler FrontSensor.exe. The layout and the
+checks follow projects/KeelBaseSetup/build_KeelBaseSetup.py, whose protected KeelBase packaging this
+script reuses (see README.md for the inputs).
 
 Run with Python 3.13 on the build machine, after these have been built (x64 Release):
   - KeelHost (hosts/KeelHost/KeelHost.sln) and the FrontSensor module, kh_frontsensor.dll and
     frontsensor_scripthost.exe (modules/FrontSensor/backend/libsoftsensor_module.vcxproj), plus
     frontsensorctrl.exe and frontsensor_paracmp.exe;
-  - the KeelDeck client with SoftSensorPlugin, keeldeck_core.dll built without the KeelCon sign-in
+  - the KeelBase module (kh_keelbase.dll, module.xml, kbase_client.dll; KeelHost.sln builds it into
+    <host-dir>/modules/KeelBase);
+  - the KeelDeck client with SoftSensorPlugin and KeelBasePlugin, keeldeck_core.dll built without the KeelCon sign-in
     (/p:KeelDeckEnableKeelConSignIn=false), deployed by apps/KeelDeck/tools/package_windows.ps1
     with dist/branding-frontapc.ini;
   - the offline modeler FrontSensor.exe (cmake -S modules/FrontSensor/modeler).
 
-    python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --deck-dir <...> --modeler-exe <...>
+    python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --deck-dir <...> --modeler-exe <...> \
+        --guard-root-der <the authorized KeelBase root key>   (or KEELBASE_BUILD_ROOT_DER; a release)
+        --development-no-guard                                (a local test build, FrontAPCSetup_<v>-dev.exe)
+
+The release carries the protected KeelBase engine: the plain kh_keelbase.dll is encrypted into
+Host/modules/KeelBase/guarded/release/ by the KeelBase Guard tools, with the same steps and checks as
+KeelBaseSetup (protect_keelbase() there). The root key is only read: by the KeelBase packer, and by
+this script, which compares the files it packs with it (same file or same bytes, so a copy of it is
+never packed); it is never copied, logged or packed. A protected build names the key's path in no
+message at all: see "Error output" above parse_args() for how (run() is the entry point).
 
 Steps:
   1. MSBuild the uninstaller (UnInstall.exe goes into the required Common.7z).
   2. Stage every component archive under bin/stage/<archive>/, with the paths it gets under the
      install path (see collect_components()); the modeler is deployed there with windeployqt.
   3. Check the staged binaries and their imports, verify module.xml, check that the server carries
-     the FrontSensor module only, and use `KeelHost.exe module check` to load it and resolve fs01.
+     the FrontSensor and KeelBase modules only, and use `KeelHost.exe module check` to load them and
+     resolve fs01 and kbase01; a protected build also checks that the guarded worker refuses to start
+     without a license.
   4. Pack each component into Install/res/<archive>.7z and check the archive's members.
   5. Write the version (and the bundled vc_redist's) into Install.lua and the .rc files, MSBuild the
      installer, put the sources back, verify a unique temporary copy, and move it to
@@ -64,12 +79,19 @@ INSTALL_RC = INSTALL_DIR / "Install.rc"
 UNINSTALL_RC = UNINSTALL_DIR / "UnInstall.rc"
 RESOURCE_H = INSTALL_DIR / "resource.h"
 FRAGMENT_TEMPLATE = SETUP_ROOT / "dist" / "020-frontsensor.xml.template"
+KB_FRAGMENT_TEMPLATE = SETUP_ROOT / "dist" / "030-kbase.xml.template"
+KB_PORTS_TEMPLATE = SETUP_ROOT / "dist" / "kbase_server.json.template"
+KEELBASE_BUILD = SETUP_ROOT.parent / "KeelBaseSetup" / "build_KeelBaseSetup.py"
 HOST_CONFIG_SEED = SETUP_ROOT / "dist" / "keelhost.xml"
 DECK_BRANDING = SETUP_ROOT / "dist" / "branding-frontapc.ini"
-# The one KeelDeck plugin FrontAPC ships and loads (branding-frontapc.ini [Plugins] Enabled).
-DECK_PLUGINS = ("SoftSensorPlugin.dll",)
+# The KeelDeck plugins FrontAPC ships and loads (branding-frontapc.ini [Plugins] Enabled).
+DECK_PLUGINS = ("SoftSensorPlugin.dll", "KeelBasePlugin.dll")
 MODULE_NAME = "FrontSensor"
 INSTANCE_NAME = "fs01"
+KB_MODULE_NAME = "KeelBase"
+KB_INSTANCE_NAME = "kbase01"
+# The protected KeelBase worker's directory (build_KeelBaseSetup.GUARD_PREFIX).
+GUARD_PREFIX = "Host/modules/KeelBase/guarded/release/"
 
 SEVEN_ZIP_ARGS = ["-t7z", "-mx=5", "-m0=LZMA2", "-md=16m", "-mfb=32", "-ms=64m", "-mmt=on"]
 
@@ -420,8 +442,11 @@ def is_valid_version(version):
 def resolve_version(explicit_version, install_lua=INSTALL_LUA):
     version = explicit_version if explicit_version is not None else current_version(install_lua)
     if not is_valid_version(version):
+        # The value is shown only when it is made of digits and dots: a mistyped argument could be
+        # anything, the key's path among them.
+        shown = f" {version!r}" if re.fullmatch(r"[0-9.]{1,40}", version or "") else ""
         raise SystemExit(
-            f"Invalid version {version!r} (expected a.b.c.d with each field 0..65535)"
+            f"Invalid version{shown} (expected a.b.c.d with each field 0..65535)"
         )
     return version
 
@@ -458,6 +483,24 @@ def collect_python_files(python_dir):
     return files
 
 
+# What Deck/license/ may hold: third-party notices and license texts (package_windows.ps1 collects
+# them), and the LGPL source offer for Qwt (sources/<name>.zip with its .sha256). Anything else there
+# (a certificate, a key, a license file of ours) fails the build instead of being packed.
+DECK_LICENSE_SUFFIXES = {".txt", ".md", ".html", ".json"}
+DECK_LICENSE_SOURCE_SUFFIXES = {".zip", ".sha256"}
+
+# Files that are keys, certificates or licenses: never packed, wherever they come from.
+SENSITIVE_SUFFIXES = {".key", ".der", ".pem", ".pfx", ".p12", ".dek", ".dongle", ".lic", ".kbas", ".crt", ".cer"}
+
+
+def deck_license_file_allowed(relative):
+    """relative: the path under the deck directory, license/... ."""
+    suffix = relative.suffix.lower()
+    if suffix in DECK_LICENSE_SUFFIXES:
+        return True
+    return len(relative.parts) == 3 and relative.parts[1] == "sources" and suffix in DECK_LICENSE_SOURCE_SUFFIXES
+
+
 # The directories of a package_windows.ps1 deployment: Qt plugin folders, translations, licenses and
 # KeelDeck's plugins. Anything else in --deck-dir (a stray build tree, a second plugin folder) fails
 # the build instead of being packed.
@@ -466,8 +509,10 @@ DECK_SUBDIRS = {"plugins", "platforms", "styles", "imageformats", "iconengines",
 
 
 def collect_deck_files(deck_dir):
-    """Stage the KeelDeck deployment prepared by tools/package_windows.ps1, with SoftSensorPlugin only."""
+    """Stage the KeelDeck deployment prepared by tools/package_windows.ps1, with SoftSensorPlugin and
+    KeelBasePlugin only."""
     required = ("KeelDeck.exe", "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf",
+                "kbase_client.dll",  # KeelBasePlugin's data-plane client, beside KeelDeck.exe
                 "platforms/qwindows.dll", "license/README.md",
                 *(f"plugins/{name}" for name in DECK_PLUGINS))
     files = {f"Deck/{member}": deck_dir / member for member in required}
@@ -481,6 +526,9 @@ def collect_deck_files(deck_dir):
             raise SystemExit(f"{deck_dir}: unexpected {relative.as_posix()} (not part of a package_windows.ps1 deployment)")
         if len(relative.parts) == 2 and relative.parts[0] == "plugins" and path.name not in DECK_PLUGINS:
             raise SystemExit(f"{deck_dir}: unexpected KeelDeck plugin {path.name} (FrontAPC ships {', '.join(DECK_PLUGINS)} only)")
+        if relative.parts[0] == "license" and not deck_license_file_allowed(relative):
+            raise SystemExit(f"{deck_dir}: {relative.as_posix()} is not a third-party notice "
+                             f"({', '.join(sorted(DECK_LICENSE_SUFFIXES))}, or sources/*.zip with its .sha256)")
         if relative.parts[0] == "license" or path.suffix.lower() in (".dll", ".qm"):
             files[f"Deck/{relative.as_posix()}"] = path
     # Ours, not the one package_windows.ps1 copied: the setup owns the product's branding.
@@ -540,9 +588,28 @@ def check_openssl(host_dir):
         raise SystemExit(f"{host_dir}: {OPENSSL_DLLS} have different versions {sorted(versions)}")
 
 
-def collect_components(args, modeler_files):
+def collect_keelbase_files(args, guarded_files=None):
+    """FrontAPC's own KeelBase in the server archive: the module (the plain engine of a development
+    build, or the activation module plus the guarded payload of a release), kbase_client.dll, which
+    FrontSensor loads from this module directory for kbase://, and the templates Install.lua turns
+    into the instance kbase01 (keelhost.d/030-kbase.xml) and its database ports."""
+    module_dir = args.keelbase_module_dir
+    files = {
+        f"Host/modules/{KB_MODULE_NAME}/kbase_client.dll": module_dir / "kbase_client.dll",
+        "Host/keelhost.d/030-kbase.xml.template": KB_FRAGMENT_TEMPLATE,
+        "Host/kbase_server.json.template": KB_PORTS_TEMPLATE,
+    }
+    if guarded_files is None:
+        files.update({f"Host/modules/{KB_MODULE_NAME}/{name}": module_dir / name
+                      for name in ("kh_keelbase.dll", "module.xml")})
+    else:
+        files.update(guarded_files)
+    return files
+
+
+def collect_components(args, modeler_files, guarded_files=None):
     """The archives and what goes into each, with the paths they get under the install path
-    (default C:\\FrontAPC): Host\\ is FrontAPC's own KeelHost with the FrontSensor module,
+    (default C:\\FrontAPC): Host\\ is FrontAPC's own KeelHost with the FrontSensor and KeelBase modules,
     Deck\\ the client, Modeler\\ the offline modeler, Tools\\ the command-line tools, Redist\\ the
     runtime installers, Uninstall\\ the uninstaller."""
     host_dir, module_dir, fs_bin = args.host_dir, args.module_dir, args.fs_bin
@@ -563,6 +630,7 @@ def collect_components(args, modeler_files):
     # beside the module (the KeelHostModuleFiles of libsoftsensor_module.vcxproj puts it there).
     server.update({f"Host/modules/{MODULE_NAME}/{name}": module_dir / name
                    for name in ("kh_frontsensor.dll", "module.xml", "frontsensor_scripthost.exe")})
+    server.update(collect_keelbase_files(args, guarded_files))
     tools = {f"Tools/{name}": fs_bin / name for name in TOOL_EXES}
     tools.update({f"Tools/{name}": host_dir / name for name in TOOL_RUNTIME})
     components = [
@@ -582,19 +650,22 @@ def collect_components(args, modeler_files):
 
 
 def check_server_modules(components):
-    """FrontAPC's KeelHost carries the FrontSensor module only (and the script host's Python)."""
+    """FrontAPC's KeelHost carries the FrontSensor and KeelBase modules only (and the script host's Python)."""
     for component in components:
         for member in component.files:
             parts = PureWindowsPath(member).parts
             if len(parts) > 3 and parts[0] == "Host" and parts[1] == "modules" \
-                    and parts[2] not in (MODULE_NAME, "WinPy313"):
-                raise SystemExit(f"{component.archive}: {member} is not part of FrontAPC (modules: {MODULE_NAME} only)")
+                    and parts[2] not in (MODULE_NAME, KB_MODULE_NAME, "WinPy313"):
+                raise SystemExit(f"{component.archive}: {member} is not part of FrontAPC (modules: {MODULE_NAME} and {KB_MODULE_NAME} only)")
 
 
-def check_imports(components, stage_root=STAGE_ROOT):
+def check_imports(components, stage_root=STAGE_ROOT, kb=None, guard_crt_dlls=frozenset()):
     """Every DLL a staged binary imports must be found where Windows will look at run time: the
     binary's own directory, Host/ (the KeelHost process loads the module and starts the script host),
-    Windows, or the VC++ runtime that Common.7z installs."""
+    Windows, or the VC++ runtime that Common.7z installs. The protected KeelBase worker's binaries
+    (GUARD_PREFIX) are checked as KeelBaseSetup checks them: against their own directory, the CRT
+    DLLs bundled there and the Windows system DLLs only, never Host/; its encrypted engine was
+    checked in plain text before it was packed."""
     stage_root = Path(stage_root)
     system_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     host_dir = stage_root / Path(SERVER_ARCHIVE_NAME).stem / "Host"
@@ -604,6 +675,14 @@ def check_imports(components, stage_root=STAGE_ROOT):
         for member in component.files:
             path = root / PureWindowsPath(member)
             if path.suffix.lower() not in (".exe", ".dll", ".pyd"):
+                continue
+            if kb is not None and member.lower().startswith(GUARD_PREFIX.lower()):
+                if member == GUARD_PREFIX + kb.GUARD_ENGINE:
+                    continue
+                guard_dir = root / PureWindowsPath(GUARD_PREFIX)
+                for name in pe_imports(path):
+                    if not kb.guard_import_is_available(name, [path.parent, guard_dir], guard_crt_dlls):
+                        problems.append(f"{member} imports {name}, which the protected KeelBase payload does not carry")
                 continue
             search = [path.parent]
             top = PureWindowsPath(member).parts[0]
@@ -624,37 +703,305 @@ def check_imports(components, stage_root=STAGE_ROOT):
     print("Import check passed")
 
 
-def check_module_loads(stage_root=STAGE_ROOT):
-    """Load the packaged module and resolve fs01 without starting the service."""
+@contextmanager
+def module_check_dir(stage_root=STAGE_ROOT, verify_dir=None):
+    """Where the module check runs: stage_root/_check (the stage is this build's own), or, with
+    verify_dir, a directory of this run's own made inside it (frontapc-check-*), so that nothing
+    already in verify_dir is touched, whoever put it there (another build, KeelBaseSetup's _check).
+    Only that directory is removed afterwards."""
+    if verify_dir is None:
+        check_root = Path(stage_root) / "_check"
+        if check_root.exists():
+            shutil.rmtree(check_root)
+        try:
+            yield check_root
+        finally:
+            if check_root.exists():
+                shutil.rmtree(check_root)
+        return
+    own = Path(tempfile.mkdtemp(prefix="frontapc-check-", dir=verify_dir))
+    try:
+        yield own / "_check"
+    finally:
+        shutil.rmtree(own, ignore_errors=True)
+
+
+def check_module_loads(stage_root=STAGE_ROOT, protected=False, verify_dir=None):
+    """Load the packaged modules and resolve fs01 and kbase01 without starting the service. The
+    guarded KeelBase worker refuses a module directory that it, or any ancestor, lets a non-trusted
+    principal write to: a protected build can run the check in verify_dir instead (see
+    projects/KeelBaseSetup/README.md, --guard-verify-dir)."""
     stage_root = Path(stage_root)
-    check_root = stage_root / "_check"
-    if check_root.exists():
-        shutil.rmtree(check_root)
+    with module_check_dir(stage_root, verify_dir if protected else None) as check_root:
+        run_module_check(stage_root, check_root, protected)
+
+
+def run_module_check(stage_root, check_root, protected):
     shutil.copytree(stage_root / Path(SERVER_ARCHIVE_NAME).stem, check_root)
     shutil.copytree(stage_root / "FrontAPCPython", check_root, dirs_exist_ok=True)
     host = check_root / "Host"
     shutil.copy2(host / "keelhost.default.xml", host / "keelhost.xml")
     shutil.copy2(host / "keelhost.d" / "020-frontsensor.xml.template", host / "keelhost.d" / "020-frontsensor.xml")
+    shutil.copy2(host / "keelhost.d" / "030-kbase.xml.template", host / "keelhost.d" / "030-kbase.xml")
     try:
+        result = subprocess.run([str(host / "KeelHost.exe"), "module", "check"], cwd=host,
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(
+            f"KeelHost.exe module check timed out after {exc.timeout}s:\n"
+            f"{format_subprocess_output(exc.stdout, exc.stderr)}"
+        ) from exc
+    print(result.stdout.strip())
+    expected = ((MODULE_NAME, INSTANCE_NAME), (KB_MODULE_NAME, KB_INSTANCE_NAME))
+    if (result.returncode != 0
+            or not all(re.search(rf"^ok\s+{module} ", result.stdout, re.M) for module, _ in expected)
+            or not all(re.search(rf"^ok\s+instance {instance} \({module}\)", result.stdout, re.M)
+                       for module, instance in expected)):
+        raise SystemExit(
+            f"KeelHost.exe module check failed (exit {result.returncode}):\n"
+            f"{format_subprocess_output(result.stdout, result.stderr)}"
+        )
+    if protected:
         try:
-            result = subprocess.run([str(host / "KeelHost.exe"), "module", "check"], cwd=host,
-                                    capture_output=True, encoding="utf-8", errors="replace", timeout=120)
+            info = subprocess.run([str(host / "KeelHost.exe"), "module", "info", KB_MODULE_NAME], cwd=host,
+                                  capture_output=True, encoding="utf-8", errors="replace", timeout=30)
         except subprocess.TimeoutExpired as exc:
+            raise SystemExit(f"KeelHost.exe module info {KB_MODULE_NAME} timed out after {exc.timeout}s") from exc
+        selector = "worker_launcher: guarded/release/keelbaseguard.exe"
+        if info.returncode != 0 or selector not in info.stdout.splitlines():
             raise SystemExit(
-                f"KeelHost.exe module check timed out after {exc.timeout}s:\n"
-                f"{format_subprocess_output(exc.stdout, exc.stderr)}"
-            ) from exc
-        print(result.stdout.strip())
-        if (result.returncode != 0
-                or not re.search(rf"^ok\s+{MODULE_NAME} ", result.stdout, re.M)
-                or not re.search(rf"^ok\s+instance {INSTANCE_NAME} \({MODULE_NAME}\)", result.stdout, re.M)):
-            raise SystemExit(
-                f"KeelHost.exe module check failed (exit {result.returncode}):\n"
-                f"{format_subprocess_output(result.stdout, result.stderr)}"
+                f"KeelHost.exe module info {KB_MODULE_NAME} did not report '{selector}' (exit {info.returncode}; "
+                f"KeelHost built without guarded worker_launcher support?):\n"
+                f"{format_subprocess_output(info.stdout, info.stderr)}"
             )
+
+
+def load_keelbase_build():
+    """projects/KeelBaseSetup/build_KeelBaseSetup.py as a module: its protected KeelBase packaging
+    (protect_keelbase and its checks) is used as is, so that FrontAPC's guarded payload is made and
+    checked the same way as KeelBaseSetup's."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_KeelBaseSetup", KEELBASE_BUILD)
+    module = importlib.util.module_from_spec(spec)
+    # No __pycache__ in the source tree: the manifest records whether the tree was clean.
+    dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
     finally:
-        if check_root.exists():
-            shutil.rmtree(check_root)
+        sys.dont_write_bytecode = dont_write
+    return module
+
+
+# A P-256 public key in hex (the release publisher's, which pack-online.cjs derives from the root key
+# and MSBuild gets on its command line): not printed either.
+PUBLIC_KEY_HEX = re.compile(r"04[0-9a-fA-F]{128}")
+
+
+def secret_redactor(*secret_paths):
+    """A function that blanks out the given paths (as written, resolved, with either slash, escaped,
+    any case) and P-256 public keys in a text."""
+    variants = set()
+    for secret in secret_paths:
+        if not secret:
+            continue
+        for form in (str(secret), str(Path(secret).resolve(strict=False))):
+            back = form.replace("/", "\\")
+            # As written, with either slash, and escaped (repr(), JSON: doubled backslashes).
+            variants.update({form, form.replace("\\", "/"), back, back.replace("\\", "\\\\")})
+    patterns = [re.compile(re.escape(v), re.I) for v in sorted(variants, key=len, reverse=True) if v]
+    def redact(text):
+        text = "" if text is None else str(text)
+        for pattern in patterns:
+            text = pattern.sub("<KeelBase root key>", text)
+        return PUBLIC_KEY_HEX.sub("<public key>", text)
+    return redact
+
+
+@contextmanager
+def redacted_child_output(redact):
+    """Runs the block with file descriptors 1 and 2 (this process's and every child's stdout and
+    stderr) going to a temporary file, then prints what was written through redact. The KeelBase
+    packing steps run MSBuild and pack-online.cjs with the root key's path and a public key on their
+    command lines; their output goes through here, so a tool that echoes one does not put it in the
+    build log."""
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = [os.dup(1), os.dup(2)]
+    with tempfile.TemporaryFile() as capture:
+        os.dup2(capture.fileno(), 1)
+        os.dup2(capture.fileno(), 2)
+        try:
+            yield
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.dup2(saved[0], 1)
+            os.dup2(saved[1], 2)
+            for fd in saved:
+                os.close(fd)
+            capture.seek(0)
+            text = capture.read().decode("utf-8", errors="replace")
+            if text:
+                sys.stdout.write(redact(text))
+                sys.stdout.flush()
+
+
+def describe_failed_step(command):
+    """A failed packing command by its step, without its arguments (they name the root key)."""
+    parts = [str(part) for part in (command if isinstance(command, (list, tuple)) else [command])]
+    tool = Path(parts[0]).name if parts else "?"
+    if tool.lower().startswith("msbuild"):
+        target = next((p.split("=", 1)[1] for p in parts if p.startswith("/p:GuardTarget=")), "?")
+        return f"MSBuild of KeelBaseGuard ({target})"
+    step = next((p for p in parts if p in ("pack-release-worker", "--print-release-public")), "packing")
+    return f"KeelBase Guard {step}"
+
+
+# Link options for the Guard tools built here: their debug record names only the PDB file, not the
+# build directory (link.exe reads extra options from the LINK environment variable).
+GUARD_LINK_OPTIONS = "/PDBALTPATH:%_PDB%"
+
+
+def protect_keelbase(kb, args, msbuild_exe, work_dir):
+    """The guarded KeelBase payload: {member: file} for Host/modules/KeelBase/ and the CRT DLL names
+    bundled into it. build_KeelBaseSetup.protect_keelbase() takes its own argument names. The root
+    key's path is kept out of the log: the steps' output goes through redacted_child_output, and a
+    failure is reported by its step and exit code only."""
+    from types import SimpleNamespace
+    kb_args = SimpleNamespace(
+        workspace=args.workspace, host_dir=args.host_dir, module_dir=args.keelbase_module_dir,
+        guard_root_der=args.guard_root_der, guard_host_lib_dir=args.guard_host_lib_dir,
+        guard_lock_build=args.guard_lock_build, guard_vcpkg_root=args.guard_vcpkg_root,
+        vc_redist=args.vc_redist, platform_toolset=args.platform_toolset,
+    )
+    redact = secret_redactor(args.guard_root_der, getattr(args, "guard_root_der_given", None))
+    link = os.environ.get("LINK")
+    os.environ["LINK"] = f"{link} {GUARD_LINK_OPTIONS}" if link else GUARD_LINK_OPTIONS
+    failure = None
+    try:
+        with redacted_child_output(redact):
+            try:
+                files, crt_dlls = kb.protect_keelbase(kb_args, msbuild_exe, Path(work_dir))
+            except subprocess.CalledProcessError as exc:
+                failure = f"{describe_failed_step(exc.cmd)} failed (exit {exc.returncode})"
+            except subprocess.TimeoutExpired as exc:
+                failure = f"{describe_failed_step(exc.cmd)} timed out after {exc.timeout}s"
+            except SystemExit as exc:
+                failure = redact(exc.code)
+            except Exception as exc:  # an OSError names files, the key among them
+                failure = redact(f"{type(exc).__name__}: {exc}")
+    finally:
+        if link is None:
+            os.environ.pop("LINK", None)
+        else:
+            os.environ["LINK"] = link
+    if failure is not None:
+        raise SystemExit(f"Protected KeelBase packaging: {failure}") from None
+    unexpected = [m for m in files if not m.startswith(f"Host/modules/{KB_MODULE_NAME}/")]
+    if unexpected:
+        raise SystemExit(f"protected KeelBase payload outside Host/modules/{KB_MODULE_NAME}/: {unexpected}")
+    # Built here: their debug records name no directory of this machine.
+    check_own_pdb_paths([files[GUARD_PREFIX + "keelbaseguard.exe"], files[f"Host/modules/{KB_MODULE_NAME}/kh_keelbase.dll"]])
+    return files, crt_dlls
+
+
+def check_secret_input_location(secret, places):
+    """The KeelBase root key must not lie in a directory this build reads files from, writes or
+    cleans (it could be packed, or deleted with the stage), nor in the repository or the workspace;
+    and none of these directories may lie under the key's path (a mistyped --output-dir, say).
+    places: {description: directory}. Raises SystemExit naming neither the key nor the directory."""
+    try:
+        secret = os.path.normcase(str(Path(secret).resolve()))
+    except (OSError, ValueError):
+        raise SystemExit(ROOT_KEY_UNREADABLE) from None
+    for what, directory in places.items():
+        if directory is None:
+            continue
+        directory = os.path.normcase(str(Path(directory).resolve(strict=False)))
+        try:
+            common = os.path.commonpath([secret, directory])
+        except ValueError:  # another drive
+            continue
+        # Either way round: the key inside the directory (packed, or deleted with it), or the
+        # directory under the key's path (creating it fails with an error naming the key's path).
+        if common == directory:
+            raise SystemExit(f"The KeelBase root key lies inside {what}: keep it outside the "
+                             "repository, the workspace and every build input and output directory")
+        if common == secret:
+            raise SystemExit(f"{what} lies under the KeelBase root key's path: choose a directory "
+                             "that has nothing to do with the key")
+
+
+ROOT_KEY_UNREADABLE = "the KeelBase root key (--guard-root-der or KEELBASE_BUILD_ROOT_DER) cannot be read"
+
+
+class SecretIdentity:
+    """What tells a file apart as the KeelBase root key: its file id and its bytes. Reading the key
+    fails with a fixed message (SystemExit, the OSError and so the path not chained)."""
+
+    def __init__(self, secret):
+        try:
+            info = os.stat(secret)
+            self.content = Path(secret).read_bytes()
+        except (OSError, ValueError):
+            raise SystemExit(ROOT_KEY_UNREADABLE) from None
+        self.file_id = (info.st_dev, info.st_ino)
+
+    def matches(self, path):
+        """Whether path is the key: the same file (a hard link, say) or the same bytes."""
+        info = os.stat(path)
+        return (info.st_dev, info.st_ino) == self.file_id or (
+            info.st_size == len(self.content) and Path(path).read_bytes() == self.content)
+
+
+def check_secret_file_inputs(secret, inputs):
+    """Files given one by one (--modeler-exe, --qwt-dll, ...; inputs: {option: path}) are checked
+    before anything is copied: none may be the root key (SecretIdentity) or look like a key,
+    certificate or license. Raises SystemExit without naming the key's path."""
+    identity = SecretIdentity(secret) if secret is not None else None
+    for option, path in inputs.items():
+        if path is None:
+            continue
+        # The option only: the path may be the key's.
+        if identity is not None and identity.matches(path):
+            raise SystemExit(f"{option} names the KeelBase root key")
+        if Path(path).suffix.lower() in SENSITIVE_SUFFIXES:
+            raise SystemExit(f"{option} names a file with a key, certificate or license suffix "
+                             f"({Path(path).suffix.lower()}); it is not a build input")
+
+
+def check_no_secret_inputs(components, secret=None):
+    """No packed file is a key, certificate or license (by suffix), and none is the root key itself
+    (same file, whatever its name or path: a hard link, a copy under another name is caught by
+    content). Raises SystemExit without naming the key's path."""
+    identity = SecretIdentity(secret) if secret is not None else None
+    for component in components:
+        for member, source in component.files.items():
+            if PureWindowsPath(member).suffix.lower() in SENSITIVE_SUFFIXES or Path(source).suffix.lower() in SENSITIVE_SUFFIXES:
+                raise SystemExit(f"{component.archive}: {member} looks like a key, certificate or license; not packed")
+            if identity is not None and identity.matches(source):
+                raise SystemExit(f"{component.archive}: {member} is the KeelBase root key; not packed")
+
+
+def check_guard_gate(stage_root=STAGE_ROOT):
+    """The packaged guarded worker refuses to start without a license: with an empty license
+    directory keelbaseguard.exe exits 3 before it creates the worker (as KeelBaseSetup checks)."""
+    launcher = Path(stage_root) / Path(SERVER_ARCHIVE_NAME).stem / PureWindowsPath(GUARD_PREFIX) / "keelbaseguard.exe"
+    with tempfile.TemporaryDirectory(prefix="frontapc-unlicensed-") as empty:
+        try:
+            result = subprocess.run([str(launcher), "check", empty], capture_output=True,
+                                    encoding="utf-8", errors="replace", timeout=45)
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit(f"Protected KeelBase gate check timed out after {exc.timeout}s") from exc
+    if (result.returncode != 3 or "Worker created: 0" not in result.stderr
+            or "cannot read kbase.dongle" not in result.stderr):
+        raise SystemExit(
+            f"Protected KeelBase gate check failed (exit {result.returncode}, expected 3 with "
+            f"'Worker created: 0' and 'cannot read kbase.dongle'):\n"
+            f"{format_subprocess_output(result.stdout, result.stderr)}"
+        )
+    print("Protected KeelBase launch denied before worker creation without a license")
 
 
 def pack(components, seven_zip, stage_root=STAGE_ROOT):
@@ -745,7 +1092,7 @@ def staged_pdb_paths(stage_root=STAGE_ROOT):
     return found
 
 
-def write_build_manifest(target, version, args, archive_hashes, installer_path, foreign_pdb_paths):
+def write_build_manifest(target, version, args, archive_hashes, installer_path, foreign_pdb_paths, protected):
     """FrontAPCSetup_<version>.manifest.json next to the installer: the inputs this build used (path,
     file version, SHA-256), the archives' and the installer's digests, and the binaries whose debug
     record names a build directory. It records what the build machine provided; it is not shipped."""
@@ -767,10 +1114,19 @@ def write_build_manifest(target, version, args, archive_hashes, installer_path, 
         "KeelDeck.exe": args.deck_dir / "KeelDeck.exe",
         "keeldeck_core.dll": args.deck_dir / "keeldeck_core.dll",
         "SoftSensorPlugin.dll": args.deck_dir / "plugins" / "SoftSensorPlugin.dll",
+        "KeelBasePlugin.dll": args.deck_dir / "plugins" / "KeelBasePlugin.dll",
+        "kbase_client.dll (Deck)": args.deck_dir / "kbase_client.dll",
+        "kh_keelbase.dll (plain engine)": args.keelbase_module_dir / "kh_keelbase.dll",
+        "module.xml (KeelBase)": args.keelbase_module_dir / "module.xml",
+        "kbase_client.dll (Host)": args.keelbase_module_dir / "kbase_client.dll",
         "FrontSensor.exe": args.modeler_exe,
         "Qt6Core.dll (modeler)": args.qt_dir / "bin" / "Qt6Core.dll",
         "vc_redist.x64.exe": args.vc_redist,
     }
+    if protected:
+        lock_build = args.guard_lock_build or (args.workspace / "libsrc" / "liblock" / "build")
+        inputs["guardpack_commands.lib (liblock)"] = lock_build / "guardpack_commands.lib"
+        inputs["klock.lib (liblock)"] = lock_build / "klock.lib"
     # The whole repository, not only this project: Install.exe and UnInstall.exe compile libsrc\ too.
     # A release is built from a clean tree, so that setup_commit alone says what went into it.
     commit = subprocess.run(["git", "-C", str(SETUP_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
@@ -781,11 +1137,28 @@ def write_build_manifest(target, version, args, archive_hashes, installer_path, 
         "setup_commit": commit.stdout.strip() or None,
         "setup_tree_modified": bool(modified) or dirty.returncode != 0,
         "setup_tree_changes": modified,
+        # "protected": the KeelBase engine is the guarded one (a release); "development": plain.
+        "keelbase_engine": "protected" if protected else "development",
         "inputs": {name: describe(path) for name, path in inputs.items()},
         "archives": archive_hashes,
         "installer": {"name": Path(target).name, "sha256": hashlib.sha256(Path(installer_path).read_bytes()).hexdigest()},
         "binaries_with_build_paths": foreign_pdb_paths,
     }
+    if protected:
+        # What the Guard tools were built from (the root key itself is never recorded).
+        def source_state(directory):
+            head = subprocess.run(["git", "-C", str(directory), "rev-parse", "HEAD"], capture_output=True, text=True)
+            status = subprocess.run(["git", "-C", str(directory), "status", "--porcelain"], capture_output=True, text=True)
+            return {"path": str(directory), "commit": head.stdout.strip() or None,
+                    "modified": bool(status.stdout.strip()) or status.returncode != 0}
+        node = shutil.which("node")
+        node_version = subprocess.run([node, "--version"], capture_output=True, text=True).stdout.strip() if node else None
+        manifest["guard_sources"] = {
+            "KeelBase (tools/keelbase_guard)": source_state(args.workspace / "modules" / "KeelBase"),
+            "liblock": source_state(args.workspace / "libsrc" / "liblock"),
+            "node": node_version,
+            "vcpkg_root": str(args.guard_vcpkg_root) if args.guard_vcpkg_root else os.environ.get("VCPKG_ROOT"),
+        }
     path = Path(target).with_suffix(".manifest.json")
     path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Build manifest {path}")
@@ -819,13 +1192,163 @@ def publish_installer(installer_path, target_path, expected_version, archive_ids
     return target_path
 
 
+# Error output. A build is protected (release) unless --development-no-guard is given, which is known
+# before the arguments are parsed. In a protected build no message may name the root key's path:
+#   * argument syntax errors (SecretSafeArgumentParser) do not repeat any argument value, so a
+#     mistyped --guard-root-der <path> is not echoed back;
+#   * run() turns every exception main() does not handle into its type and a reason without paths
+#     (describe_exception), and passes this script's own SystemExit messages through the redactor;
+#   * sys.stdout and sys.stderr go through the redactor (RedactingStream), for every print;
+#   * KEELBASE_BUILD_ROOT_DER is removed from the environment once read, so no child process gets it.
+# The packing steps that do get the key on their command line run under redacted_child_output.
+SECRET_PATHS = []  # the key's path as given and resolved, once known (register_secret)
+KEY_OPTION_PREFIX = "--guard-root"  # --guard-root-der, and the mistyped variants of it
+
+
+def is_protected_run(argv):
+    return "--development-no-guard" not in argv
+
+
+def register_secret(*paths):
+    for path in paths:
+        if path and str(path) not in SECRET_PATHS:
+            SECRET_PATHS.append(str(path))
+
+
+def early_secret_paths(argv, environ=None):
+    """The key's path before parsing: KEELBASE_BUILD_ROOT_DER, and the value of any option that
+    starts like --guard-root-der (as "--option value" or "--option=value")."""
+    environ = os.environ if environ is None else environ
+    paths = [environ["KEELBASE_BUILD_ROOT_DER"]] if environ.get("KEELBASE_BUILD_ROOT_DER") else []
+    for i, token in enumerate(argv):
+        if token.startswith(KEY_OPTION_PREFIX):
+            if "=" in token:
+                paths.append(token.split("=", 1)[1])
+            elif i + 1 < len(argv):
+                paths.append(argv[i + 1])
+    return [p for p in paths if p]
+
+
+class SecretSafeArgumentParser(argparse.ArgumentParser):
+    """An ArgumentParser whose errors in a protected run repeat no argument value: argparse would
+    echo unrecognized arguments and invalid values as given, and the key's path may be one of them.
+    Option names stay (an unrecognized "--option=value" shows as "--option=<value>")."""
+
+    def __init__(self, argv, **kwargs):
+        super().__init__(**kwargs)
+        self._values = []
+        for token in argv:
+            if token.startswith("-") and "=" in token:
+                self._values.append(token.split("=", 1)[1])
+            elif not token.startswith("-"):
+                self._values.append(token)
+        self._values = sorted({v for v in self._values if v}, key=len, reverse=True)
+        self._protected = is_protected_run(argv)
+
+    def error(self, message):
+        if self._protected:
+            for value in self._values:
+                message = message.replace(value, "<value>")
+            message += " (argument values are not shown in a protected build)"
+        super().error(message)
+
+
+# Anything that looks like a file system path: a drive or UNC path, or a POSIX one.
+PATH_LIKE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|(?<![\w.])/)[^\s'\"<>|]*")
+
+
+def scrub_paths(text):
+    return PATH_LIKE.sub("<path>", text)
+
+
+def describe_exception(exc):
+    """An exception main() did not handle, by its type and a reason that names no path: an OSError
+    by its error code and description (not its file names), a failed child process by its program's
+    name and exit code (not its command line), anything else by its message with paths blanked."""
+    kind = type(exc).__name__
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"{kind}: {program_name(exc.cmd)} exited with {exc.returncode}"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"{kind}: {program_name(exc.cmd)} timed out after {exc.timeout}s"
+    if isinstance(exc, OSError):
+        codes = [c for c in (getattr(exc, "winerror", None), exc.errno) if isinstance(c, int)]
+        reason = exc.strerror if isinstance(exc.strerror, str) else "error"
+        return f"{kind}: [{codes[0] if codes else '?'}] {scrub_paths(secret_redactor(*SECRET_PATHS)(reason))}"
+    redact = secret_redactor(*SECRET_PATHS)
+    return f"{kind}: {scrub_paths(redact(str(exc)))}"
+
+
+def program_name(command):
+    """The program a command runs, by its file name; the key's file name is not shown either."""
+    parts = command if isinstance(command, (list, tuple)) else str(command).split()
+    if not parts:
+        return "?"
+    program = secret_redactor(*SECRET_PATHS)(str(parts[0]))
+    if "<KeelBase root key>" in program:
+        return "<KeelBase root key>"
+    name = Path(program).name
+    return name if all(Path(p).name.lower() != name.lower() for p in SECRET_PATHS) else "<KeelBase root key>"
+
+
+class RedactingStream:
+    """sys.stdout or sys.stderr with the root key's path (SECRET_PATHS, as known when written) and
+    public keys blanked out of everything written."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._known, self._redact = None, None
+
+    def write(self, text):
+        if self._known != tuple(SECRET_PATHS):
+            self._known = tuple(SECRET_PATHS)
+            self._redact = secret_redactor(*self._known)
+        return self._stream.write(self._redact(text))
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def run(argv=None):
+    """The entry point: main() under the rules above for a protected run."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not is_protected_run(argv):
+        return main(argv)
+    register_secret(*early_secret_paths(argv))
+    saved = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = RedactingStream(sys.stdout), RedactingStream(sys.stderr)
+    try:
+        return main(argv)
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            raise SystemExit(secret_redactor(*SECRET_PATHS)(exc.code)) from None
+        raise
+    except KeyboardInterrupt:
+        raise SystemExit("interrupted") from None
+    except BaseException as exc:
+        raise SystemExit(f"error: {describe_exception(exc)}") from None
+    finally:
+        sys.stdout, sys.stderr = saved
+
+
 def parse_args(argv=None):
     workspace = find_workspace(SETUP_ROOT)
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    parser = SecretSafeArgumentParser(argv, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", help="release version a.b.c.d (default: the one in Install.lua)")
     parser.add_argument("--workspace", type=Path, default=workspace, help="the cxxproj workspace (default: found above this script)")
     parser.add_argument("--host-dir", type=Path, help="KeelHost Release output with zce.dll and its DLLs (default: <workspace>/hosts/KeelHost/bin/x64/Release)")
     parser.add_argument("--module-dir", type=Path, help="kh_frontsensor.dll, module.xml, frontsensor_scripthost.exe (default: <workspace>/hosts/KeelHost/bin/x64/KeelHost/modules/FrontSensor)")
+    parser.add_argument("--keelbase-module-dir", type=Path, help="kh_keelbase.dll, module.xml, kbase_client.dll (default: <host-dir>/modules/KeelBase)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--guard-root-der", type=Path,
+                      help="the authorized KeelBase build root key (P-256 SEC1 DER) for the protected engine "
+                           "(default: the KEELBASE_BUILD_ROOT_DER environment variable); only read, by the KeelBase packer")
+    mode.add_argument("--development-no-guard", action="store_true",
+                      help="pack the plain KeelBase engine: a local test build, FrontAPCSetup_<version>-dev.exe")
+    parser.add_argument("--guard-host-lib-dir", type=Path, help="KeelHost Release libraries (zce.lib) for the Guard tools (default: <host-dir>)")
+    parser.add_argument("--guard-lock-build", type=Path, help="liblock build with guardpack_commands.lib and klock.lib (default: <workspace>/libsrc/liblock/build)")
+    parser.add_argument("--guard-vcpkg-root", type=Path, help="vcpkg root with x64-windows-static-md (default: VCPKG_ROOT)")
+    parser.add_argument("--guard-verify-dir", type=Path, help="where to run the protected module check when the build tree's ACLs let other users write (see KeelBaseSetup)")
     parser.add_argument("--fs-bin", type=Path, help="frontsensorctrl.exe and frontsensor_paracmp.exe (default: <host-dir>)")
     parser.add_argument("--python-dir", type=Path, default=Path(sys.base_prefix),
                         help="Windows x64 Python 3.13 whose standard library the script host gets (default: this Python)")
@@ -843,12 +1366,47 @@ def parse_args(argv=None):
     parser.add_argument("--platform-toolset", help="override the Visual C++ toolset when building setup")
     parser.add_argument("--stage-only", action="store_true", help="stop after staging, checking and packing the archives")
     args = parser.parse_args(argv)
+
+    def path_error(option, path, reason):
+        # A protected build names the option only: a path given, or derived from one (the defaults
+        # under --workspace), may be or contain the root key's path when an option names it by
+        # mistake. Once parse_args returns, every input directory exists as a directory and the key
+        # lies in none of them (check_secret_input_location), so later messages cannot name it.
+        if args.guard_root_der is not None:
+            parser.error(f"{option} {reason} (paths are not shown in a protected build)")
+        parser.error(f"{option} {path} {reason}")
+
     if args.workspace is None:
         parser.error("cannot find the cxxproj workspace; pass --workspace")
     ws = args.workspace
     args.host_dir = args.host_dir or ws / "hosts" / "KeelHost" / "bin" / "x64" / "Release"
     args.module_dir = args.module_dir or ws / "hosts" / "KeelHost" / "bin" / "x64" / "KeelHost" / "modules" / MODULE_NAME
     args.fs_bin = args.fs_bin or args.host_dir
+    args.keelbase_module_dir = args.keelbase_module_dir or args.host_dir / "modules" / KB_MODULE_NAME
+    if not args.development_no_guard and args.guard_root_der is None and os.environ.get("KEELBASE_BUILD_ROOT_DER"):
+        args.guard_root_der = Path(os.environ["KEELBASE_BUILD_ROOT_DER"])
+    # As given: redacted from the packing steps' output in this form too (protect_keelbase).
+    args.guard_root_der_given = str(args.guard_root_der) if args.guard_root_der is not None else None
+    register_secret(args.guard_root_der_given)
+    if not args.development_no_guard and args.guard_root_der is None:
+        parser.error("a release needs the KeelBase root key for the protected engine: pass --guard-root-der "
+                     "(or set KEELBASE_BUILD_ROOT_DER); --development-no-guard builds a local test installer")
+    if args.guard_root_der is not None:
+        # The key's path is not printed, here or anywhere else in the build.
+        try:
+            args.guard_root_der = args.guard_root_der.resolve()
+            is_file = args.guard_root_der.is_file()
+        except (OSError, ValueError):
+            is_file = False
+        register_secret(args.guard_root_der)
+        if not is_file:
+            parser.error("the KeelBase root key (--guard-root-der or KEELBASE_BUILD_ROOT_DER) is not a file")
+    # VCPKG_ROOT (or VcpkgRoot) is the default the Guard tools' build takes; resolved here, so the key's location
+    # check and the manifest see the directory the build uses.
+    args.guard_vcpkg_root = default_vcpkg_root(args.guard_vcpkg_root)
+    for name in ("guard_host_lib_dir", "guard_lock_build", "guard_vcpkg_root", "guard_verify_dir"):
+        if getattr(args, name) is not None:
+            setattr(args, name, getattr(args, name).resolve())
     args.deck_dir = args.deck_dir or ws / "apps" / "KeelDeck" / "dist" / "package" / "FrontAPC"
     args.modeler_ts = args.modeler_ts or ws / "modules" / "FrontSensor" / "modeler" / "translations" / "FrontSensor_zh_CN.ts"
     args.qwt_dll = args.qwt_dll or args.deck_dir / "libQWT.dll"
@@ -858,28 +1416,80 @@ def parse_args(argv=None):
         parser.error("--modeler-exe is required (the Release FrontSensor.exe of modules/FrontSensor/modeler)")
     if args.vc_redist is None:
         parser.error("cannot find vc_redist.x64.exe in Visual Studio; pass --vc-redist")
-    for name in ("host_dir", "module_dir", "fs_bin", "deck_dir", "opc_dir", "qt_dir", "python_dir"):
+    for name in ("host_dir", "module_dir", "keelbase_module_dir", "fs_bin", "deck_dir", "opc_dir", "qt_dir", "python_dir"):
         if not getattr(args, name).is_dir():
-            parser.error(f"--{name.replace('_', '-')} {getattr(args, name)} is not a directory")
+            path_error(f"--{name.replace('_', '-')}", getattr(args, name), "is not a directory")
     for name in ("modeler_exe", "modeler_ts", "qwt_dll", "vc_redist", "host_config"):
         if not getattr(args, name).is_file():
-            parser.error(f"--{name.replace('_', '-')} {getattr(args, name)} does not exist")
+            path_error(f"--{name.replace('_', '-')}", getattr(args, name), "does not exist")
+    check_secret_file_inputs(args.guard_root_der, secret_file_inputs(args))
+    if args.guard_root_der is not None:
+        check_secret_input_location(args.guard_root_der, secret_key_excluded_dirs(args))
     return args
 
 
-def main():
+def default_vcpkg_root(given):
+    """--guard-vcpkg-root, or the VCPKG_ROOT (VcpkgRoot) the Guard tools' build falls back to."""
+    if given is not None:
+        return given
+    env_vcpkg = os.environ.get("VCPKG_ROOT") or os.environ.get("VcpkgRoot")
+    return Path(env_vcpkg) if env_vcpkg else None
+
+
+def secret_file_inputs(args):
+    """The files the build takes one by one (check_secret_file_inputs)."""
+    return {"--modeler-exe": args.modeler_exe, "--modeler-ts": args.modeler_ts, "--qwt-dll": args.qwt_dll,
+            "--vc-redist": args.vc_redist, "--host-config": args.host_config}
+
+
+def secret_key_excluded_dirs(args):
+    """The directories the KeelBase root key must stay out of (check_secret_input_location)."""
+    lock_build = args.guard_lock_build or (args.workspace / "libsrc" / "liblock" / "build")
+    return {
+        "this repository": SETUP_ROOT.parent.parent,
+        "the workspace": args.workspace,
+        "the stage": STAGE_ROOT,
+        "the output directory": args.output_dir,
+        "the Release output": OUTPUT_DIR,
+        "--guard-verify-dir": args.guard_verify_dir,
+        "--host-dir": args.host_dir,
+        "--module-dir": args.module_dir,
+        "--keelbase-module-dir": args.keelbase_module_dir,
+        "--fs-bin": args.fs_bin,
+        "--deck-dir": args.deck_dir,
+        "--opc-dir": args.opc_dir,
+        "--qt-dir": args.qt_dir,
+        "--python-dir": args.python_dir,
+        "the modeler's directory": Path(args.modeler_exe).parent,
+        "the vc_redist directory": Path(args.vc_redist).parent,
+        "the --qwt-dll directory": Path(args.qwt_dll).parent,
+        "the --modeler-ts directory": Path(args.modeler_ts).parent,
+        "the --host-config directory": Path(args.host_config).parent,
+        "--guard-lock-build": lock_build,
+        "--guard-host-lib-dir": args.guard_host_lib_dir,
+        "--guard-vcpkg-root": args.guard_vcpkg_root,
+    }
+
+
+def main(argv=None):
     # Keep this script's lines in order with MSBuild's output.
     sys.stdout.reconfigure(line_buffering=True)
-    args = parse_args()
+    args = parse_args(argv)
+    # Read: no child process (MSBuild, 7-Zip, KeelHost) gets it; the KeelBase packer is given the
+    # path on its command line, under redacted_child_output.
+    os.environ.pop("KEELBASE_BUILD_ROOT_DER", None)
     msbuild_exe = find_msbuild()
     seven_zip = find_seven_zip()
     if msbuild_exe is None or seven_zip is None:
         raise SystemExit("MSBuild and 7-Zip are required (MSBuild from Visual Studio, 7z on PATH)")
     vc_redist_version = file_version(args.vc_redist)
+    protected = args.guard_root_der is not None
+    kb = load_keelbase_build() if protected else None
 
     with build_lock(BUILD_LOCK_FILE):
         version = resolve_version(args.version)
         print(f"FrontAPCSetup {version}: KeelHost {args.host_dir}, FrontSensor {args.module_dir}, "
+              f"KeelBase {args.keelbase_module_dir} ({'protected' if protected else 'plain, development build'}), "
               f"KeelDeck {args.deck_dir}, modeler {args.modeler_exe}, vc_redist {vc_redist_version}")
         check_openssl(args.host_dir)
 
@@ -891,23 +1501,36 @@ def main():
 
             print("\n== 2. Stage")
             check_module_xml(args.module_dir / "module.xml", MODULE_NAME)
+            check_module_xml(args.keelbase_module_dir / "module.xml", KB_MODULE_NAME)
+            guard_crt_dlls = frozenset()
             with tempfile.TemporaryDirectory(prefix="frontapc-modeler-") as work:
+                guarded_files = None
+                if protected:
+                    guarded_files, guard_crt_dlls = protect_keelbase(kb, args, msbuild_exe, Path(work) / "guard")
                 modeler_files = deploy_modeler(args.modeler_exe, args.qwt_dll, args.modeler_ts,
                                                args.qt_dir / "bin", Path(work) / "Modeler")
-                components = collect_components(args, modeler_files)
+                components = collect_components(args, modeler_files, guarded_files)
+                check_no_secret_inputs(components, args.guard_root_der)
                 check_package_definitions(components)
                 check_sources(components)
                 check_server_modules(components)
                 stage(components, STAGE_ROOT)
 
             print("\n== 3. Check")
-            check_imports(components, STAGE_ROOT)
-            check_module_loads(STAGE_ROOT)
+            check_imports(components, STAGE_ROOT, kb, guard_crt_dlls)
+            check_module_loads(STAGE_ROOT, protected, args.guard_verify_dir)
+            if protected:
+                check_guard_gate(STAGE_ROOT)
 
             print("\n== 4. Pack")
             archive_hashes = pack(components, seven_zip, STAGE_ROOT)
             archive_ids = {c.archive: c.res_id for c in components}
             foreign_pdb_paths = staged_pdb_paths(STAGE_ROOT)
+            if protected:
+                # The engine is packed encrypted: its debug record, read before packing.
+                engine_paths = [p for p in pdb_paths(args.keelbase_module_dir / "kh_keelbase.dll") if is_build_machine_path(p)]
+                if engine_paths:
+                    foreign_pdb_paths[f"{GUARD_PREFIX}modules/keelbase/kh_keelbase.dll (encrypted)"] = engine_paths[0]
             if foreign_pdb_paths:
                 print(f"{len(foreign_pdb_paths)} staged binaries from other builds record a build directory "
                       "in their debug data (listed in the build manifest)")
@@ -920,11 +1543,12 @@ def main():
             restore_sources(originals)
 
         installer = OUTPUT_DIR / "Install.exe"
-        target = args.output_dir / f"FrontAPCSetup_{version}.exe"
+        suffix = "" if protected else "-dev"
+        target = args.output_dir / f"FrontAPCSetup_{version}{suffix}.exe"
         publish_installer(installer, target, version, archive_ids, archive_hashes)
-        write_build_manifest(target, version, args, archive_hashes, target, foreign_pdb_paths)
+        write_build_manifest(target, version, args, archive_hashes, target, foreign_pdb_paths, protected)
         print(f"\n=> {target} ({target.stat().st_size // (1024 * 1024)} MiB)")
 
 
 if __name__ == "__main__":
-    main()
+    run()

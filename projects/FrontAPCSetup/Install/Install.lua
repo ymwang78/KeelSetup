@@ -2,16 +2,21 @@
 -- HRootKey, CSIDL, RunBatchFile, ErrorHint are provided by the framework base library.
 --
 -- FrontAPC is the FrontSensor soft-sensor product: the online engine runs on Windows as the
--- FrontSensor module of KeelHost, a LocalSystem Windows service; KeelDeck with the FrontSensor plugin
--- (SoftSensorPlugin) manages it; the offline modeler (FrontSensor.exe) builds the models. FrontAPC
+-- FrontSensor module of KeelHost, a LocalSystem Windows service, next to FrontAPC's own historian, a
+-- KeelBase instance (kbase01) of the KeelBase module in the same KeelHost, where the FrontSensor
+-- instance archives (kbase://127.0.0.1:7840/kbase01); KeelDeck with the FrontSensor plugin
+-- (SoftSensorPlugin) and the KeelBase plugin manages both; the offline modeler (FrontSensor.exe)
+-- builds the models. FrontAPC
 -- gets a KeelHost of its own, apart from the KeelHost services other products install: its own copy
 -- of KeelHost and zce.dll, its own service (FrontAPC) and ports (7840/7841), so that installing,
 -- upgrading or removing either never touches the other. Everything lives in the install path (default C:\FrontAPC):
 --   Host\                       KeelHost, its config keelhost.xml (seeded from keelhost.default.xml),
 --                               modules\FrontSensor\ and keelhost.d\020-frontsensor.xml (instance fs01);
+--                               modules\KeelBase\ and keelhost.d\030-kbase.xml (instance kbase01);
 --                               modules\WinPy313\python\ the Python runtime of the script host
---   Data\                       KeelHost's projects_dir: the instances' projects and data (kept on uninstall)
---   Deck\                       KeelDeck with SoftSensorPlugin only
+--   Data\                       KeelHost's projects_dir: the instances' projects and data, kbase01\ the
+--                               KeelBase instance's config, license and data (kept on uninstall)
+--   Deck\                       KeelDeck with SoftSensorPlugin and KeelBasePlugin only
 --   Modeler\                    the offline modeler FrontSensor.exe and its Qt runtime
 --   Tools\                      frontsensorctrl.exe, frontsensor_paracmp.exe
 --   Redist\                     vc_redist.x64.exe, opc\ the OPC Core Components installers
@@ -63,6 +68,18 @@ local LEGACY_FRAGMENT_DIR = "hostvm.d"
 local LEGACY_HOST_FILES = {"HostVM.exe", "hostctrl.exe", "hostvm.default.xml"}
 local FS_FRAGMENT = "keelhost.d\\020-frontsensor.xml"
 local FS_FRAGMENT_TEMPLATE = FS_FRAGMENT .. ".template"
+-- FrontAPC's own KeelBase instance and the database ports seeded into its home on first use.
+local KB_FRAGMENT = "keelhost.d\\030-kbase.xml"
+local KB_FRAGMENT_TEMPLATE = KB_FRAGMENT .. ".template"
+local KB_INSTANCE = "kbase01"
+local KB_PORTS_TEMPLATE = "kbase_server.json.template"
+local FS_INSTANCE = "fs01"
+local FS_CTL = "frontsensorctrl.exe"
+-- The KeelBase migration under PRODUCT_KEY: "1" from just before this setup creates kbase01's fragment
+-- until its database ports are seeded and fs01 points at it, then "0" (done, or abandoned because
+-- the instance turned out not to be this setup's). Absent: no migration was ever started (an
+-- installation whose kbase01 the site declared itself). See InstallKeelBase, DefaultArchiveToKeelBase.
+local ARCHIVE_PENDING = "KeelBaseArchivePending"
 
 local _dirInstall = DEFAULT_PATH
 local _dirHost = DEFAULT_PATH .. "\\Host"
@@ -83,7 +100,13 @@ local _strResourceCN = {
 	LOADING = "正在加载",
 	HOST_CONFIG_FAILED = "无法生成 KeelHost 配置文件: ",
 	FRAGMENT_FAILED = "无法生成 FrontSensor 实例配置: ",
-	FRAGMENT_CONFLICT = "FrontSensor 实例配置与现有 KeelHost 配置部分重名，请先处理: ",
+	FRAGMENT_CONFLICT = "FrontSensor 实例配置与现有 KeelHost 配置重名（部分重名或实例类型不同），请先处理: ",
+	KB_FRAGMENT_FAILED = "无法生成 KeelBase 实例配置: ",
+	KB_FRAGMENT_CONFLICT = "KeelBase 实例配置与现有 KeelHost 配置重名（部分重名或实例类型不同），请先处理: ",
+	MIGRATION_UNREADABLE = "KeelBase 迁移记录 HKLM\\%s 的 %s 读不出来或不合要求（%s）：它应当是 REG_SZ 类型的 0 或 1。",
+	MIGRATION_BEFORE_START = "服务没有启动。请以管理员身份重新运行安装程序；记录的类型或取值不对时，请先确认迁移做到了哪一步，再改成 REG_SZ 的 0（已做完）或 1（未做完）",
+	MIGRATION_AFTER_START = "服务已经启动，但 FrontSensor 实例 fs01 的默认归档没有处理。请以管理员身份重新运行安装程序",
+	ARCHIVE_DEFAULT_FAILED = "服务已启动，但没能把 FrontSensor 实例 %s 的归档指向本机的 KeelBase 实例（%s）：%s。重新运行安装程序会再试一次，也可以手动执行 %s",
 	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s）。FrontAPC 的服务名固定为 FrontAPC，请先卸载那一处，或安装到那个目录",
 	SERVICE_FIXED = "FrontAPC 的服务名固定为 FrontAPC，不支持 /service=: ",
 	BAD_PATH = "安装路径必须是本机磁盘上的绝对路径，且不含 .、..、短文件名（如 PROGRA~1）或以点、空格结尾的目录名: ",
@@ -131,7 +154,13 @@ local _strResourceEN = {
 	LOADING = "Loading",
 	HOST_CONFIG_FAILED = "Failed to create the KeelHost config: ",
 	FRAGMENT_FAILED = "Failed to create the FrontSensor instance config: ",
-	FRAGMENT_CONFLICT = "The FrontSensor instance config partly clashes with the KeelHost config; resolve it first: ",
+	FRAGMENT_CONFLICT = "The FrontSensor instance config clashes with the KeelHost config (some names declared, or with another vmtype); resolve it first: ",
+	KB_FRAGMENT_FAILED = "Failed to create the KeelBase instance config: ",
+	KB_FRAGMENT_CONFLICT = "The KeelBase instance config clashes with the KeelHost config (some names declared, or with another vmtype); resolve it first: ",
+	MIGRATION_UNREADABLE = "The KeelBase migration record HKLM\\%s value %s cannot be read or is not valid (%s): it must be a REG_SZ 0 or 1. ",
+	MIGRATION_BEFORE_START = "The service was not started. Run setup again as an administrator; if the record has the wrong type or value, find out how far the migration got, then set it to a REG_SZ 0 (done) or 1 (not done)",
+	MIGRATION_AFTER_START = "The service started, but the default archive of the FrontSensor instance fs01 was not dealt with. Run setup again as an administrator",
+	ARCHIVE_DEFAULT_FAILED = "The service started, but the FrontSensor instance %s could not be pointed at this machine's KeelBase instance (%s): %s. Running setup again tries once more, or run %s by hand",
 	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). FrontAPC's service is always named FrontAPC: uninstall that installation, or install into its directory",
 	SERVICE_FIXED = "FrontAPC's service is always named FrontAPC; /service= is not supported: ",
 	BAD_PATH = "The install path must be an absolute path on a local drive, without ., .., 8.3 short names (such as PROGRA~1) or names ending in a dot or space: ",
@@ -266,8 +295,8 @@ local COMPONENTS = {
     { id = "FrontAPC", name = {"FrontAPC", "FrontAPC"}, items = {
         { id = "Server", res = 160, marker = "Host\\modules\\FrontSensor\\kh_frontsensor.dll",
           name = {"FrontSensor 在线服务", "FrontSensor online service"},
-          desc = {"FrontAPC 专用的 KeelHost 服务（Windows 服务 FrontAPC，端口 7840/7841）、FrontSensor 模块和默认实例 fs01",
-                  "FrontAPC's own KeelHost service (Windows service FrontAPC, ports 7840/7841), the FrontSensor module and the default instance fs01"} },
+          desc = {"FrontAPC 专用的 KeelHost 服务（Windows 服务 FrontAPC，端口 7840/7841）、FrontSensor 模块和默认实例 fs01，以及 FrontAPC 自带的 KeelBase 历史库（实例 kbase01，端口 7842/7843，数据在 Data\\kbase01），fs01 默认归档到这里",
+                  "FrontAPC's own KeelHost service (Windows service FrontAPC, ports 7840/7841), the FrontSensor module and the default instance fs01, and FrontAPC's own KeelBase historian (instance kbase01, ports 7842/7843, data in Data\\kbase01) that fs01 archives to by default"} },
         { id = "Python", res = 161, marker = "Host\\modules\\WinPy313\\python\\Lib\\encodings\\__init__.py",
           deps = {"FrontAPC.Server"},
           name = {"Python 脚本运行时", "Python script runtime"},
@@ -276,8 +305,8 @@ local COMPONENTS = {
         { id = "KeelDeck", res = 162, marker = DECK_EXE,
           default_on_upgrade = true,
           name = {"KeelDeck 客户端", "KeelDeck client"},
-          desc = {"FrontSensor 在线实例的组态与监视界面（KeelDeck，只带 FrontSensor 插件）",
-                  "Configuration and monitoring UI of the FrontSensor online instances (KeelDeck with the FrontSensor plugin only)"} },
+          desc = {"FrontSensor 在线实例和 KeelBase 历史库的组态与监视界面（KeelDeck，只带 FrontSensor 和 KeelBase 插件）",
+                  "Configuration and monitoring UI of the FrontSensor online instances and the KeelBase historian (KeelDeck with the FrontSensor and KeelBase plugins only)"} },
         { id = "Modeler", res = 163, marker = MODELER_EXE,
           default_on_upgrade = true,
           name = {"FrontSensor 离线建模", "FrontSensor offline modeler"},
@@ -933,8 +962,11 @@ local COMPONENT_PROGRAMS = {
     ["FrontAPC.Modeler"] = {MODELER_EXE},
     ["FrontAPC.Tools"] = {"Tools\\frontsensorctrl.exe", "Tools\\frontsensor_paracmp.exe"},
     -- What may still run from Host\ once the service has stopped: KeelHost (also as a worker), the
-    -- legacy HostVM.exe and the FrontSensor script host.
-    ["FrontAPC.Server"] = {"Host\\KeelHost.exe", "Host\\HostVM.exe", "Host\\modules\\FrontSensor\\frontsensor_scripthost.exe"},
+    -- legacy HostVM.exe, the FrontSensor script host, and the protected KeelBase worker's launcher
+    -- and KeelHost copy.
+    ["FrontAPC.Server"] = {"Host\\KeelHost.exe", "Host\\HostVM.exe", "Host\\modules\\FrontSensor\\frontsensor_scripthost.exe",
+                           "Host\\modules\\KeelBase\\guarded\\release\\keelbaseguard.exe",
+                           "Host\\modules\\KeelBase\\guarded\\release\\KeelHost.exe"},
 }
 
 local function StopPrograms(key)
@@ -1937,16 +1969,22 @@ local function MigrateLegacyFragments()
     return true
 end
 
--- Subvm names declared in keelhost.xml and in the XML fragments of keelhost.d\.
--- Returns nil and the file when one cannot be read: KeelHost would not start with it either.
+-- Subvms declared in keelhost.xml and in the XML fragments of keelhost.d\: {vmname = file} and
+-- {vmname = vmtype}. Returns nil and the file when one cannot be read: KeelHost would not start
+-- with it either.
 function DeclaredSubvmNames()
-    local declared = {}
-    local mainConfig = Join(_dirHost, HOST_CONFIG)
-    if installx.FilePathExists(mainConfig) then
-        local names = installx.HostVMSubvmNames(mainConfig, false)
-        if names == nil then return nil, mainConfig end
-        for _, vmname in ipairs(names) do declared[vmname] = mainConfig end
+    local declared, kinds = {}, {}
+    local function add(path, isFragment)
+        local subvms = installx.HostVMSubvmTypes(path, isFragment)
+        if subvms == nil then return false end
+        for _, subvm in ipairs(subvms) do
+            declared[subvm[1]] = path
+            kinds[subvm[1]] = subvm[2]
+        end
+        return true
     end
+    local mainConfig = Join(_dirHost, HOST_CONFIG)
+    if installx.FilePathExists(mainConfig) and not add(mainConfig, false) then return nil, mainConfig end
     local directory = Join(_dirHost, FRAGMENT_DIR)
     if installx.FilePathExists(directory) then
         local files = installx.FilePathListFiles(directory)
@@ -1955,67 +1993,351 @@ function DeclaredSubvmNames()
         for _, file in ipairs(files) do
             if file:lower():match("%.xml$") then
                 local path = Join(directory, file)
-                local names = installx.HostVMSubvmNames(path, true)
-                if names == nil then return nil, path end
-                for _, vmname in ipairs(names) do declared[vmname] = path end
+                if not add(path, true) then return nil, path end
             end
         end
     end
-    return declared
+    return declared, kinds
 end
 
--- The instance fs01 comes from keelhost.d\020-frontsensor.xml.template, copied to 020-frontsensor.xml
--- on the first install. An existing 020-frontsensor.xml is the site's (it may have been edited) and is kept.
--- When the site already declares every subvm of the template elsewhere (in keelhost.xml, say), the
--- fragment is not created: KeelHost refuses to start when a fragment repeats a declared name. Only
--- some of them declared is a conflict this setup cannot resolve. Returns false after showing the
--- error.
+-- Whether the subvm list (HostVMSubvmTypes) declares `vmname` with vmtype `vmtype`.
+local function DeclaresSubvm(subvms, vmname, vmtype)
+    for _, subvm in ipairs(subvms or {}) do
+        if subvm[1] == vmname and subvm[2]:lower() == vmtype:lower() then return true end
+    end
+    return false
+end
+
+-- What to do about an instance fragment (keelhost.d\<name>.xml) and its template:
+--   "exists":   the fragment is there; it is the site's (it may have been edited) and is kept;
+--   "declared": the site declares every subvm of the template elsewhere (keelhost.xml, say) with
+--               the template's vmtype; KeelHost refuses a fragment that repeats a declared name;
+--   "create":   none of them is declared: the fragment is to be created (CreateFragment).
+-- A subvm declared with another vmtype, or only some of them declared, is a conflict this setup
+-- cannot resolve. Returns the plan, or false after showing the error.
+local function PlanFragment(fragmentRel, templateRel, label, failedText, conflictText)
+    local fragment = Join(_dirHost, fragmentRel)
+    local template = Join(_dirHost, templateRel)
+    if installx.FilePathExists(fragment) then
+        installx.LogPrint("Keep existing " .. label .. " instance config: " .. fragment)
+        return "exists"
+    end
+    local subvms = installx.HostVMSubvmTypes(template, true)
+    if subvms == nil or #subvms == 0 then
+        ErrorHint(failedText .. template)
+        return false
+    end
+    local declared, kinds = DeclaredSubvmNames()
+    if declared == nil then
+        ErrorHint(failedText .. kinds)
+        return false
+    end
+    local overlaps, where, mismatch = 0, {}, false
+    for _, subvm in ipairs(subvms) do
+        local vmname, vmtype = subvm[1], subvm[2]
+        if declared[vmname] then
+            overlaps = overlaps + 1
+            table.insert(where, vmname .. " (" .. declared[vmname] .. ", vmtype " .. tostring(kinds[vmname]) .. ")")
+            if tostring(kinds[vmname]):lower() ~= vmtype:lower() then mismatch = true end
+        end
+    end
+    if overlaps == #subvms and not mismatch then
+        installx.LogPrint(label .. " instance already declared, not creating " .. fragment .. ": " .. table.concat(where, ", "))
+        return "declared"
+    elseif overlaps > 0 then
+        ErrorHint(conflictText .. table.concat(where, ", "))
+        return false
+    end
+    return "create"
+end
+
+-- Publishes a copy of the text file source as destination, which must not exist: the text goes to
+-- <destination>.new (flushed, FileWriteText), which is then renamed to destination without
+-- replacing anything (FilePathMove). An interrupted run leaves no half-written destination, only
+-- <destination>.new, which no reader looks at (keelhost.d\ takes *.xml) and the next run
+-- overwrites. Returns true, or false and the Win32 error.
+local function PublishCopy(source, destination)
+    local text, readError = installx.FileReadText(source)
+    if text == nil then return false, readError end
+    local staging = destination .. ".new"
+    local written, writeError = installx.FileWriteText(staging, text)
+    if not written then return false, writeError end
+    local moved, moveError = installx.FilePathMove(staging, destination)
+    if not moved then
+        installx.FilePathDelete(staging)
+        return false, moveError
+    end
+    return true, 0
+end
+
+-- Creates the fragment PlanFragment found missing from its template (PublishCopy). Returns true,
+-- or false after showing the error.
+local function CreateFragment(fragmentRel, templateRel, label, failedText)
+    local fragment = Join(_dirHost, fragmentRel)
+    local ok, copyError = PublishCopy(Join(_dirHost, templateRel), fragment)
+    if ok then
+        installx.LogPrint("Created " .. label .. " instance config " .. fragment)
+        return true
+    end
+    installx.LogPrint("Creating " .. fragment .. " failed: Win32 error " .. tostring(copyError))
+    ErrorHint(failedText .. fragment)
+    return false
+end
+
+-- The instance fs01: keelhost.d\020-frontsensor.xml from its template, on the first install
+-- (PlanFragment, CreateFragment).
 function InstallFrontSensorFragment()
     if not MigrateLegacyFragments() then
         return false
     end
-    local fragment = Join(_dirHost, FS_FRAGMENT)
-    local template = Join(_dirHost, FS_FRAGMENT_TEMPLATE)
-    if installx.FilePathExists(fragment) then
-        installx.LogPrint("Keep existing FrontSensor instance config: " .. fragment)
+    local plan = PlanFragment(FS_FRAGMENT, FS_FRAGMENT_TEMPLATE, "FrontSensor",
+                              _strResource.FRAGMENT_FAILED, _strResource.FRAGMENT_CONFLICT)
+    if plan ~= "create" then return plan ~= false end
+    return CreateFragment(FS_FRAGMENT, FS_FRAGMENT_TEMPLATE, "FrontSensor", _strResource.FRAGMENT_FAILED)
+end
+
+-- projects_dir of keelhost.xml is the standard ..\Data, where kbase01's home is Data\kbase01 (and
+-- where the uninstaller keeps it).
+local function StandardProjectsDir()
+    local projectsDir = installx.HostVMInfoAttribute(Join(_dirHost, HOST_CONFIG), "projects_dir")
+    return projectsDir == "../Data" or projectsDir == "..\\Data", projectsDir
+end
+
+-- kbase01 keeps its config in its home, Data\kbase01\kbase_server.json. Without one it would listen
+-- on KeelBase's built-in ports (REST 8080, data 9090), which other software on the machine may use;
+-- so the home of the instance this setup creates gets FrontAPC's: REST 7842, data 7843, OPC UA/DA/HDA
+-- servers off (an OPC DA server registers a machine-wide COM class, which another KeelBase on the
+-- machine may have registered). Called only for the instance this setup creates, restores, or has an
+-- open migration for (InstallKeelBase). An existing kbase_server.json (or an older config.json) is
+-- kept; it is published whole (PublishCopy), so an existing one is never a half-written copy.
+local function InstallKeelBaseDatabasePorts()
+    local home = Join(_dirInstall, "Data\\" .. KB_INSTANCE)
+    local config = Join(home, "kbase_server.json")
+    if installx.FilePathExists(config) or installx.FilePathExists(Join(home, "config.json")) then
+        installx.LogPrint("Keep existing KeelBase database config in " .. home)
         return true
     end
-    local names = installx.HostVMSubvmNames(template, true)
-    if names == nil or #names == 0 then
-        ErrorHint(_strResource.FRAGMENT_FAILED .. template)
+    -- Data\ is private (Users have no access, RecordInstallation/SecureInstallPath); so is the home.
+    if not installx.FilePathExists(home) and not installx.FilePathSecure(home, false) then
+        ErrorHint(_strResource.KB_FRAGMENT_FAILED .. home)
         return false
     end
-    local declared, unreadable = DeclaredSubvmNames()
-    if declared == nil then
-        ErrorHint(_strResource.FRAGMENT_FAILED .. unreadable)
+    local ok, copyError = PublishCopy(Join(_dirHost, KB_PORTS_TEMPLATE), config)
+    if ok then
+        installx.LogPrint("Created KeelBase database port config " .. config)
+        return true
+    end
+    installx.LogPrint("Creating " .. config .. " failed: Win32 error " .. tostring(copyError))
+    ErrorHint(_strResource.KB_FRAGMENT_FAILED .. config)
+    return false
+end
+
+-- The state of the KeelBase migration (ARCHIVE_PENDING, a REG_SZ): "1" open, "0" done, false when
+-- it never started (no value, or no product key yet). Returns nil and the message when the value
+-- cannot be read (access denied, say) or holds anything else: guessing could seed ports into the
+-- site's instance, or leave kbase01 on KeelBase's built-in ports.
+function MigrationState()
+    local value, kind = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, ARCHIVE_PENDING)
+    if value == nil then
+        if kind == 2 then return false end
+        return nil, string.format(_strResource.MIGRATION_UNREADABLE, PRODUCT_KEY, ARCHIVE_PENDING,
+                                  "Win32 error " .. tostring(kind))
+    end
+    if kind ~= "sz" or (value ~= "0" and value ~= "1") then
+        return nil, string.format(_strResource.MIGRATION_UNREADABLE, PRODUCT_KEY, ARCHIVE_PENDING,
+                                  tostring(kind) .. " " .. tostring(value))
+    end
+    return value
+end
+
+-- The instance kbase01, FrontAPC's own KeelBase, and the migration that brings it (ARCHIVE_PENDING,
+-- MigrationState). Whether the fragment is to be (re)created and whether fs01 is to be migrated
+-- are decided apart:
+--   * keelhost.d\030-kbase.xml missing and kbase01 not declared:
+--       - never migrated (no value: a first install, or the upgrade from FrontAPC without KeelBase):
+--         the migration is recorded ("1", read back) before the fragment is created, then the
+--         fragment, then the database ports; any failure leaves "1", so running setup again
+--         finishes the same steps;
+--       - open ("1"): the same, the record already there;
+--       - done ("0"): a repair (030 deleted, or Host\ lost while the record and Data\ stayed): the
+--         database ports, when missing, and then the fragment are restored (in that order: an
+--         existing fragment is the site's, so the ports must be there before it is), the migration
+--         stays done and fs01's archive is not touched. A site that wants no kbase01 keeps a 030-kbase.xml that
+--         declares none, which is kept like any existing fragment;
+--   * the fragment there and the migration open (an earlier run failed after creating it): the
+--     database ports again, if the fragment still declares kbase01 as KeelBase;
+--   * the fragment there otherwise, or kbase01 declared by the site: the site's instance, left
+--     alone: no ports seeded, fs01 not redirected (an open migration is closed, "0");
+--   * a projects_dir other than ..\Data: kbase01 is not added, since its home and so its ports
+--     could not be looked after (the site adds it from keelhost.d\030-kbase.xml.template).
+-- A state that cannot be read stops setup before the service starts. DefaultArchiveToKeelBase
+-- finishes an open migration once the service runs. Returns true, or false after showing the error.
+function InstallKeelBase()
+    local state, stateError = MigrationState()
+    if state == nil then
+        ErrorHint(stateError .. _strResource.MIGRATION_BEFORE_START)
         return false
     end
-    local overlaps, where = 0, {}
-    for _, vmname in ipairs(names) do
-        if declared[vmname] then
-            overlaps = overlaps + 1
-            table.insert(where, vmname .. " (" .. declared[vmname] .. ")")
+    local pending = state == "1"
+    local fragment = Join(_dirHost, KB_FRAGMENT)
+    local function close(why)
+        installx.LogPrint("KeelBase migration: " .. why)
+        if not pending then return true end
+        local ok, problem = SetChecked(PRODUCT_KEY, ARCHIVE_PENDING, "0")
+        if not ok then ErrorHint(problem) end
+        return ok
+    end
+    local plan = PlanFragment(KB_FRAGMENT, KB_FRAGMENT_TEMPLATE, "KeelBase",
+                              _strResource.KB_FRAGMENT_FAILED, _strResource.KB_FRAGMENT_CONFLICT)
+    if plan == false then return false end
+    if plan == "declared" then return close("kbase01 is the site's own instance") end
+    if plan == "exists" then
+        if not pending then return true end
+        local subvms = installx.HostVMSubvmTypes(fragment, true)
+        if subvms == nil then
+            ErrorHint(_strResource.KB_FRAGMENT_FAILED .. fragment)
+            return false
+        end
+        if not DeclaresSubvm(subvms, KB_INSTANCE, "KeelBase") then
+            return close(fragment .. " no longer declares the KeelBase instance " .. KB_INSTANCE)
+        end
+        local standard, projectsDir = StandardProjectsDir()
+        if not standard then
+            return close("projects_dir is now " .. tostring(projectsDir) .. ", not seeding " .. KB_INSTANCE .. "'s ports")
+        end
+        return InstallKeelBaseDatabasePorts()
+    end
+    local standard, projectsDir = StandardProjectsDir()
+    if not standard then
+        return close("projects_dir is " .. tostring(projectsDir) .. ", not adding " .. KB_INSTANCE)
+    end
+    if state == "0" then
+        -- A repair: the ports first, the fragment last. Once the fragment is there a later run takes
+        -- the instance for the site's and seeds nothing, so a run that stops in between must leave
+        -- the fragment missing (and is then repeated in full).
+        installx.LogPrint("KeelBase migration done earlier: restoring " .. fragment .. ", fs01 left as it is")
+        return InstallKeelBaseDatabasePorts()
+               and CreateFragment(KB_FRAGMENT, KB_FRAGMENT_TEMPLATE, "KeelBase", _strResource.KB_FRAGMENT_FAILED)
+    elseif not pending then
+        local marked, markError = SetChecked(PRODUCT_KEY, ARCHIVE_PENDING, "1")
+        if not marked then
+            ErrorHint(markError)
+            return false
         end
     end
-    if overlaps == #names then
-        installx.LogPrint("FrontSensor instance already declared, not creating " .. fragment .. ": " .. table.concat(where, ", "))
+    return CreateFragment(KB_FRAGMENT, KB_FRAGMENT_TEMPLATE, "KeelBase", _strResource.KB_FRAGMENT_FAILED)
+           and InstallKeelBaseDatabasePorts()
+end
+
+-- The KeelHost control port of this installation (hostvm_info vmport of keelhost.xml), or nil.
+local function ControlPort()
+    local port = installx.HostVMInfoAttribute(Join(_dirHost, HOST_CONFIG), "vmport")
+    if type(port) == "string" and port:match("^%d+$") and tonumber(port) > 0 and tonumber(port) < 65536 then
+        return port
+    end
+    return nil
+end
+
+-- The string field `key` of the project in frontsensorctrl's "project download --json" output
+-- ({"errcode":0,"errdesc":"","data":{"project":...,"archiveUri":...,"sensors":[...]}}), decoded, or
+-- nil. Only the part before "sensors" is read: the project's own fields come first and the sensor
+-- list after them, and ProcessCaptureOutput keeps the first 64 KiB, so a big project's output is cut
+-- off in the list but still holds the field. A quote inside a value is escaped, so `,"key":"`
+-- cannot occur inside an earlier value.
+function JsonTopLevelString(output, key)
+    if type(output) ~= "string" or output:sub(1, 1) ~= "{" then return nil end
+    local list = output:find('"sensors":[', 1, true)
+    local head = list and output:sub(1, list - 1) or output
+    local marker = ',"' .. key .. '":"'
+    local start = head:find(marker, 1, true)
+    if start == nil then return nil end
+    local escapes = {['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t"}
+    local parts, i = {}, start + #marker
+    while i <= #head do
+        local c = head:sub(i, i)
+        if c == '"' then return table.concat(parts) end
+        if c == "\\" then
+            local e = head:sub(i + 1, i + 1)
+            if escapes[e] then
+                table.insert(parts, escapes[e])
+                i = i + 2
+            elseif e == "u" and head:sub(i + 2, i + 5):match("^%x%x%x%x$") then
+                local code = tonumber(head:sub(i + 2, i + 5), 16)
+                if code >= 128 then return nil end  -- frontsensorctrl escapes control characters only
+                table.insert(parts, string.char(code))
+                i = i + 6
+            else
+                return nil
+            end
+        else
+            table.insert(parts, c)
+            i = i + 1
+        end
+    end
+    return nil  -- the value is not terminated
+end
+
+-- fs01's archive_uri as the instance reports it (frontsensorctrl project download --json), or nil
+-- and why. The instance may still be starting right after "service start": a few tries.
+local ARCHIVE_QUERY_TRIES = 20
+local function ArchiveUriOf(ctl, host)
+    local cmd = '"' .. ctl .. '" ' .. FS_INSTANCE .. " project download --json --host " .. host
+    local why
+    for attempt = 1, ARCHIVE_QUERY_TRIES do
+        local code, output, truncated = installx.ProcessCaptureOutput(cmd, 30)
+        if code == 0 and type(output) == "string" then
+            local value = JsonTopLevelString(output, "archiveUri")
+            if value ~= nil then return value end
+            why = truncated and "the output was cut off before archiveUri" or "unexpected output"
+        else
+            why = "exit " .. tostring(code) .. (type(output) == "string" and (": " .. output:sub(1, 200)) or "")
+        end
+        if attempt < ARCHIVE_QUERY_TRIES then installx.Sleep(1000) end
+    end
+    return nil, why
+end
+
+-- FrontSensor archives to FrontAPC's own KeelBase by default: while the KeelBase migration is
+-- unfinished (ARCHIVE_PENDING "1", see InstallKeelBase), fs01's archive_uri is set to
+-- kbase://127.0.0.1:<control port>/kbase01 through frontsensorctrl, the port written out in full:
+-- a kbase:// address without one means 22500, another KeelHost's port. An archive_uri that is not
+-- empty is the site's and stays. Then the migration is marked done ("0", read back), so later runs
+-- leave fs01 alone even when the site clears its archive_uri. Without Tools\ (no frontsensorctrl)
+-- it stays unfinished for a later run that installs them. Returns true, or false and the message;
+-- the migration stays unfinished then, so running setup again is the retry.
+function DefaultArchiveToKeelBase()
+    local state, stateError = MigrationState()
+    if state == nil then return false, stateError .. _strResource.MIGRATION_AFTER_START end
+    if state ~= "1" then return true end
+    local ctl = Join(_dirTools, FS_CTL)
+    if not installx.FilePathExists(ctl) then
+        installx.LogPrint("No " .. ctl .. ": fs01's archive is left as it is until Tools are installed")
         return true
-    elseif overlaps > 0 then
-        ErrorHint(_strResource.FRAGMENT_CONFLICT .. table.concat(where, ", "))
-        return false
     end
-    local ok, copyError = installx.FilePathCopy(template, fragment, true)
-    if ok then
-        installx.LogPrint("Created FrontSensor instance config " .. fragment)
-        return true
+    local port = ControlPort()
+    local uri = "kbase://127.0.0.1:" .. tostring(port) .. "/" .. KB_INSTANCE
+    local by_hand = '"' .. ctl .. '" ' .. FS_INSTANCE .. ' project str archive-uri "' .. uri .. '" --host 127.0.0.1:' .. tostring(port)
+    local function fail(why)
+        return false, string.format(_strResource.ARCHIVE_DEFAULT_FAILED, FS_INSTANCE, uri, why, by_hand)
     end
-    -- CopyFile can leave a partial destination; one that already existed (ERROR_FILE_EXISTS,
-    -- ERROR_ALREADY_EXISTS) was written by someone else and is not ours to delete.
-    if copyError ~= 80 and copyError ~= 183 and installx.FilePathExists(fragment) then
-        installx.FilePathDelete(fragment)
+    if port == nil then return fail("no vmport in " .. Join(_dirHost, HOST_CONFIG)) end
+    local host = "127.0.0.1:" .. port
+    local current, why = ArchiveUriOf(ctl, host)
+    if current == nil then return fail(why) end
+    if current == "" then
+        local code, output = installx.ProcessCaptureOutput(by_hand, 60)
+        if code ~= 0 then
+            return fail("exit " .. tostring(code) .. (type(output) == "string" and (": " .. output:sub(1, 200)) or ""))
+        end
+        current, why = ArchiveUriOf(ctl, host)
+        if current ~= uri then return fail(current == nil and why or ("archive_uri is now " .. current)) end
+        installx.LogPrint("fs01 archives to " .. uri)
+    else
+        installx.LogPrint("Keep fs01's archive_uri " .. current)
     end
-    ErrorHint(_strResource.FRAGMENT_FAILED .. fragment)
-    return false
+    local done, problem = SetChecked(PRODUCT_KEY, ARCHIVE_PENDING, "0")
+    if not done then return false, problem end
+    return true
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -2260,6 +2582,11 @@ function PostSetup()
     if server and (not InstallHostConfig() or not InstallFrontSensorFragment()) then
         return false
     end
+    -- FrontAPC's own KeelBase (kbase01): its fragment and database ports; fs01 is pointed at it
+    -- once the service runs (DefaultArchiveToKeelBase).
+    if server and not InstallKeelBase() then
+        return false
+    end
 
     -- The files are in place: register them (uninstall entry included) before anything else can
     -- fail, so a failure below leaves an installation that setup repairs and the uninstaller removes.
@@ -2317,6 +2644,11 @@ function PostSetup()
         if not ServiceStaysRunning(_serviceName) then
             ErrorHint(string.format(_strResource.SERVICE_NOT_STARTED, _serviceName,
                                     tostring(installx.ServiceState(_serviceName)), Join(_dirHost, "log")))
+            return false
+        end
+        local archived, archiveError = DefaultArchiveToKeelBase()
+        if not archived then
+            ErrorHint(archiveError)
             return false
         end
     end
