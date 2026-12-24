@@ -148,6 +148,7 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
   - 登记里没有服务名，却有服务引用了本目录的 `Host\`（哪怕它叫 `FrontAPC`，要先恢复登记里的 `ServiceName`）；
   - `FrontAPC` 服务引用了本目录的 `Host\`，运行的却不是 `Host\KeelHost.exe`（或早期版本的 `Host\HostVM.exe`），
     例如包装程序、`Host\` 里别的程序、未展开的变量；
+  - `FrontAPC` 服务的注册表键存在却打不开；
   - 列不出完整的服务清单（PowerShell 运行失败、退出码不是 0、超时、输出被截断、有解析不了的行、结尾的计数缺失或对不上）。
 
   只有确定除了 `FrontAPC` 之外没有服务引用 `Host\`（登记里缺服务名时，要确定没有任何服务引用它），才继续。
@@ -160,14 +161,14 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
   `\\?\`、`\??\` 前缀、`C$` 管理共享都算同一个目录，而 `HostBackup\`、`Host.old\`、`Host.exe` 这类同前缀的名字不算。
   不用 `reg.exe`：它的输出按系统语言本地化、不展开变量，全部服务的值远超 `ProcessCaptureOutput` 的 64 KiB；也不用
   `sc.exe qc` 逐个查询：七百多个服务就要起七百多个进程，输出同样本地化，还看不到 `Parameters` 下包装程序的路径；
-  `Win32_Service` 的 `PathName` 也只有 `ImagePath`。打不开的键一律报出来，由 Lua 判断：
-  只有 Windows 自己锁住、管理员也打不开、又不含程序路径的几个键（实测 Windows Server 2025 上的
-  `mpssvc\Parameters\AppCs`、`mpssvc\Parameters\PortKeywords\*`、`BTHPORT\Parameters\Keys`、`NDIS\Parameters\Reserved`、
-  `PolicyAgent\Parameters\Cache`、`ExecutionContext\Parameters\Reserved\ExecutionContextProfiles\*`、`ADOVMPPackage\Final`，
-  加上任何服务直属的 `Security` 子键——只放二进制的安全描述符）在拒绝访问时跳过，并逐个写进日志；扫描期间被删掉的
-  键也跳过。其余打不开的键（服务键本身、`Parameters` 及其下任何子键、服务自定义的子键，以及拒绝访问以外的读取
-  错误）都按列不出处理，报错里写出键名。别的 Windows 版本若还有别的锁住的键，会在报错里看到它，核实后加进
-  `LOCKED_WITHOUT_PATHS`。
+  `Win32_Service` 的 `PathName` 也只有 `ImagePath`。读不了的键或值（拒绝访问、读取出错、扫描期间被删掉）一律报出来，
+  Lua 把完整键名和原因逐个写进安装 / 卸载日志（`Service scan: skipped ...`），然后跳过：是否有服务在用本目录，只看
+  读得到的内容（`ImagePath`、`Parameters` 等值）是否指向本目录。管理员也打不开的键因机器而异（Windows 自己锁的
+  防火墙缓存、蓝牙密钥、各服务的 `Security`，第三方软件锁的键），按名单放行在没见过的机器上会挡住安装。
+  唯一的例外是 `FrontAPC` 服务自己的顶层键：它存在却打不开时，既判断不了它是不是跑本目录的 `KeelHost.exe`，安装
+  也就没法决定替换还是保留它，卸载没法决定删不删它（删了 `Host\` 而服务还指着它）；这时安装和卸载都停下，界面
+  只说 `FrontAPC` 服务的键读不了，原因写进日志。`FrontAPC` 的子键（如 `Security`）读不了，照样只记日志。
+  扫描本身失败时界面只给一句短报错，具体原因（哪一步、退出码、哪一行解析不了）写进日志。
 
   归属只有一套判断：扫描同时取出 `FrontAPC` 服务展开后的 `ImagePath`，`ServiceRunsHost` 用与扫描相同的规范化规则
   判断它是不是本目录的 `KeelHost.exe`。安装的升级判断、停服前的归属检查、旧 `HostVM.exe` 的就地改配、装完后的核对，
