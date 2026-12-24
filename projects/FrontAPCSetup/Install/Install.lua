@@ -2168,88 +2168,85 @@ local function CreateFragment(fragmentRel, templateRel, label, failedText)
     return false
 end
 
--- The <subvm_info> elements of an instance fragment's text, outside its comments, each as
--- {first = <position of "<">, attributes = {{name, value, valueFirst, valueLast}, ...}}. Returns nil
--- and the reason when an element is not plain name="value" attributes (the text is then left alone).
-local function SubvmElements(text)
-    local elements, pos = {}, 1
+-- 020-frontsensor.xml as FrontAPCSetup wrote it (up to 1.26.12.30 with vmport="0"; after
+-- FixFrontSensorPort with FS_PORT), reduced by FragmentShape: the root and fs01's declaration as
+-- its only child, the attributes in the template's order.
+local FS_SHAPE = '<hostvm_fragment><subvm_info vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm" vmaddr="" vmport="%s"/></hostvm_fragment>'
+
+-- A fragment's text reduced to compare it with FS_SHAPE: comments taken out, white space
+-- normalised (none between tags, one between attributes, none around "=" or before "/>"), a
+-- UTF-8 byte order mark dropped. Everything else stays, so CDATA, nested or repeated elements,
+-- other or repeated attributes, single quotes or an XML declaration make it differ. Returns nil
+-- and the reason for a comment that is not closed.
+local function FragmentShape(text)
+    local parts, pos = {}, 1
     while true do
-        local comment = text:find("<!--", pos, true)
-        local element = text:find("<subvm_info", pos, true)
-        if element == nil then return elements end
-        if comment and comment < element then
-            local close = text:find("-->", comment + 4, true)
-            if close == nil then return nil, "an unterminated comment" end
-            pos = close + 3
-        else
-            -- name="value" or name='value' pairs, each after white space, up to "/>" or ">".
-            local attributes, at = {}, element + #"<subvm_info"
-            while true do
-                local stop = text:match("^%s*/?>()", at)
-                if stop then
-                    pos = stop
-                    break
-                end
-                local name, quote, valueFirst = text:match("^%s+([%w_:%.%-]+)%s*=%s*([\"'])()", at)
-                if name == nil then return nil, "a <subvm_info> it cannot read" end
-                local close = text:find(quote, valueFirst, true)
-                if close == nil then return nil, "an unterminated <subvm_info>" end
-                table.insert(attributes, {name, text:sub(valueFirst, close - 1), valueFirst, close - 1})
-                at = close + 1
-            end
-            table.insert(elements, {first = element, attributes = attributes})
+        local first = text:find("<!--", pos, true)
+        if first == nil then
+            table.insert(parts, text:sub(pos))
+            break
         end
+        local close = text:find("-->", first + 4, true)
+        if close == nil then return nil, "it has an unterminated comment" end
+        table.insert(parts, text:sub(pos, first - 1))
+        table.insert(parts, " ")
+        pos = close + 3
     end
+    local shape = table.concat(parts):gsub("^\239\187\191", "")
+    shape = shape:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", ""):gsub("> <", "><")
+    shape = shape:gsub(" ?= ?", "="):gsub(" ?/>", "/>")
+    return shape
 end
 
--- The value of attribute `name` among the attributes of SubvmElements, or nil.
-local function SubvmAttribute(element, name)
-    for _, attribute in ipairs(element.attributes) do
-        if attribute[1] == name then return attribute[2], attribute end
-    end
-    return nil
-end
-
--- The text of 020-frontsensor.xml with fs01's vmport="0" changed to FS_PORT, a comment saying so
--- put before the element. Returns nil and the reason to leave the text as it is: fs01 not declared
--- there exactly once as FrontSensor, or with a vmport other than "0" (the site's, or FS_PORT
--- already).
+-- The text of 020-frontsensor.xml with fs01's vmport="0" changed to FS_PORT and a comment saying
+-- so put before the element, when the fragment is exactly what FrontAPCSetup wrote (FS_SHAPE with
+-- "0": nothing but comments and white space differ). Any other fragment is the site's, or not one
+-- this setup can be sure of, and is left as it is: returns nil and the reason.
 function FrontSensorPortFixed(text)
-    local elements, problem = SubvmElements(text)
-    if elements == nil then return nil, "it has " .. problem end
-    local found
-    for _, element in ipairs(elements) do
-        if SubvmAttribute(element, "vmname") == FS_INSTANCE then
-            if found then return nil, FS_INSTANCE .. " is declared more than once" end
-            found = element
+    local shape, problem = FragmentShape(text)
+    if shape == nil then return nil, problem end
+    if shape == FS_SHAPE:format(FS_PORT) then return nil, FS_INSTANCE .. " already has vmport=\"" .. FS_PORT .. "\"" end
+    if shape ~= FS_SHAPE:format("0") then
+        return nil, "it is not the fragment FrontAPCSetup wrote (only " .. FS_INSTANCE
+                    .. ", as FrontSensor, with vmport=\"0\"), so its vmport is the site's"
+    end
+    -- That shape has one <subvm_info outside the comments, with one vmport="0".
+    local element, pos = nil, 1
+    while element == nil do
+        local comment = text:find("<!--", pos, true)
+        local found = text:find("<subvm_info", pos, true)
+        if comment and comment < found then
+            pos = text:find("-->", comment + 4, true) + 3
+        else
+            element = found
         end
     end
-    if found == nil then return nil, "it does not declare " .. FS_INSTANCE end
-    if tostring(SubvmAttribute(found, "vmtype")):lower() ~= "frontsensor" then
-        return nil, FS_INSTANCE .. " is not of vmtype FrontSensor there"
-    end
-    local port, attribute = SubvmAttribute(found, "vmport")
-    if port ~= "0" then
-        return nil, FS_INSTANCE .. " has vmport=\"" .. tostring(port) .. "\""
-               .. (port == FS_PORT and "" or ", the site's")
-    end
-    local lineStart = found.first
+    local close = text:find("/>", element, true)
+    local first, last = text:sub(element, close):find('vmport%s*=%s*"0"')
+    local zero = element + last - 2
+    local lineStart = element
     while lineStart > 1 and text:sub(lineStart - 1, lineStart - 1):match("[ \t]") do lineStart = lineStart - 1 end
-    local indent = text:sub(lineStart, found.first - 1)
+    local indent = text:sub(lineStart, element - 1)
+    if lineStart > 1 and text:sub(lineStart - 1, lineStart - 1):match("[\r\n]") == nil then indent = "" end
     local newline = text:find("\r\n", 1, true) and "\r\n" or "\n"
     local note = "<!-- FrontAPCSetup changed vmport from \"0\" (KeelHost's automatic range, beside the "
                  .. "HostVM instances' 225xx) to " .. FS_PORT .. ", fs01's fixed port in FrontAPC's range 7840-7849. -->"
-    if text:sub(1, lineStart - 1):match("[\r\n]$") == nil and lineStart > 1 then indent = "" end
-    return text:sub(1, found.first - 1) .. note .. newline .. indent
-           .. text:sub(found.first, attribute[3] - 1) .. FS_PORT .. text:sub(attribute[4] + 1)
+    local fixed = text:sub(1, element - 1) .. note .. newline .. indent .. text:sub(element, zero - 1)
+                  .. FS_PORT .. text:sub(zero + 1)
+    if FragmentShape(fixed) ~= FS_SHAPE:format(FS_PORT) then
+        return nil, "the change would not give the fragment FrontAPCSetup writes now"
+    end
+    return fixed
 end
 
 -- An existing 020-frontsensor.xml is the site's, but the vmport="0" an earlier FrontAPCSetup wrote
--- for fs01 is this setup's default, not a choice: it is changed to FS_PORT (FrontSensorPortFixed).
--- Any other value stays. The fragment is rewritten whole (FileWriteText: a flushed temporary file
--- renamed over it), so an interrupted run leaves the old or the new fragment, never half of one,
--- and the next run finishes the change (or finds FS_PORT and leaves it). Never fails setup: a
--- fragment it cannot read or write is logged and fs01 keeps its automatic port until setup runs again.
+-- for fs01 is this setup's default, not a choice: when the fragment is still exactly what it
+-- wrote (FrontSensorPortFixed) and KeelHost's own reader agrees that it declares fs01 alone, as
+-- FrontSensor, the value becomes FS_PORT. Any other fragment stays as it is, logged with the
+-- reason. The fragment is rewritten whole (FileWriteText: a flushed temporary file renamed over
+-- it), so an interrupted run leaves the old or the new fragment, never half of one, and the next
+-- run finishes the change (or finds FS_PORT and leaves it). Never fails setup: a fragment it
+-- cannot read or write is logged and fs01 keeps its automatic port until setup runs again.
 local function FixFrontSensorPort()
     local fragment = Join(_dirHost, FS_FRAGMENT)
     local text, readError = installx.FileReadText(fragment)
@@ -2259,6 +2256,12 @@ local function FixFrontSensorPort()
         return
     end
     local fixed, why = FrontSensorPortFixed(text)
+    if fixed ~= nil then
+        local subvms = installx.HostVMSubvmTypes(fragment, true)
+        if subvms == nil or #subvms ~= 1 or not DeclaresSubvm(subvms, FS_INSTANCE, "FrontSensor") then
+            fixed, why = nil, "KeelHost's reader does not find " .. FS_INSTANCE .. " alone in it"
+        end
+    end
     if fixed == nil then
         installx.LogPrint("fs01 port: " .. fragment .. " kept, " .. why)
         return

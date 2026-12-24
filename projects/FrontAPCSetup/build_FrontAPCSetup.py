@@ -629,11 +629,16 @@ def port_plan(host_config, fs_fragment=FRAGMENT_TEMPLATE, kb_fragment=KB_FRAGMEN
             value if isinstance(value, int) and not isinstance(value, bool) else None)
 
     def subvm_port(path, name):
-        ports = [e.get("vmport") for e in ElementTree.parse(path).getroot().iter("subvm_info")
-                 if e.get("vmname") == name]
+        # As KeelHost reads a fragment: the root <hostvm_fragment> and its direct <subvm_info>
+        # children only (a nested or CDATA sample declares nothing).
+        root = ElementTree.parse(path).getroot()
+        if root.tag != "hostvm_fragment":
+            return None
+        ports = [e.get("vmport") for e in root.findall("subvm_info") if e.get("vmname") == name]
         return number(ports[0]) if len(ports) == 1 else None
 
-    info = ElementTree.parse(host_config).getroot().find("hostvm_info")
+    host_root = ElementTree.parse(host_config).getroot()
+    info = host_root.find("hostvm_info") if host_root.tag == "hostvm_server" else None
     kb = json.loads(Path(kb_ports).read_text(encoding="utf-8-sig"))
     return {
         "control": number(info.get("vmport")) if info is not None else None,

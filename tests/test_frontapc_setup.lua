@@ -1104,7 +1104,7 @@ local templateText = templateFile:read("a")
 templateFile:close()
 install({args = {s = true}})
 local kept, keptWhy = FrontSensorPortFixed(templateText)
-check(kept == nil and keptWhy == 'fs01 has vmport="7845"' and templateText:find(NEW_ELEMENT, 1, true)
+check(kept == nil and keptWhy == 'fs01 already has vmport="7845"' and templateText:find(NEW_ELEMENT, 1, true)
       and not templateText:find('vmport="0" />', 1, true), "the shipped template declares fs01 on 7845: " .. tostring(keptWhy))
 local kbTemplateFile = assert(io.open("projects/FrontAPCSetup/dist/030-kbase.xml.template", "rb"))
 check(kbTemplateFile:read("a"):find('vmname="kbase01" vmpath="kbase" vmaddr="" vmport="7844"', 1, true), "kbase01 stays on 7844")
@@ -1143,46 +1143,72 @@ check(DeclaresSubvmOf(FS_FRAGMENT, "fs01") and FrontSensorPortFixed(fixed) == ni
 -- Running setup again (the next upgrade or a repair): found on 7845, left as it is.
 logs = {}
 check(runSetup() == true and fsFragment() == fixed and writesOf(FS_FRAGMENT) == 0
-      and loggedWith('fs01 has vmport="7845"'), "running setup again: nothing to change, nothing written")
+      and loggedWith('fs01 already has vmport="7845"'), "running setup again: nothing to change, nothing written")
 -- From the first FrontAPC (no KeelBase yet): fs01 gets 7845 and kbase01 arrives in the same run.
 upgradeFromV1()
 contents[lower(FS_FRAGMENT)] = OLD_FS_FRAGMENT
 check(runSetup() == true and fsFragment():find(NEW_ELEMENT, 1, true) and exists(KB_FRAGMENT) and fsArchive == KB_URI
       and pending() == "0", "upgrade from v1: fs01 on 7845 and kbase01 added: " .. table.concat(errors, ";"))
 
--- A value the site set is kept: another port, a port of the auto range, or one in single quotes.
-for _, port in ipairs({"7846", "22600", "7845 "}) do
-    local text = OLD_FS_FRAGMENT:gsub('vmport="0" />', 'vmport="' .. port .. '" />')
+-- Only the fragment FrontAPCSetup wrote is changed (review round 1, P2): the same root, fs01 as its
+-- only child with the template's attributes in order and vmport="0"; comments and white space may
+-- differ. Everything else is the site's (or not certain) and stays, logged with the reason.
+local NOT_OURS = "it is not the fragment FrontAPCSetup wrote (only fs01, as FrontSensor, with vmport=\"0\"), so its vmport is the site's"
+local function leftAlone(text, why, label, setup)
     upgradeWithFragment(text)
+    if setup then setup() end
     check(runSetup() == true and fsFragment() == text and writesOf(FS_FRAGMENT) == 0
-          and loggedWith('fs01 has vmport="' .. port .. '", the site\'s'), "the site's vmport " .. port .. " kept")
+          and loggedWith("fs01 port: " .. FS_FRAGMENT .. " kept, " .. why), "left alone, " .. label)
 end
--- Single quotes and other attribute orders are still read: a vmport='0' of this setup's fs01 is fixed.
-upgradeWithFragment("<hostvm_fragment>\n  <subvm_info vmport='0' vmname='fs01' vmtype='frontsensor' vmpath='_config.zssm'/>\n</hostvm_fragment>\n")
-check(runSetup() == true and fsFragment() == "<hostvm_fragment>\n  <!-- FrontAPCSetup changed vmport from \"0\" (KeelHost's automatic range, beside the HostVM instances' 225xx) to 7845, fs01's fixed port in FrontAPC's range 7840-7849. -->\n  <subvm_info vmport='7845' vmname='fs01' vmtype='frontsensor' vmpath='_config.zssm'/>\n</hostvm_fragment>\n",
-      "single-quoted vmport='0' fixed, LF kept: " .. tostring(fsFragment()))
--- Edited fragments this setup does not recognise as its own fs01 are left whole.
-local LEFT_ALONE = {
-    {"<hostvm_fragment><!-- <subvm_info vmname=\"fs01\" vmtype=\"FrontSensor\" vmport=\"0\"/> -->"
-     .. "<subvm_info vmtype=\"FrontSensor\" vmname=\"fs02\" vmpath=\"a.zssm\" vmport=\"0\"/></hostvm_fragment>",
-     "it does not declare fs01", "fs01 only in a comment (fs02 has 0: not this setup's)"},
-    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmpath=\"a.zssm\" vmport=\"0\"/>"
-     .. "<subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmpath=\"b.zssm\" vmport=\"0\"/></hostvm_fragment>",
-     "fs01 is declared more than once", "fs01 twice"},
-    {"<hostvm_fragment><subvm_info vmtype=\"PyVM\" vmname=\"fs01\" vmpath=\"a.py\" vmport=\"0\"/></hostvm_fragment>",
-     "fs01 is not of vmtype FrontSensor there", "fs01 of another vmtype"},
-    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmpath=\"_config.zssm\"/></hostvm_fragment>",
-     'fs01 has vmport="nil", the site\'s', "no vmport attribute"},
-    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmport=0 /></hostvm_fragment>",
-     "it has a <subvm_info> it cannot read", "unquoted value"},
-    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmport=\"0", "it has an unterminated <subvm_info>", "cut off"},
-    {"<hostvm_fragment><!-- <subvm_info vmname=\"fs01\" vmport=\"0\"/>", "it has an unterminated comment", "unterminated comment"},
+-- A value the site set: another port, a port of the auto range, a padded value.
+for _, port in ipairs({"7846", "22600", "7845 ", ""}) do
+    leftAlone(OLD_FS_FRAGMENT:gsub('vmport="0" />', 'vmport="' .. port .. '" />'), NOT_OURS, "the site's vmport '" .. port .. "'")
+end
+-- White space and comments are not part of the shape: re-indented, attributes over several lines,
+-- spaces around "=", "/>" without a space, LF line ends, a byte order mark, comments of the site.
+local T = '<subvm_info vmname="fs01" vmtype="FrontSensor" vmport="0"/>'
+local RESHAPED = "\239\187\191<hostvm_fragment>\n<!-- site: fs01 stays here -->\n\t<subvm_info vmtype = \"FrontSensor\"\n\t    vmname=\"fs01\"  vmpath=\"_config.zssm\"\n\t    vmaddr=\"\" vmport = \"0\"/>\n  <!-- end -->\n</hostvm_fragment>\n"
+upgradeWithFragment(RESHAPED)
+check(runSetup() == true and fsFragment() == RESHAPED:gsub('vmport = "0"', 'vmport = "7845"'):gsub("\t<subvm_info",
+          "\t<!-- FrontAPCSetup changed vmport from \"0\" (KeelHost's automatic range, beside the HostVM instances' 225xx) to 7845, fs01's fixed port in FrontAPC's range 7840-7849. -->\n\t<subvm_info", 1),
+      "white space and comments of the site do not matter; LF, tab indent and BOM kept: " .. tostring(fsFragment()))
+-- Shapes that are not this setup's, among them the reviewer's: the declaration in CDATA or nested
+-- in another element (not KeelHost's direct child, so not in effect), the real one beside such a
+-- sample, a repeated vmport, single quotes, another attribute order or an extra attribute, an
+-- XML declaration, another root, fs01 twice, another vmtype, no vmport, fs02 with fs01 only in a
+-- comment, broken text.
+local OLD_T = OLD_ELEMENT
+local NOT_OUR_SHAPES = {
+    {"<hostvm_fragment><![CDATA[" .. T .. "]]></hostvm_fragment>", "declaration in CDATA"},
+    {"<hostvm_fragment><disabled>" .. T .. "</disabled></hostvm_fragment>", "declaration nested in another element"},
+    {"<hostvm_fragment><disabled>" .. OLD_T .. "</disabled>" .. OLD_T .. "</hostvm_fragment>", "a nested sample beside the real declaration"},
+    {"<hostvm_fragment><![CDATA[" .. OLD_T .. "]]>" .. OLD_T .. "</hostvm_fragment>", "a CDATA sample beside the real declaration"},
+    {OLD_FS_FRAGMENT:gsub('vmport="0" />', 'vmport="0" vmport="7846" />'), "a repeated vmport"},
+    {OLD_FS_FRAGMENT:gsub('vmport="0" />', 'vmport="7846" vmport="0" />'), "a repeated vmport, 0 second"},
+    {OLD_FS_FRAGMENT:gsub('"', "'"), "single quotes"},
+    {"<hostvm_fragment><subvm_info vmport=\"0\" vmtype=\"FrontSensor\" vmname=\"fs01\" vmpath=\"_config.zssm\" vmaddr=\"\" /></hostvm_fragment>", "another attribute order"},
+    {OLD_FS_FRAGMENT:gsub('vmaddr=""', 'vmaddr="10.0.0.5"'), "another vmaddr"},
+    {OLD_FS_FRAGMENT:gsub('vmport="0" />', 'vmport="0" threads="4" />'), "an extra attribute"},
+    {'<?xml version="1.0" encoding="utf-8"?>\r\n' .. OLD_FS_FRAGMENT, "an XML declaration"},
+    {OLD_FS_FRAGMENT:gsub("hostvm_fragment", "hostvm_server"), "another root"},
+    {"<hostvm_fragment>" .. OLD_T .. OLD_T .. "</hostvm_fragment>", "fs01 twice"},
+    {OLD_FS_FRAGMENT:gsub('vmtype="FrontSensor"', 'vmtype="PyVM"'), "another vmtype"},
+    {OLD_FS_FRAGMENT:gsub(' vmport="0"', ""), "no vmport"},
+    {"<hostvm_fragment><!-- " .. OLD_T .. " --><subvm_info vmtype=\"FrontSensor\" vmname=\"fs02\" vmpath=\"_config.zssm\" vmaddr=\"\" vmport=\"0\" /></hostvm_fragment>", "fs02, fs01 only in a comment"},
+    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmport=0 /></hostvm_fragment>", "unquoted value"},
+    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmport=\"0", "cut off"},
 }
-for _, case in ipairs(LEFT_ALONE) do
-    upgradeWithFragment(case[1])
-    check(runSetup() == true and fsFragment() == case[1] and writesOf(FS_FRAGMENT) == 0
-          and loggedWith("fs01 port: " .. FS_FRAGMENT .. " kept, " .. case[2]), "left alone, " .. case[3])
+for _, case in ipairs(NOT_OUR_SHAPES) do
+    check(FrontSensorPortFixed(case[1]) == nil, "not this setup's shape: " .. case[2])
+    leftAlone(case[1], NOT_OURS, case[2])
 end
+leftAlone("<hostvm_fragment><!-- " .. OLD_T, "it has an unterminated comment", "unterminated comment")
+-- The text is this setup's, but KeelHost's reader does not see fs01 alone (cannot read it, or
+-- reads another declaration): left alone as well.
+leftAlone(OLD_FS_FRAGMENT, "KeelHost's reader does not find fs01 alone in it", "KeelHost cannot read it",
+          function() subvms[lower(FS_FRAGMENT)] = false end)
+leftAlone(OLD_FS_FRAGMENT, "KeelHost's reader does not find fs01 alone in it", "KeelHost reads two declarations",
+          function() subvms[lower(FS_FRAGMENT)] = {"fs01", "fs02"} end)
 -- fs01 declared by the site elsewhere (no 020): no fragment is created or rewritten.
 upgradeMigrated()
 addFile(KB_CONFIG)

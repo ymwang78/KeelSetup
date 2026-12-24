@@ -237,17 +237,27 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
 1.26.12.30 及以前的安装包给 fs01 写的是 `vmport="0"`（自动端口，落在 HostVM 的 225xx 段）。`020-frontsensor.xml`
 归现场，但这个 `0` 是安装包的默认值、不是现场的选择，所以升级和修复时：
 
-- `keelhost.d\020-frontsensor.xml` 里恰好声明了一次 `vmname="fs01"`、`vmtype="FrontSensor"`，`vmport` 是 `"0"`：
-  只把这个值改成 `7845`，并在它前面加一行注释说明是安装程序改的，其余文字（包括原注释里的 `vmport="0"`）一字不动，
-  换行符照旧；安装日志记一条 `fs01 port: changed vmport="0" (automatic) to vmport="7845" in ...`。在启动服务之前做，
+- 只认安装包自己写出的形状：`keelhost.d\020-frontsensor.xml` 去掉注释、把空白规范化（标签之间不算、属性之间算一个、
+  `=` 两边和 `/>` 前不算，UTF-8 BOM 不算）以后，必须正好是
+  `<hostvm_fragment><subvm_info vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm" vmaddr="" vmport="0"/></hostvm_fragment>`，
+  而且 KeelHost 自己的读取（`HostVMSubvmTypes`，只看根下的直接子元素）也只读到 fs01 一个、类型 FrontSensor。这时只把这个
+  `0` 改成 `7845`，并在元素前加一行注释说明是安装程序改的，其余文字（包括注释、原注释里的 `vmport="0"`、缩进、换行符、
+  BOM）一字不动；安装日志记一条 `fs01 port: changed vmport="0" (automatic) to vmport="7845" in ...`。在启动服务之前做，
   服务起来时就在 7845 上。
-- `vmport` 是别的值（现场改过，比如 7846 或 22600）、没有 `vmport`、fs01 声明了不止一次、类型不是 FrontSensor、
-  片段里没有 fs01（现场在别的片段里声明了它），或片段读不懂：一律不动，日志记一条 `fs01 port: ... kept, <原因>`。
+- 其它形状一律不动，日志记一条 `fs01 port: ... kept, <原因>`：`vmport` 是别的值（7846、22600、空值）或没有 `vmport`；
+  属性顺序、引号、多出或重复的属性（如再写一个 `vmport`）、`vmaddr` 不同；声明放在 CDATA 里或嵌在别的元素里（KeelHost
+  不认，不生效），或真实声明旁边还有这样的样例；fs01 声明了不止一次、类型不是 FrontSensor、片段里没有 fs01（现场在别的
+  片段里声明了它）；多了 XML 声明、根元素不同、注释没闭合、片段读不懂；或者 KeelHost 的读取结果与文本不一致。
+  不做通用的 XML 文本定位，所以不会去改不生效的文字；吃不准的一律留给现场。
   现场要让 fs01 用自动端口，把它声明在别的片段里（不是 `020-frontsensor.xml`）。
 - 片段是整份改写的（同目录临时文件刷盘后改名覆盖），中断只会留下旧片段或新片段；重跑时旧的照样改、新的已是 7845
   不再动，所以不用另记迁移状态。
 - 这一步不会让安装失败：片段读不出来或写不进去时只记日志，fs01 暂时还是自动端口，下次运行安装包再改。
 - 从 `hostvm.d\` 迁过来的旧片段先照常迁到 `keelhost.d\`，再按上面处理。
+- **升级验收**：端口改成固定的 7845 以后，fs01 在 7845 被别的程序占着时起不来，而迁移已做完的升级不会报错（见“已知限制”）。
+  所以升级后请核验 fs01：`Tools\frontsensorctrl.exe fs01 project status --host 127.0.0.1:7840` 应报 `deployed`，并且
+  7845 由 `Host\KeelHost.exe` 监听（`netstat -ano | findstr :7845`）。不是的话，看 `Host\log\fs01-*.log` 有没有
+  `EADDRINUSE`；释放端口后重启 FrontAPC 服务（`sc.exe stop FrontAPC`、`sc.exe start FrontAPC`）或重跑安装包，再核验一次。
 
 ## FrontAPC 自带的 KeelBase
 
@@ -302,7 +312,7 @@ KeelBase 装进 FrontAPC 自己的 KeelHost（服务 `FrontAPC`），不另开�
   “导入授权”。授权文件在 `Data\kbase01\license\`，与官方 KeelBase 的 `C:\KeelCon\KeelBase\Data\kbase01\license\`
   互不相干，安装包不带也不复制任何授权文件。
 - **卸载**：`Data\kbase01\`（数据和授权）与 `Data\` 下其他内容一样保留。
-- **与官方 KeelBase 的隔离**：服务（`FrontAPC` 对 `KeelBase`）、端口（7840–7843 对 7820–7829）、数据目录
+- **与官方 KeelBase 的隔离**：服务（`FrontAPC` 对 `KeelBase`）、端口（7840–7845 对 7820–7829）、数据目录
   （`C:\FrontAPC\Data\kbase01` 对 `C:\KeelCon\KeelBase\Data\kbase01`）、注册表（`Software\FrontAPC` 对
   `Software\TaijiControl\KeelBase`）、PATH（只有 `<安装目录>\Tools`）都分开；不装证书，不写密钥。唯一共用的是
   KeelBasePlugin 的用户设置 `HKCU\Software\KeelCon\KeelBasePlugin`（组织名写死在插件里，见“已知限制”）。
@@ -536,8 +546,10 @@ tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest
 - 路径写法：短文件名、`..`、`.`、结尾点或空格、`\\`、UNC 都拒绝；
 - 服务归属检查、fs01 片段、服务显示名和描述、注册表只写 `Software\FrontAPC`、快捷方式及其记录；
 - fs01 的固定端口：新装和修复生成的片段是 7845（随包模板）；升级时早先的 `vmport="0"` 改成 7845、记日志、在服务启动前、
-  其余文字不变（CRLF / LF、单引号写法都认）；现场改过的值（7846、22600 等）、没有 fs01、fs01 重复、类型不对、片段读不懂、
-  fs01 在现场别的片段里都不动；重跑不再改写；写不进去、读不出来只记日志、安装照常，重跑补上；`hostvm.d\` 迁来的旧片段同样改；
+  其余文字不变（CRLF / LF、制表符缩进、BOM、现场加的注释、属性跨行和 `=` 两边的空白都不影响）；只认安装包写出的形状：
+  现场改过的值（7846、22600、空值）、没有 vmport、重复的 vmport、单引号、属性顺序不同、多出属性、CDATA 或嵌套元素里的
+  声明（评审 Round 1 复现的几种，含真实声明旁边另有样例）、XML 声明、别的根元素、没有 fs01、fs01 重复、类型不对、注释没闭合、
+  片段读不懂、KeelHost 的读取结果不一致、fs01 在现场别的片段里都不动、记原因；重跑不再改写；写不进去、读不出来只记日志、安装照常，重跑补上；`hostvm.d\` 迁来的旧片段同样改；
   端口被占（服务起来后又停下）时报错，提示和日志列出 7840–7845，安装程序不自己探测端口；fs01 不应答时设归档的报错指向 7845；
 - 自带的 KeelBase：首次安装和从 #38 升级都生成 kbase01 片段和端口种子、把 fs01 的归档设成 kbase01，迁移记录先于片段写入；
   现场已有归档地址、已有 `kbase_server.json`、已声明 KeelBase 类型的 kbase01 时不动、也不写端口；没有迁移记录的 030 片段不碰；
@@ -573,7 +585,8 @@ tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest
 - kbase01 的 OPC DA 要是现场打开，会与官方 KeelBase 抢同一个 ProgID；默认关着。
 - 实例端口 7842–7845 被别的程序占着时，KeelHost 服务照常运行、对应实例起不来，也不会自己重试。kbase 迁移已做完的
   升级和修复不会发现这件事（安装报成功），只有实例日志里有 `EADDRINUSE`。按 Owner 的决定，安装程序不加端口探测、
-  不加新的失败条件。
+  不加新的失败条件；升级后按“fs01 的实例端口”里的“升级验收”核验 fs01。以后若要增强，可在服务启动后经 7840 对 fs01
+  做有时限的只读状态查询、失败只记警告、不改退出码（评审 Round 1 的建议，未做）。
 - Python 只有标准库：脚本沙箱只允许标准库模块，所以不带 TaijiMPC6 那份 WinPy313 的第三方包。
 - 不签名，也不接 KeelLock，与 TaijiMPC6 相同。FrontSensor 没有授权检查。
 - 建模器主线上的 `FrontSensor_zh_CN.ts` 还没有译文，界面是英文。

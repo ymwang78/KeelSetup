@@ -511,6 +511,29 @@ class PortPlanTest(unittest.TestCase):
                                 encoding="utf-8")
             self.assertIsNone(builder.port_plan(builder.HOST_CONFIG_SEED, fs_fragment=fragment)["fs01 RPC"])
 
+    def test_only_the_roots_direct_children_count(self):
+        # Review round 1: a nested or CDATA sample is not a declaration, and another root is not a fragment.
+        with tempfile.TemporaryDirectory() as work:
+            fragment = Path(work) / "f.xml"
+            cases = {
+                '<hostvm_fragment><disabled><subvm_info vmname="fs01" vmport="7845"/></disabled></hostvm_fragment>': None,
+                '<hostvm_fragment><![CDATA[<subvm_info vmname="fs01" vmport="7845"/>]]></hostvm_fragment>': None,
+                '<hostvm_server><subvm_info vmname="fs01" vmport="7845"/></hostvm_server>': None,
+                '<hostvm_fragment><disabled><subvm_info vmname="fs01" vmport="0"/></disabled>'
+                '<subvm_info vmname="fs01" vmport="7845"/></hostvm_fragment>': 7845,
+            }
+            for text, expected in cases.items():
+                fragment.write_text(text, encoding="utf-8")
+                self.assertEqual(builder.port_plan(builder.HOST_CONFIG_SEED, fs_fragment=fragment)["fs01 RPC"], expected, text)
+
+    def test_host_config_with_another_root_reads_as_none(self):
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work) / "keelhost.xml"
+            config.write_text('<other><hostvm_info vmport="7840" stormport="7841"/></other>', encoding="utf-8")
+            plan = builder.port_plan(config)
+            self.assertIsNone(plan["control"])
+            self.assertIsNone(plan["events"])
+
 
 if __name__ == "__main__":
     unittest.main()
