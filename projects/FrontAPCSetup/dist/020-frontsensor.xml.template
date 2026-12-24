@@ -1,0 +1,13 @@
+<hostvm_fragment>
+    <!-- The FrontSensor instance of FrontAPCSetup. Install.lua copies this template to
+         020-frontsensor.xml on the first install; from then on 020-frontsensor.xml belongs to the
+         site and upgrades keep it.
+         vmtype="FrontSensor": the only vmtype FrontAPC's KeelHost provides (modules\FrontSensor).
+         vmname="fs01": the instance and its project directory, <projects_dir of keelhost.xml>\fs01.
+         vmpath="_config.zssm": the project file in that directory, FrontSensor's default name (KeelHost
+         requires the attribute); an empty default project is created on the first start.
+         vmaddr="": listen on the host interfaces so clients can reach the advertised RPC port.
+         vmport="0": KeelHost picks the instance port; KeelDeck and frontsensorctrl find it through
+         the control port 7840. A site that needs a fixed port uses 7842-7849. -->
+    <subvm_info vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm" vmaddr="" vmport="0" />
+</hostvm_fragment>
