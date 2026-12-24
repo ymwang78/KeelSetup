@@ -145,11 +145,18 @@ def distribution(site, name, module):
     payload = {k: v for k, v in files.items() if k.startswith(module + "/")}
     return version(meta["Version"]), info, payload, meta
 
-def sync_winpy(archive, sources, tmp):
+
+def contract(meta):
+    return meta["Requires-Python"], sorted(meta.get_all("Requires-Dist", []))
+
+
+def sync_winpy(archive, sources, tmp, previous=None):
     masks = [(SITE / mask).as_posix() for name, module in (CLIENT | SIM).items()
              for mask in (module, name + "-*.dist-info")]
     local = tmp / "local"
     extract(archive, local, masks)
+    if previous is not None and previous.exists():
+        extract(previous, tmp / "previous", masks)
     remove, add, expected = [], [], {}
     for name, module in (CLIENT | SIM).items():
         old, info, payload, meta = distribution(local / SITE, name, module)
@@ -157,11 +164,19 @@ def sync_winpy(archive, sources, tmp):
         new, new_info, fresh, new_meta = distribution(src, name, module)
         print(f"{name} local={info.name} official={new_info.name}", flush=True)
         require(old != new or payload == fresh, f"Different payload at the same version: {name}")
+        if new >= old:
+            require(old[0] == new[0] and contract(meta) == contract(new_meta),
+                    f"New dependency contract requires review: {name}")
+        if previous is not None and previous.exists():
+            prior, _, prior_files, prior_meta = distribution(tmp / "previous" / SITE, name, module)
+            final, final_files = (new, fresh) if new > old else (old, payload)
+            final_meta = new_meta if new > old else meta
+            require(final[0] == prior[0] and contract(prior_meta) == contract(final_meta),
+                    f"Rebuilt dependency contract requires review: {name}")
+            require(final > prior or (final == prior and final_files == prior_files),
+                    f"Rebuilt WinPy would downgrade or replace the same version of {name}")
         if new <= old:
             continue
-        require(old[0] == new[0] and meta["Requires-Python"] == new_meta["Requires-Python"] and
-                meta.get_all("Requires-Dist") == new_meta.get_all("Requires-Dist"),
-                f"New dependency contract requires review: {name}")
         expected[name] = (new, fresh)
         remove.extend([SITE / module, SITE / info.name])
         for folder in (module, new_info.name):
@@ -231,7 +246,7 @@ def apply_changes(changes, tmp):
                 shutil.copyfile(source, candidate)
                 require(sha(candidate) == sha(source), f"Copy failed: {dest}")
                 os.replace(candidate, dest)
-            backups.append((backup, dest))
+                backups.append((backup, dest))
             print(f"Updated {dest} SHA256={sha(dest)}", flush=True)
     except Exception:
         for backup, dest in reversed(backups):
@@ -301,10 +316,11 @@ def sync(stage, res, cache, before_rebuild=False, after_rebuild=False):
                 require(distribution(site, "taiji_pysimulator", "pySimulator")[0] == version(tag),
                         "PYSim version mismatch")
             sources.update(dict.fromkeys(packages, site))
-        archive = res / "WinPy313.7z"
+        previous = res / "WinPy313.7z" if after_rebuild else None
+        archive = (stage if after_rebuild else res) / "WinPy313.7z"
         require(not after_rebuild or not changes,
                 "Native components changed during --rebuildAll. Restart the build.")
-        staged = None if before_rebuild else sync_winpy(archive, sources, tmp)
+        staged = None if before_rebuild else sync_winpy(archive, sources, tmp, previous)
         if staged:
             changes.append((staged, archive))
         apply_changes(changes, tmp)
@@ -317,7 +333,7 @@ if __name__ == "__main__":
     parser.add_argument("res", type=Path)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--before-rebuild", action="store_true")
-    mode.add_argument("--after-rebuild", action="store_true")
+    mode.add_argument("--rebuilt-candidate", dest="after_rebuild", action="store_true")
     args = parser.parse_args()
     cache = Path(os.environ["LOCALAPPDATA"]) / "TaiJiMPC" / "component-cache"
     cache.mkdir(parents=True, exist_ok=True)

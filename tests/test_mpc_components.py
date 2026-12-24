@@ -51,13 +51,13 @@ class ComponentTests(unittest.TestCase):
             m.apply_changes([(src, a), (self.root / "missing", b)], self.root)
         self.assertEqual((a.read_text(), b.read_text()), ("a", "b"))
 
-    def wheel(self, parent, v, payload):
+    def wheel(self, parent, v, payload, extra=""):
         module = parent / "tsdbpy"
         info = parent / f"tsdbpy-{v}.dist-info"
         module.mkdir(parents=True)
         info.mkdir()
         (module / "__init__.py").write_bytes(payload)
-        (info / "METADATA").write_text(f"Name: tsdbpy\nVersion: {v}\n")
+        (info / "METADATA").write_text(f"Name: tsdbpy\nVersion: {v}\n{extra}")
         (info / "WHEEL").write_text("Tag: py3-none-any\n")
         lines = []
         for p in parent.rglob("*"):
@@ -97,6 +97,58 @@ class ComponentTests(unittest.TestCase):
         for source in (self.root / "remote", old / m.SITE):
             with tempfile.TemporaryDirectory() as tmp:
                 self.assertIsNone(m.sync_winpy(archive, {"tsdbpy": source}, Path(tmp)))
+
+    @patch.object(m, "CLIENT", {"tsdbpy": "tsdbpy"})
+    @patch.object(m, "SIM", {})
+    def test_rebuild_keeps_prior_archive_on_downgrade_or_same_version_drift(self):
+        prior = self.root / "prior.7z"
+        candidate = self.root / "WinPy313.7z"
+        for archive, folder, v in ((prior, "published", "0.3.12"), (candidate, "stage", "0.3.3")):
+            base = self.root / folder
+            self.wheel(base / m.SITE, v, b"library")
+            m.seven("a", archive, "WinPy313", cwd=base)
+        before = (m.sha(prior), m.sha(candidate))
+        for v in ("0.3.10", "0.3.12", "0.3.13"):
+            src = self.root / v
+            self.wheel(src, v, b"other")
+            with tempfile.TemporaryDirectory() as work:
+                if v != "0.3.13":
+                    with self.assertRaisesRegex(ValueError, "downgrade|same version"):
+                        m.sync_winpy(candidate, {"tsdbpy": src}, Path(work), prior)
+                else:
+                    verified = m.sync_winpy(candidate, {"tsdbpy": src}, Path(work), prior)
+                    self.assertTrue(verified.is_file())
+                self.assertEqual((m.sha(prior), m.sha(candidate)), before)
+
+    @patch.object(m, "CLIENT", {"tsdbpy": "tsdbpy"})
+    @patch.object(m, "SIM", {})
+    def test_equal_version_still_checks_dependencies(self):
+        stage = self.root / "stage"
+        archive = self.root / "WinPy313.7z"
+        self.wheel(stage / m.SITE, "0.3.3", b"library")
+        m.seven("a", archive, "WinPy313", cwd=stage)
+        for field in ("Requires-Dist: newlib>=9", "Requires-Python: >=3.14"):
+            with tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / "remote"
+                self.wheel(src, "0.3.3", b"library", field)
+                with self.assertRaisesRegex(ValueError, "dependency contract"):
+                    m.sync_winpy(archive, {"tsdbpy": src}, Path(tmp))
+
+    def test_rollback_on_cleanup_error_after_replace(self):
+        source = self.root / "source"
+        dest = self.root / "target"
+        source.write_bytes(b"new")
+        dest.write_bytes(b"old")
+        original = tempfile.TemporaryDirectory.cleanup
+
+        def fail_after_cleanup(work):
+            original(work)
+            raise PermissionError("injected cleanup error")
+
+        with patch.object(tempfile.TemporaryDirectory, "cleanup", fail_after_cleanup):
+            with self.assertRaisesRegex(PermissionError, "cleanup"):
+                m.apply_changes([(source, dest)], self.root)
+        self.assertEqual(dest.read_bytes(), b"old")
 
 
 if __name__ == "__main__":
