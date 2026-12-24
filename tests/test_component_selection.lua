@@ -559,6 +559,17 @@ check(SelectComponent("TaijiMPC.KeelHost", true) == false, "TaijiHost6 refused")
 scenario({missing = {152}, installed = {"Common.WinPy313", "TaijiMPC.KeelHost"}})
 check(ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 with installed Python")
 
+-- An installer without Ident.7z still installs TaijiHost6, on a machine with or without the worker.
+scenario({missing = {151}})
+check(ui.visible["item_Common_Ident"] == false and not ComponentSelected("Common.Ident")
+      and ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 without the identification archive: " .. selection())
+scenario({missing = {151}, args = {components = "TaijiMPC.KeelHost"}})
+check(#errors == 0 and selection() == "Common.Runtime,Common.WinPy313,TaijiMPC.KeelHost",
+      "/components without the identification archive: " .. selection())
+scenario({missing = {151, 170}})
+check(ComponentSelected("TaijiMPC.KeelHost") and not ComponentSelected("DataService.Svr"),
+      "neither identification nor data server: " .. selection())
+
 -- /components: exactly the named groups and items plus what they need and the required runtime.
 scenario({args = {components = "TaijiMPC, dataservice.client"}})
 check(selection() == "Common.Runtime,Common.Ident,Common.WinPy313,TaijiMPC.KeelHost,TaijiMPC.TaijiMPC6,DataService.Client",

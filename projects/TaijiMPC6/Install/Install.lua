@@ -490,6 +490,8 @@ end
 -- KeelHost requires WinPy313 to provide pykeelhost without legacy pyhostvm: a legacy WinPy313 on
 -- disk does not satisfy KeelHost and must be upgraded together with it.
 local function DepSatisfied(item, dep)
+    -- 辨识组件可以不带：本安装器没带它时不挡 TaijiHost6。
+    if dep == "Common.Ident" and _items[dep].info == nil then return true end
     if not _installed[dep] then return false end
     if item.key == "TaijiMPC.KeelHost" and dep == "Common.WinPy313" then
         return WinPyHasPyKeelHost()
