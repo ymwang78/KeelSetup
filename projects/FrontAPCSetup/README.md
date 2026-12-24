@@ -37,9 +37,14 @@ FrontAPC 以独立 OEM 厂家的产品发布，不挂在 KeelCon 名下。安装
 | 安装界面 | 标题“FrontAPC 安装程序 / FrontAPC Setup”，图标和左上角 logo 暂用 FrontSensor 产品图标 |
 | 许可协议 | `Install/res/License.txt`（中文，GBK）、`UserLicense.txt`（英文），**占位文本** |
 
-- KeelDeck 的 `keeldeck_core.dll` 必须是关掉 KeelCon 账户登录的构建（`/p:KeelDeckEnableKeelConSignIn=false`
-  或 `-DKEELDECK_ENABLE_KEELCON_SIGNIN=OFF`）。否则工具栏右上角会出现“KeelCon: Sign In”，并且会连
-  keelcon.com。`build_FrontAPCSetup.py` 检查 DLL 里有没有这种构建才有的那句提示，没有就拒绝出包。
+- KeelCon 登录只在 KBase 工程里出现。`keeldeck_core.dll` 保留 KeelCon 登录（默认构建，**不要**加
+  `/p:KeelDeckEnableKeelConSignIn=false`），因为 KeelBasePlugin 的授权页靠它“登录 KeelCon / 在线激活”；
+  框架自己在主工具栏右端常驻的“KeelCon: Sign In”按钮由 `branding-frontapc.ini` 的 `[KeelCon] AccountButton=false`
+  关掉，所以没有 KBase 工程时界面上没有 KeelCon 入口。这个键要 KeelDeck 带上 keelcontrol/KeelDeck#519 才认。
+  `build_FrontAPCSetup.py` 三项都查：DLL 里没有关掉登录的构建才有的那句提示（“KeelCon sign-in is disabled in
+  this build.”）、DLL 认得这个键、branding 里写的是 false，任一项不满足就拒绝出包。
+  登录对话框、登录后的账号令牌都是 KeelDeck/KeelCon 自己的（Windows 凭据管理器、`HKCU\Software\KeelCon\KeelDeck`
+  下的服务器地址设置），安装包不写这些。
 - 构建只在本地出包（`bin\x64\Release\FrontAPCSetup_<版本>.exe`），不上传，也不走 KeelCon 的发布渠道或下载站。
   KeelBaseSetup 本来就没有自动上传，这里也没加。
 - 待 Owner 提供：OEM 正式名称（替换 Publisher、CompanyName、版权行）、产品图标（`Install/Install.ico`、
@@ -307,9 +312,8 @@ KeelBase 装进 FrontAPC 自己的 KeelHost（服务 `FrontAPC`），不另开�
   `keelbaseguard.exe` 和那份 `KeelHost.exe`，关不掉就不解压 / 不删除。
 - **授权**：kbase01 没有授权时是只读（`activation_required`）。用户在 KeelDeck 里添加 KBase 工程、打开工程页的
   “设置 → 授权”才看得到授权入口，没有 KBase 工程时界面上没有任何 KeelCon 登录或授权入口（KeelBasePlugin 本来
-  就是这样，未改 KeelBase 源码）。FrontAPC 的 `keeldeck_core.dll` 关掉了 KeelCon 登录，所以“登录 KeelCon / 在线
-  激活”会报“KeelCon sign-in is disabled in this build.”，只能离线激活：“导出请求”→ 到 keelcon.com 上传换取授权 →
-  “导入授权”。授权文件在 `Data\kbase01\license\`，与官方 KeelBase 的 `C:\KeelCon\KeelBase\Data\kbase01\license\`
+  就是这样，未改 KeelBase 源码）。授权页里可以“登录 KeelCon 账号”后在线激活，也可以离线激活：“导出请求”→
+  到 keelcon.com 上传换取授权 → “导入授权”。授权文件在 `Data\kbase01\license\`，与官方 KeelBase 的 `C:\KeelCon\KeelBase\Data\kbase01\license\`
   互不相干，安装包不带也不复制任何授权文件。
 - **卸载**：`Data\kbase01\`（数据和授权）与 `Data\` 下其他内容一样保留。
 - **与官方 KeelBase 的隔离**：服务（`FrontAPC` 对 `KeelBase`）、端口（7840–7845 对 7820–7829）、数据目录
@@ -383,7 +387,7 @@ KeelDeck 的用户设置（`HKCU\Software\FrontAPC\FrontAPC`，有子键）保�
 | KeelBase 模块 | `hosts/KeelHost/KeelHost.sln` 编出的 `modules/KeelBase`（`kh_keelbase.dll`、`module.xml`、`kbase_client.dll`） | `--keelbase-module-dir`（`<host-dir>/modules/KeelBase`） |
 | KeelBase 根密钥（正式包） | Owner 提供的授权根密钥（P-256 SEC1 DER），只读，不进仓库、不进包 | `--guard-root-der` 或环境变量 `KEELBASE_BUILD_ROOT_DER` |
 | Guard 工具的输入（正式包） | `libsrc/liblock` 的 `guardpack_commands.lib`、`klock.lib`；vcpkg `x64-windows-static-md`；Node.js | `--guard-lock-build`、`--guard-vcpkg-root`（`VCPKG_ROOT`）、`--guard-host-lib-dir`、`--guard-verify-dir` |
-| KeelDeck 部署目录 | `apps/KeelDeck`：`keeldeck_core` **加 `/p:KeelDeckEnableKeelConSignIn=false`**；`SoftSensorPlugin` 由 `modules/FrontSensor/plugin` 编，`KeelBasePlugin` 由 `modules/KeelBase/plugin` 编；再用 `tools/package_windows.ps1 -Branding <本目录>/dist/branding-frontapc.ini` 装配（它会把 `kbase_client.dll` 一起拷进来） | `--deck-dir` |
+| KeelDeck 部署目录 | `apps/KeelDeck`（含 keelcontrol/KeelDeck#519）：`keeldeck_core` 默认构建（保留 KeelCon 登录，**不加** `/p:KeelDeckEnableKeelConSignIn=false`）；`SoftSensorPlugin` 由 `modules/FrontSensor/plugin` 编，`KeelBasePlugin` 由 `modules/KeelBase/plugin` 编；再用 `tools/package_windows.ps1 -Branding <本目录>/dist/branding-frontapc.ini` 装配（它会把 `kbase_client.dll` 一起拷进来） | `--deck-dir` |
 | 离线建模工具 | `cmake -S modules/FrontSensor/modeler`（Ninja，Release，链 KeelDeck 的 libQWT） | `--modeler-exe`（必填）、`--modeler-ts` |
 | Modeler 的 Qt | Qt 6.10.3 msvc2022_64 | `--qt-dir`（默认 `C:\Qt\6.10.3\msvc2022_64`） |
 | OPC 核心组件 | `apps/KeelDeck/bin/x64/Common/opc` | `--opc-dir` |
@@ -464,7 +468,8 @@ liblock 两个源码仓库的提交号和有没有未提交改动、Node.js 版�
    - `KeelHost.exe module check` 要输出 FrontSensor、KeelBase 两个模块和 fs01、kbase01 两个实例都 `ok`；
      正式包还要 `module info KeelBase` 报出 `worker_launcher: guarded/release/keelbaseguard.exe`，并且空授权目录下
      `keelbaseguard.exe check` 以 3 退出、不创建工作进程；受保护目录里的程序只按自己目录、随带的 CRT 和系统 DLL 查导入；
-   - KeelDeck 只带 SoftSensorPlugin 和 KeelBasePlugin（及 `kbase_client.dll`），`keeldeck_core.dll` 已关掉 KeelCon 登录。
+   - KeelDeck 只带 SoftSensorPlugin 和 KeelBasePlugin（及 `kbase_client.dll`），`keeldeck_core.dll` 保留 KeelCon 登录、
+     认得 `[KeelCon] AccountButton`，`branding-frontapc.ini` 里它是 false。
 4. 打 7z 包并核对包内成员。编 Install.exe，在它的临时副本上做三项核对：版本号、调试记录、**全部 7 个**内嵌包
    与本次打出的包逐个比 SHA-256。核对都通过后，再把安装包放到 `bin\x64\Release\`。
 5. 在安装包旁边写 `FrontAPCSetup_<版本>.manifest.json`，内容包括：
@@ -581,7 +586,8 @@ tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest
   KeelDeck.exe 的版本资源是 KeelDeck，FrontSensor.exe 的是 ZJU / FRONT-Sensor。
 - KeelBasePlugin 的 QSettings 组织名写死为 `KeelCon`，用户设置在 `HKCU\Software\KeelCon\KeelBasePlugin`，与官方 KeelDeck
   共用；插件内嵌的翻译里还有 KeelCon 字样（“登录 KeelCon”等）。这两处都要改 KeelBase 插件的二进制，安装包没动。
-- 关掉 KeelCon 登录的 `keeldeck_core.dll` 下，KeelBasePlugin 的“登录 KeelCon / 在线激活”用不了，只能离线激活。
+- KeelCon 登录对话框和登录后的账号菜单是 KeelDeck 的，带 KeelCon 字样，连 keelcon.com（或 `KEELCON_ORIGIN`
+  指定的地址）；只有在 KBase 工程的授权页里点“登录 KeelCon 账号”才会弹出。
 - kbase01 的 OPC DA 要是现场打开，会与官方 KeelBase 抢同一个 ProgID；默认关着。
 - 实例端口 7842–7845 被别的程序占着时，KeelHost 服务照常运行、对应实例起不来，也不会自己重试。kbase 迁移已做完的
   升级和修复不会发现这件事（安装报成功），只有实例日志里有 `EADDRINUSE`。按 Owner 的决定，安装程序不加端口探测、

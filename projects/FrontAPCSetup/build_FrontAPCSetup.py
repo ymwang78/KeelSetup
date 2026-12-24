@@ -13,9 +13,9 @@ Run with Python 3.13 on the build machine, after these have been built (x64 Rele
     frontsensorctrl.exe and frontsensor_paracmp.exe;
   - the KeelBase module (kh_keelbase.dll, module.xml, kbase_client.dll; KeelHost.sln builds it into
     <host-dir>/modules/KeelBase);
-  - the KeelDeck client with SoftSensorPlugin and KeelBasePlugin, keeldeck_core.dll built without the KeelCon sign-in
-    (/p:KeelDeckEnableKeelConSignIn=false), deployed by apps/KeelDeck/tools/package_windows.ps1
-    with dist/branding-frontapc.ini;
+  - the KeelDeck client with SoftSensorPlugin and KeelBasePlugin, keeldeck_core.dll a default build (with
+    the KeelCon sign-in) that knows branding.ini [KeelCon] AccountButton, deployed by
+    apps/KeelDeck/tools/package_windows.ps1 with dist/branding-frontapc.ini;
   - the offline modeler FrontSensor.exe (cmake -S modules/FrontSensor/modeler).
 
     python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --deck-dir <...> --modeler-exe <...> \
@@ -47,6 +47,7 @@ The archives, the staging directory and the installer are build outputs (ignored
 """
 
 import argparse
+import configparser
 from contextlib import contextmanager
 import hashlib
 import json
@@ -533,21 +534,39 @@ def collect_deck_files(deck_dir):
             files[f"Deck/{relative.as_posix()}"] = path
     # Ours, not the one package_windows.ps1 copied: the setup owns the product's branding.
     files["Deck/branding.ini"] = DECK_BRANDING
-    check_deck_without_keelcon_signin(deck_dir / "keeldeck_core.dll")
+    check_deck_keelcon_signin(deck_dir / "keeldeck_core.dll", DECK_BRANDING)
     return files
 
 
-# FrontAPC ships as an OEM product: its client must not offer the KeelCon account sign-in (a
-# "KeelCon: Sign In" button that talks to keelcon.com). KeelDeck compiles it out with
-# /p:KeelDeckEnableKeelConSignIn=false (CMake: -DKEELDECK_ENABLE_KEELCON_SIGNIN=OFF), and only such
-# a build carries this message; tools/package_windows.ps1 checks the TaijiMPC branding the same way.
+# KeelCon sign-in. FrontAPC ships KeelBasePlugin, whose license page (inside a KBase project:
+# Settings -> License) signs in to KeelCon for online activation through keeldeck_core's sign-in.
+# So keeldeck_core.dll must keep the sign-in: a build with /p:KeelDeckEnableKeelConSignIn=false
+# (CMake: -DKEELDECK_ENABLE_KEELCON_SIGNIN=OFF) carries this message and answers every sign-in with
+# it, leaving only offline activation. What FrontAPC does not show is the framework's own
+# "KeelCon: Sign In" button on the main toolbar, there with or without a KBase project:
+# branding-frontapc.ini turns it off with [KeelCon] AccountButton=false. Only a keeldeck_core.dll
+# that reads that key (it carries the key's UTF-16 name) honours it; an older one would show the
+# button on every window, so the build refuses it.
 KEELCON_SIGNIN_DISABLED_MARKER = "KeelCon sign-in is disabled in this build.".encode("utf-16-le")
+KEELCON_ACCOUNT_BUTTON_KEY = "KeelCon/AccountButton".encode("utf-16-le")
+BRANDING_FALSE = ("false", "0", "no", "off")  # what KeelDeck's readIniSettingBool() takes as false
 
 
-def check_deck_without_keelcon_signin(core_dll):
-    if KEELCON_SIGNIN_DISABLED_MARKER not in core_dll.read_bytes():
-        raise SystemExit(f"{core_dll} has the KeelCon sign-in: rebuild keeldeck_core.dll with "
-                         "/p:KeelDeckEnableKeelConSignIn=false (or -DKEELDECK_ENABLE_KEELCON_SIGNIN=OFF)")
+def check_deck_keelcon_signin(core_dll, branding_ini):
+    data = core_dll.read_bytes()
+    if KEELCON_SIGNIN_DISABLED_MARKER in data:
+        raise SystemExit(f"{core_dll} is built without the KeelCon sign-in, so KBase online activation "
+                         "would fail: rebuild keeldeck_core.dll without /p:KeelDeckEnableKeelConSignIn=false")
+    if KEELCON_ACCOUNT_BUTTON_KEY not in data:
+        raise SystemExit(f"{core_dll} does not read branding.ini [KeelCon] AccountButton, so the "
+                         "\"KeelCon: Sign In\" toolbar button would show without a KBase project: "
+                         "rebuild keeldeck_core.dll from a KeelDeck that has it")
+    branding = configparser.ConfigParser(interpolation=None, comment_prefixes=(";", "#"))
+    branding.optionxform = str
+    branding.read_string(Path(branding_ini).read_text(encoding="utf-8-sig"))
+    if branding.get("KeelCon", "AccountButton", fallback="").strip().lower() not in BRANDING_FALSE:
+        raise SystemExit(f"{Path(branding_ini).name}: [KeelCon] AccountButton must be false "
+                         "(the KeelCon sign-in belongs on the KBase license page only)")
 
 
 def deploy_modeler(modeler_exe, qwt_dll, translations_ts, qt_bin, work_dir):

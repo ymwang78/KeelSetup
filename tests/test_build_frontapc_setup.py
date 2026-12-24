@@ -252,12 +252,56 @@ class SecretInputTest(unittest.TestCase):
         for member in required:
             (deck / member).parent.mkdir(parents=True, exist_ok=True)
             (deck / member).write_bytes(b"x")
-        (deck / "keeldeck_core.dll").write_bytes(builder.KEELCON_SIGNIN_DISABLED_MARKER)
+        (deck / "keeldeck_core.dll").write_bytes(builder.KEELCON_ACCOUNT_BUTTON_KEY)
         builder.collect_deck_files(deck)
         (deck / "license" / "root.der").write_bytes(b"x")
         with self.assertRaises(SystemExit) as raised:
             builder.collect_deck_files(deck)
         self.assertIn("root.der", str(raised.exception.code))
+
+
+class DeckKeelConSignInTest(unittest.TestCase):
+    """keeldeck_core keeps the KeelCon sign-in (KBase online activation); the toolbar button stays hidden."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.core = self.root / "keeldeck_core.dll"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def branding(self, text):
+        path = self.root / "branding.ini"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def check(self, core_bytes, branding):
+        self.core.write_bytes(b"MZ" + core_bytes + b"\0")
+        builder.check_deck_keelcon_signin(self.core, branding)
+
+    def test_shipped_branding_hides_the_toolbar_button(self):
+        self.check(builder.KEELCON_ACCOUNT_BUTTON_KEY, builder.DECK_BRANDING)
+
+    def test_core_without_signin_is_refused(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.check(builder.KEELCON_SIGNIN_DISABLED_MARKER + builder.KEELCON_ACCOUNT_BUTTON_KEY,
+                       builder.DECK_BRANDING)
+        self.assertIn("without the KeelCon sign-in", str(raised.exception.code))
+
+    def test_core_that_ignores_the_key_is_refused(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.check(b"KeelCon/AccountButton", builder.DECK_BRANDING)  # 8-bit text is not the key
+        self.assertIn("AccountButton", str(raised.exception.code))
+
+    def test_branding_must_turn_the_button_off(self):
+        for text in ("[Branding]\nAppId=FrontAPC\n", "[KeelCon]\nAccountButton=true\n",
+                     "[KeelCon]\nAccountButton=maybe\n", "[KeelCon]\n; AccountButton=false\n"):
+            with self.subTest(text=text), self.assertRaises(SystemExit):
+                self.check(builder.KEELCON_ACCOUNT_BUTTON_KEY, self.branding(text))
+        for value in ("false", "0", "No", " OFF "):
+            with self.subTest(value=value):
+                self.check(builder.KEELCON_ACCOUNT_BUTTON_KEY, self.branding(f"[KeelCon]\nAccountButton={value}\n"))
 
 
 class ProtectedErrorOutputTest(unittest.TestCase):
