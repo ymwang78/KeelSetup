@@ -621,7 +621,19 @@ end
 
 local function install(options)
     reset(options)
-    assert(loadfile("projects/FrontAPCSetup/Install/Install.lua"))()
+    if options and options.deckFingerprints then
+        -- As build_FrontAPCSetup.py writes them in (the source tree has them empty).
+        local f = assert(io.open("projects/FrontAPCSetup/Install/Install.lua", "rb"))
+        local text = f:read("a")
+        f:close()
+        local n1, n2
+        text, n1 = text:gsub('\nlocal DECK_BRANDING_FINGERPRINT = ""', '\nlocal DECK_BRANDING_FINGERPRINT = "' .. options.deckFingerprints[1] .. '"')
+        text, n2 = text:gsub('\nlocal DECK_CORE_FINGERPRINT = ""', '\nlocal DECK_CORE_FINGERPRINT = "' .. options.deckFingerprints[2] .. '"')
+        assert(n1 == 1 and n2 == 1, "Install.lua's Deck digests")
+        assert(load(text, "@Install.lua"))()
+    else
+        assert(loadfile("projects/FrontAPCSetup/Install/Install.lua"))()
+    end
     OnInitialize()
 end
 
@@ -669,7 +681,11 @@ local function runSetup()
     if unzipped == nil then return false end
     for _, res in ipairs(unzipped) do
         addFile(INSTALL .. "\\" .. MARKERS[ITEM_OF_RES[res]])
-        if res == 162 then addFile(INSTALL .. "\\Deck\\KeelDeck.exe") end
+        if res == 162 then
+            addFile(INSTALL .. "\\Deck\\KeelDeck.exe")
+            addFile(INSTALL .. "\\Deck\\branding.ini")
+            addFile(INSTALL .. "\\Deck\\keeldeck_core.dll")
+        end
         if res == 163 then addFile(INSTALL .. "\\Modeler\\FrontSensor.exe") end
         if res == 160 then
             addFile(HOST .. "\\KeelHost.exe")
@@ -2194,5 +2210,97 @@ for _, load in ipairs({function(o) install(o) end, function(o) uninstall(o) end}
     setReg(SERVICES_KEY .. "FA2", "ImagePath", HOST .. "\\KeelHost.exe daemon FA2")
     check((HostStillServed(HOST, STRINGS) or ""):find("^still FA2"), "rescan: another service still refers")
 end
+
+----------------------------------------------------------------------------------------------------
+-- KeelDeck files an extraction could not replace (review round 2 of #43). KeelDeck is closed before
+-- extraction, and setup fails with nothing changed when it cannot be; after setup, the installed
+-- branding.ini and keeldeck_core.dll are compared with the packed ones, and a difference is only
+-- logged and shown as a reminder: setup still succeeds and the service still starts.
+local DECK_EXE_PATH = INSTALL .. "\\Deck\\KeelDeck.exe"
+local DECK_BRANDING = INSTALL .. "\\Deck\\branding.ini"
+local DECK_CORE = INSTALL .. "\\Deck\\keeldeck_core.dll"
+local BRANDING_PRINT, CORE_PRINT = "1188:0a1b2c3d", "12483072:4e5f6a7b"
+local fingerprinted
+local function deckSetup(prints, options)
+    options = options or {args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC}
+    options.deckFingerprints = {BRANDING_PRINT, CORE_PRINT}
+    install(options)
+    fingerprinted = {}
+    FileFingerprint = function(path)  -- the stand-in for reading the installed file
+        table.insert(fingerprinted, path)
+        local value = prints[lower(path)]
+        if value == "unreadable" then return nil, "Permission denied" end
+        return value
+    end
+    ui.text.errortiplab = nil
+    return runSetup()
+end
+local function warned() return ui.text.errortiplab or "" end
+local function loggedWarning()
+    for _, line in ipairs(logs) do if line:find("[Warning]", 1, true) then return true end end
+    return false
+end
+local function packed() return {[lower(DECK_BRANDING)] = BRANDING_PRINT, [lower(DECK_CORE)] = CORE_PRINT} end
+
+check(deckSetup(packed()) == true and #fingerprinted == 2 and warned() == "" and not loggedWarning(),
+      "upgrade, both Deck files the packed ones: checked, no warning")
+check(commandAt("stop " .. DECK_EXE_PATH) ~= nil and commandAt("unzip ") ~= nil
+      and commandAt("stop " .. DECK_EXE_PATH) < commandAt("unzip "),
+      "a running KeelDeck is closed before extraction")
+
+local prints = packed(); prints[lower(DECK_BRANDING)] = "1100:00000000"
+check(deckSetup(prints) == true and warned():find(DECK_BRANDING, 1, true) and loggedWarning()
+      and commandAt("service start FrontAPC") ~= nil and getReg(UNINSTALL_KEY, "UninstallString") ~= nil,
+      "old branding.ini left: setup still succeeds, the service starts, a reminder names the file: " .. warned())
+prints = packed(); prints[lower(DECK_CORE)] = "12483072:ffffffff"
+check(deckSetup(prints) == true and warned():find(DECK_CORE, 1, true) and not warned():find(DECK_BRANDING, 1, true),
+      "old keeldeck_core.dll left: setup succeeds with a reminder")
+prints = packed(); prints[lower(DECK_CORE)] = "unreadable"
+check(deckSetup(prints) == true and warned() == "" and not loggedWarning(),
+      "a file that cannot be read: only logged as not checked, no reminder, setup succeeds")
+local notChecked = false
+for _, line in ipairs(logs) do if line:find("not checked", 1, true) and line:find(DECK_CORE, 1, true) then notChecked = true end end
+check(notChecked, "the unreadable file is logged as not checked")
+local realExists = installx.FilePathExists
+installx.FilePathExists = function(path)  -- the extraction did not create branding.ini
+    if lower(path) == lower(DECK_BRANDING) then return false end
+    return realExists(path)
+end
+check(deckSetup(packed()) == true and warned():find(DECK_BRANDING, 1, true) and #fingerprinted == 1,
+      "branding.ini missing after extraction: setup succeeds with a reminder: " .. warned())
+installx.FilePathExists = realExists
+check(deckSetup({}, {args = {components = "FrontAPC.Modeler", s = true}}) == true and #fingerprinted == 0,
+      "KeelDeck not selected: nothing checked")
+install({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC})
+fingerprinted = {}
+FileFingerprint = function(path) table.insert(fingerprinted, path) return nil end
+check(runSetup() == true and #fingerprinted == 0, "source-tree Install.lua (no fingerprints): not checked")
+for _, line in ipairs(commands) do
+    check(not line:find("certutil", 1, true), "no external hashing program: " .. line)
+end
+
+-- A KeelDeck that cannot be closed fails setup before anything is extracted or stopped.
+install({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC,
+         stopErrors = {[DECK_EXE_PATH] = 5}})
+check(runSetup() == false and unzipped == nil and (errors[#errors] or ""):find("KeelDeck.exe", 1, true)
+      and commandAt("service stop") == nil,
+      "KeelDeck cannot be closed: setup fails before extraction and the service is left running: " .. tostring(errors[#errors]))
+
+-- FileFingerprint itself, on real files (FNV-1a 32-bit test vectors; build_FrontAPCSetup.py's
+-- file_fingerprint() is tested with the same ones).
+install({args = {s = true}})
+local temp = os.tmpname()
+for _, case in ipairs({{"", "0:811c9dc5"}, {"a", "1:e40c292c"}, {"foobar", "6:bf9cf968"},
+                       {string.rep("\0\255", 70000), nil}}) do
+    local f = assert(io.open(temp, "wb")); f:write(case[1]); f:close()
+    local value = FileFingerprint(temp)
+    if case[2] then
+        check(value == case[2], "FileFingerprint of " .. #case[1] .. " bytes: " .. tostring(value))
+    else
+        check(value and value:match("^140000:%x%x%x%x%x%x%x%x$"), "FileFingerprint across 64 KiB chunks: " .. tostring(value))
+    end
+end
+os.remove(temp)
+check(FileFingerprint(temp) == nil, "FileFingerprint of a missing file: nil")
 
 print("FrontAPCSetup: " .. count .. " cases passed")

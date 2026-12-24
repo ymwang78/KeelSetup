@@ -13,9 +13,9 @@ Run with Python 3.13 on the build machine, after these have been built (x64 Rele
     frontsensorctrl.exe and frontsensor_paracmp.exe;
   - the KeelBase module (kh_keelbase.dll, module.xml, kbase_client.dll; KeelHost.sln builds it into
     <host-dir>/modules/KeelBase);
-  - the KeelDeck client with SoftSensorPlugin and KeelBasePlugin, keeldeck_core.dll built without the KeelCon sign-in
-    (/p:KeelDeckEnableKeelConSignIn=false), deployed by apps/KeelDeck/tools/package_windows.ps1
-    with dist/branding-frontapc.ini;
+  - the KeelDeck client with SoftSensorPlugin and KeelBasePlugin, keeldeck_core.dll a default build (with
+    the KeelCon sign-in) that knows branding.ini [KeelCon] AccountButton, deployed by
+    apps/KeelDeck/tools/package_windows.ps1 with dist/branding-frontapc.ini;
   - the offline modeler FrontSensor.exe (cmake -S modules/FrontSensor/modeler).
 
     python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --deck-dir <...> --modeler-exe <...> \
@@ -422,6 +422,34 @@ def write_versions(version, vc_redist_version):
     return originals
 
 
+def file_fingerprint(path):
+    """"<size>:<FNV-1a 32-bit, 8 hex digits>" of a file, as Install.lua's FileFingerprint() computes it."""
+    data = Path(path).read_bytes()
+    value = 0x811C9DC5
+    for byte in data:
+        value = ((value ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return f"{len(data)}:{value:08x}"
+
+
+def write_deck_fingerprints(stage_root=STAGE_ROOT, install_lua=INSTALL_LUA):
+    """Checks the staged Deck/keeldeck_core.dll and Deck/branding.ini, the very copies pack() puts into
+    KeelDeck.7z (review round 2 of #43: not the deploy directory or dist/, which may have changed since
+    stage()), and writes their fingerprints into Install.lua for CheckDeckFiles(), which only warns.
+    Run after write_versions(), whose originals restore Install.lua."""
+    deck = Path(stage_root) / "KeelDeck" / "Deck"
+    core, branding = deck / "keeldeck_core.dll", deck / "branding.ini"
+    check_deck_keelcon_signin(core, branding)
+    fingerprints = {"branding.ini": file_fingerprint(branding), "keeldeck_core.dll": file_fingerprint(core)}
+    text = install_lua.read_bytes().decode("utf-8")
+    for constant, name in (("DECK_BRANDING_FINGERPRINT", "branding.ini"), ("DECK_CORE_FINGERPRINT", "keeldeck_core.dll")):
+        text, count = re.subn(rf'^local {constant} = "[0-9a-f:]*"', f'local {constant} = "{fingerprints[name]}"',
+                              text, flags=re.M)
+        if count != 1:
+            raise SystemExit(f"{install_lua}: no single 'local {constant} = ...' line")
+    install_lua.write_bytes(text.encode("utf-8"))
+    return fingerprints
+
+
 def restore_sources(originals):
     for path, raw in originals.items():
         path.write_bytes(raw)
@@ -533,21 +561,95 @@ def collect_deck_files(deck_dir):
             files[f"Deck/{relative.as_posix()}"] = path
     # Ours, not the one package_windows.ps1 copied: the setup owns the product's branding.
     files["Deck/branding.ini"] = DECK_BRANDING
-    check_deck_without_keelcon_signin(deck_dir / "keeldeck_core.dll")
+    check_deck_keelcon_signin(deck_dir / "keeldeck_core.dll", DECK_BRANDING)
     return files
 
 
-# FrontAPC ships as an OEM product: its client must not offer the KeelCon account sign-in (a
-# "KeelCon: Sign In" button that talks to keelcon.com). KeelDeck compiles it out with
-# /p:KeelDeckEnableKeelConSignIn=false (CMake: -DKEELDECK_ENABLE_KEELCON_SIGNIN=OFF), and only such
-# a build carries this message; tools/package_windows.ps1 checks the TaijiMPC branding the same way.
+# KeelCon sign-in. FrontAPC ships KeelBasePlugin, whose license page (inside a KBase project:
+# Settings -> License) signs in to KeelCon for online activation through keeldeck_core's sign-in.
+# So keeldeck_core.dll must keep the sign-in: a build with /p:KeelDeckEnableKeelConSignIn=false
+# (CMake: -DKEELDECK_ENABLE_KEELCON_SIGNIN=OFF) carries this message and answers every sign-in with
+# it, leaving only offline activation. What FrontAPC does not show is the framework's own
+# "KeelCon: Sign In" button on the main toolbar, there with or without a KBase project:
+# branding-frontapc.ini turns it off with [KeelCon] AccountButton=false. Only a keeldeck_core.dll
+# that reads that key (it carries the key's UTF-16 name) honours it; an older one would show the
+# button on every window, so the build refuses it.
+# With the key false, the same core also leaves the shared KeelCon session alone until the user acts
+# in a plugin (no startup restore, verify or refresh: keelcontrol/KeelDeck#519, review round 1); a
+# core with that mode carries the log line it prints instead (8-bit, a qInfo() format string).
 KEELCON_SIGNIN_DISABLED_MARKER = "KeelCon sign-in is disabled in this build.".encode("utf-16-le")
+KEELCON_ACCOUNT_BUTTON_KEY = "KeelCon/AccountButton".encode("utf-16-le")
+KEELCON_ON_DEMAND_MARKER = b"KeelCon: sessions on demand, startup restore skipped"
+BRANDING_FALSE = ("false", "0", "no", "off")  # what KeelDeck's readIniSettingBool() takes as false
 
 
-def check_deck_without_keelcon_signin(core_dll):
-    if KEELCON_SIGNIN_DISABLED_MARKER not in core_dll.read_bytes():
-        raise SystemExit(f"{core_dll} has the KeelCon sign-in: rebuild keeldeck_core.dll with "
-                         "/p:KeelDeckEnableKeelConSignIn=false (or -DKEELDECK_ENABLE_KEELCON_SIGNIN=OFF)")
+def ini_keelcon_account_button(data):
+    """The value QSettings (IniFormat) gives KeelCon/AccountButton in this branding.ini (bytes), or
+    None when it gives none. Rather than re-implement QSettings' INI reader (key escapes such as %XX
+    and %UXXXX, '\\' as '/', quoting, line continuation, which whitespace it trims), only a canonical
+    form is accepted, one in which QSettings has nothing to unescape or join, so it reads every line
+    as written (review round 2 of #43). Every line except comments (';' in the first column) must be
+    printable ASCII without leading or trailing blanks and without '%', '\\' or '"'. The key must be
+    exactly one line "AccountButton=<word>" in exactly one [KeelCon] section; any other line that
+    mentions AccountButton, in any case and in any section (QSettings reads "KeelCon/AccountButton="
+    under [General] as the same key), is refused (SystemExit)."""
+    def refuse(why):
+        raise SystemExit(f"branding.ini: {why}; write exactly one 'AccountButton=false' in one [KeelCon] section")
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if data.startswith(b"\xef\xbb\xbf"):
+        refuse("it starts with a byte order mark")
+    section, seen_section, value = b"General", False, None
+    for number, line in enumerate(data.splitlines(), 1):  # \r, \n or \r\n, as QSettings splits them
+        if not line or line.startswith(b";"):
+            continue
+        if any(c < 0x20 or c > 0x7e for c in line):
+            refuse(f"line {number} has a byte that is not printable ASCII (a tab, a no-break space, ...)")
+        if line != line.strip(b" "):
+            refuse(f"line {number} starts or ends with a blank")
+        for c in (b"%", b"\\", b'"'):
+            if c in line:
+                refuse(f"line {number} has {c.decode()!r}, which QSettings unescapes, joins or unquotes")
+        if line.startswith(b"["):
+            if not line.endswith(b"]"):
+                refuse(f"line {number} is a malformed section header")
+            section = line[1:-1]
+            if section.lower() == b"keelcon":
+                if section != b"KeelCon":
+                    refuse(f"section [{section.decode()}] is not [KeelCon]")
+                if seen_section:
+                    refuse("[KeelCon] appears twice")
+                seen_section = True
+            if b"accountbutton" in section.lower():
+                refuse(f"section [{section.decode()}]")
+            continue
+        if section == b"KeelCon" and b"=" not in line:
+            refuse(f"line {number} in [KeelCon] has no '='")
+        if b"accountbutton" not in line.lower():
+            continue
+        match = re.fullmatch(rb"AccountButton=([A-Za-z0-9]+)", line)
+        if section != b"KeelCon" or not match:
+            refuse(f"line {number} ({line.decode()!r} in [{section.decode()}])")
+        if value is not None:
+            refuse("AccountButton appears twice")
+        value = match.group(1).decode()
+    return value
+
+
+def check_deck_keelcon_signin(core_dll, branding_ini):
+    data = core_dll.read_bytes()
+    if KEELCON_SIGNIN_DISABLED_MARKER in data:
+        raise SystemExit(f"{core_dll} is built without the KeelCon sign-in, so KBase online activation "
+                         "would fail: rebuild keeldeck_core.dll without /p:KeelDeckEnableKeelConSignIn=false")
+    if KEELCON_ACCOUNT_BUTTON_KEY not in data or KEELCON_ON_DEMAND_MARKER not in data:
+        raise SystemExit(f"{core_dll} does not keep the KeelCon sign-in to the KBase project (branding.ini "
+                         "[KeelCon] AccountButton with on-demand sessions), so the \"KeelCon: Sign In\" "
+                         "button or a startup session check would come without a KBase project: rebuild "
+                         "keeldeck_core.dll from a KeelDeck that has keelcontrol/KeelDeck#519")
+    value = ini_keelcon_account_button(Path(branding_ini).read_bytes())
+    if value is None or value.lower() not in BRANDING_FALSE:
+        raise SystemExit(f"{Path(branding_ini).name}: [KeelCon] AccountButton must be false "
+                         "(the KeelCon sign-in belongs on the KBase license page only)")
 
 
 def deploy_modeler(modeler_exe, qwt_dll, translations_ts, qt_bin, work_dir):
@@ -1575,6 +1677,10 @@ def main(argv=None):
             check_module_loads(STAGE_ROOT, protected, args.guard_verify_dir)
             if protected:
                 check_guard_gate(STAGE_ROOT)
+
+            deck_fingerprints = write_deck_fingerprints(STAGE_ROOT)
+            print("Staged Deck files checked; Install.lua compares the installed ones (a warning only): "
+                  + ", ".join(f"{name} {value}" for name, value in deck_fingerprints.items()))
 
             print("\n== 4. Pack")
             archive_hashes = pack(components, seven_zip, STAGE_ROOT)
