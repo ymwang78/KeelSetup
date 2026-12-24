@@ -55,8 +55,11 @@ local _strResourceCN = {
     READ_FAILED  = "无法读取 FrontAPC 的安装登记 %s（错误 %s），卸载程序不删除任何东西。请以管理员身份重新运行卸载",
     INCOMPLETE   = "FrontAPC 的安装登记不完整或与安装目录不符（%s），卸载程序不删除任何东西。请重新运行 FrontAPC 安装程序修复后再卸载",
     SERVICE_OTHER_RECORDED = "FrontAPC 登记的服务名是 %s，本卸载程序只管理名为 FrontAPC 的服务，无法确定服务的归属，不删除任何东西。请用安装它的那个版本的卸载程序卸载",
-    SERVICE_UNCERTAIN = "无法确定哪个 Windows 服务在用本安装目录：%s。卸载程序不删除任何东西，请排除上述原因后重新运行卸载",
+    SERVICE_UNCERTAIN = "无法确定哪个 Windows 服务在用本安装目录，卸载程序不删除任何东西。原因见卸载日志，排除后重新运行卸载",
+    SERVICE_OWN_UNREADABLE = "无法读取 Windows 服务 %s 的注册表键，无法确定它是否属于本安装，卸载程序不删除任何东西。请检查该键的权限后重新运行卸载",
     SERVICE_OTHER = "Windows 服务 %s 的配置（%s）指向 %s，而 FrontAPC 的服务只叫 FrontAPC，无法确定它的归属，卸载程序不删除任何东西。请检查该服务：它若是 FrontAPC 早期安装留下的，先用原来的程序卸载它，再重新运行卸载",
+    SERVICE_RESCAN_FAILED = "删除 Host 之前复查时无法确定还有没有 Windows 服务在用它：没有删除程序目录，安装登记保留。原因见卸载日志，排除后重新运行卸载",
+    SERVICE_RESCAN_UNCERTAIN = "FrontAPC 服务已删除，但删除 Host 之前复查时无法确定还有没有别的 Windows 服务在用它：没有删除程序目录，安装登记保留。原因见卸载日志，排除后重新运行卸载",
     SERVICE_STILL_REFERS = "删除 Host 之前复查：Windows 服务 %s 的配置（%s）仍指向 %s，没有删除 Host，登记保留。请处理该服务后重新运行卸载",
     SERVICE_UNVERIFIED = "无法核实 Windows 服务 %s 的配置（%s）是否指向 %s（未展开的环境变量、. / .. 路径段，或同名服务运行的不是本目录的 KeelHost.exe），卸载程序不删除任何东西。请检查该服务的配置后重新运行卸载",
     SERVICE_UNRECORDED = "FrontAPC 的登记里没有服务名，而服务 %s 指向 %s，无法确定它的归属，卸载程序不删除任何东西。请恢复 HKLM\\Software\\FrontAPC 的 ServiceName 后重新运行卸载",
@@ -75,8 +78,11 @@ local _strResourceEN = {
     READ_FAILED  = "Could not read the FrontAPC installation record %s (error %s); the uninstaller deletes nothing. Run it again as an administrator",
     INCOMPLETE   = "The FrontAPC installation record is incomplete or does not match the install path (%s); the uninstaller deletes nothing. Run FrontAPC setup again to repair it, then uninstall",
     SERVICE_OTHER_RECORDED = "FrontAPC is recorded with the service name %s, but this uninstaller only manages a service named FrontAPC, so it deletes nothing. Uninstall with the uninstaller of the version that installed it",
-    SERVICE_UNCERTAIN = "Cannot tell which Windows services use this install path: %s. The uninstaller deletes nothing; remove that cause and run it again",
+    SERVICE_UNCERTAIN = "Cannot tell which Windows services use this install path. The uninstaller deletes nothing; see the uninstall log for the cause, remove it and run it again",
+    SERVICE_OWN_UNREADABLE = "Cannot read the registry key of the Windows service %s, so it cannot be told to be this installation's; the uninstaller deletes nothing. Check that key's permissions and run it again",
     SERVICE_OTHER = "The Windows service %s (%s) refers to %s, but FrontAPC's service is only ever named FrontAPC, so it cannot be told to be FrontAPC's; the uninstaller deletes nothing. Check that service: if an early FrontAPC installation left it, uninstall that with its own setup, then run this uninstaller again",
+    SERVICE_RESCAN_FAILED = "Checking again before deleting Host could not tell whether a Windows service still uses it: the program directories were not deleted and the installation record stays. See the uninstall log for the cause, remove it and run the uninstaller again",
+    SERVICE_RESCAN_UNCERTAIN = "The FrontAPC service was removed, but checking again before deleting Host could not tell whether another Windows service still uses it: the program directories were not deleted and the installation record stays. See the uninstall log for the cause, remove it and run the uninstaller again",
     SERVICE_STILL_REFERS = "Checked again before deleting Host: the Windows service %s (%s) still refers to %s, so Host was not deleted and the record stays. Deal with that service and run the uninstaller again",
     SERVICE_UNVERIFIED = "Cannot verify whether the Windows service %s (%s) refers to %s (an unexpanded environment variable, a . or .. component, or the FrontAPC service running something other than this KeelHost.exe); the uninstaller deletes nothing. Check that service's configuration and run the uninstaller again",
     SERVICE_UNRECORDED = "FrontAPC's record has no service name while the service %s refers to %s, so it cannot be told to be FrontAPC's; the uninstaller deletes nothing. Restore ServiceName under HKLM\\Software\\FrontAPC and run the uninstaller again",
@@ -304,15 +310,25 @@ end
 -- of the existing parts of Host\'s path, and every key it could not open. Lua then looks in each
 -- value for Host\'s path itself, whole path components only, in any spelling that names the same
 -- directory: either slash, any case (ASCII), 8.3 short names, trailing dots and spaces, \\?\ and
--- \??\ prefixes, the C$ admin share. A value whose path still starts with an unexpanded %VARIABLE%,
--- or holds a . or .. component, cannot be checked and counts as maybe referring to Host\.
+-- \??\ prefixes, the C$ admin share, and, each path of a value resolved on its own, doubled
+-- separators, . and .. components (ResolvedNamesDir). Resolving only adds: a value naming Host\ as
+-- written or once resolved counts. Another service's value that cannot be checked (an unexpanded
+-- %VARIABLE% left before a path) is written to the log and otherwise left out, so that a stray
+-- variable in some unrelated service's settings stops nothing. The FrontAPC service stays strict:
+-- such a value of its own, or one with . / .. components or doubled separators, counts as maybe
+-- referring to Host\, and ServiceRunsHost then cannot tell what it runs (so Host\ is not deleted).
 --
--- A key the scan could not open leaves the services unknown, unless it is one of the few keys
--- Windows locks even against administrators that hold no program path (LOCKED_WITHOUT_PATHS); those
--- are logged. The service keys themselves and their Parameters (where wrappers keep the program
--- they run) are never on that list. The output is UTF-8, one tab-separated record per line ending
--- with counts; a line that does not parse, a missing or wrong count or incomplete output leaves the
--- services unknown. Not handled: junctions, symbolic links and SUBST drives leading into Host\.
+-- A key (or value) the scan cannot read, whatever the reason (access denied, a read error, deleted
+-- meanwhile), is written to the log with its full name and otherwise left out: only what can be
+-- read decides whether a service refers to Host\. Windows locks keys even against administrators,
+-- and which ones differs from machine to machine, so refusing on them would stop setup on machines
+-- nobody has seen. The one exception is the FrontAPC service's own key: when it exists but cannot
+-- be opened, setup and the uninstaller could neither tell whether it runs this Host\ nor leave it
+-- alone safely (setup would have to replace it, the uninstaller remove it or leave it running Host\
+-- after deleting it), so that alone stops them. Its subkeys (Security, say) are logged like any
+-- other. The output is UTF-8, one tab-separated record per line ending with counts; a line that
+-- does not parse, a missing or wrong count or incomplete output leaves the services unknown. Not
+-- handled: junctions, symbolic links and SUBST drives leading into Host\.
 
 local SERVICE_SCAN = [[
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
@@ -333,27 +349,35 @@ for ($i = 0; $i -lt $segs.Count; $i++) {
 }
 $script:values = 0; $script:unknown = 0; $script:locked = 0
 function Hit([string]$t) { foreach ($k in $keys) { if ($t.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; return $false }
+function Why($err) {
+  $e = $err.Exception; while ($e.InnerException) { $e = $e.InnerException }
+  if ($e -is [Security.SecurityException] -or $e -is [UnauthorizedAccessException]) { return 'denied' }
+  if ($e -is [IO.IOException] -and $e.HResult -eq -2147024891) { return 'denied' }
+  return 'error'
+}
+function Skip([string]$svc, [string]$rel, [string]$why) { Put ("D`t" + (Esc $svc) + "`t" + (Esc $rel) + "`t" + $why); $script:locked++ }
 function Open($parent, [string]$name, [string]$svc, [string]$rel) {
-  try { $c = $parent.OpenSubKey($name) } catch {
-    $e = $_.Exception; while ($e.InnerException) { $e = $e.InnerException }
-    $why = 'error'; if ($e -is [Security.SecurityException] -or $e -is [UnauthorizedAccessException]) { $why = 'denied' }
-    Put ("D`t" + (Esc $svc) + "`t" + (Esc $rel) + "`t" + $why); $script:locked++; return $null
-  }
-  if (-not $c) { Put ("D`t" + (Esc $svc) + "`t" + (Esc $rel) + "`tgone"); $script:locked++ }
+  try { $c = $parent.OpenSubKey($name) } catch { Skip $svc $rel (Why $_); return $null }
+  if (-not $c) { Skip $svc $rel 'gone' }
   return $c
 }
 function Walk($key, [string]$svc, [string]$rel) {
-  foreach ($v in $key.GetValueNames()) {
-    $kind = $key.GetValueKind($v)
-    if ($kind -ne 'String' -and $kind -ne 'ExpandString' -and $kind -ne 'MultiString') { continue }
+  try { $vals = @($key.GetValueNames()) } catch { Skip $svc $rel (Why $_); $vals = @() }
+  foreach ($v in $vals) {
     $at = $v; if ($rel) { $at = $rel + '\' + $v }
-    foreach ($t in @($key.GetValue($v, $null, 'DoNotExpandEnvironmentNames'))) {
+    try {
+      $kind = $key.GetValueKind($v)
+      if ($kind -ne 'String' -and $kind -ne 'ExpandString' -and $kind -ne 'MultiString') { continue }
+      $texts = @($key.GetValue($v, $null, 'DoNotExpandEnvironmentNames'))
+    } catch { Skip $svc $at (Why $_); continue }
+    foreach ($t in $texts) {
       $x = [Environment]::ExpandEnvironmentVariables([string]$t)
       if ($x -match '%[^%\s]+%[\\/]') { Put ("U`t" + (Esc $svc) + "`t" + (Esc $at) + "`t" + (Esc $x)); $script:unknown++ }
       elseif (Hit $x) { Put ("V`t" + (Esc $svc) + "`t" + (Esc $at) + "`t" + (Esc $x)); $script:values++ }
     }
   }
-  foreach ($s in $key.GetSubKeyNames()) {
+  try { $subs = @($key.GetSubKeyNames()) } catch { Skip $svc $rel (Why $_); $subs = @() }
+  foreach ($s in $subs) {
     $sub = $s; if ($rel) { $sub = $rel + '\' + $s }
     $c = Open $key $s $svc $sub
     if ($c) { Walk $c $svc $sub; $c.Close() }
@@ -362,40 +386,18 @@ function Walk($key, [string]$svc, [string]$rel) {
 $root = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services')
 $names = $root.GetSubKeyNames()
 foreach ($name in $names) { $k = Open $root $name $name ''; if ($k) { Walk $k $name ''; $k.Close() } }
-$k = $root.OpenSubKey($own)
-if ($k) {
-  $image = $k.GetValue('ImagePath', $null, 'DoNotExpandEnvironmentNames'); $kind = 'none'
-  if ($null -ne $image) { $kind = [string]$k.GetValueKind('ImagePath'); $image = [Environment]::ExpandEnvironmentVariables([string]$image) } else { $image = '' }
-  Put ("I`t1`t" + $kind + "`t" + (Esc $image)); $k.Close()
-} else { Put "I`t0`t`t" }
+try {
+  $k = $root.OpenSubKey($own)
+  if ($k) {
+    $image = $k.GetValue('ImagePath', $null, 'DoNotExpandEnvironmentNames'); $kind = 'none'
+    if ($null -ne $image) { $kind = [string]$k.GetValueKind('ImagePath'); $image = [Environment]::ExpandEnvironmentVariables([string]$image) } else { $image = '' }
+    $rec = "I`t1`t" + $kind + "`t" + (Esc $image); $k.Close()
+  } else { $rec = "I`t0`t`t" }
+} catch { $rec = "I`tD`t" + (Why $_) + "`t" }
+Put $rec
 Put ("E`t" + $names.Count + "`t" + $script:values + "`t" + $script:unknown + "`t" + $script:locked)
 $o = [Console]::OpenStandardOutput(); $b = (New-Object Text.UTF8Encoding $false).GetBytes($out.ToString()); $o.Write($b, 0, $b.Length); $o.Flush()
 ]]
-
--- Keys below Services that Windows locks even against administrators and that hold no program path
--- (link keys, firewall and IPsec caches, reserved scheduler profiles), as "<service>\<subkey>"
--- lowercased, a final "*" standing for any one name; "*\security" is any service's security
--- descriptor (binary only). Seen locked on Windows Server 2025; another locked key stops setup with
--- its name, so that it can be checked and added here.
-local LOCKED_WITHOUT_PATHS = {
-    "*\\security",
-    "adovmppackage\\final",
-    "bthport\\parameters\\keys",
-    "executioncontext\\parameters\\reserved\\executioncontextprofiles\\*",
-    "mpssvc\\parameters\\appcs",
-    "mpssvc\\parameters\\portkeywords\\*",
-    "ndis\\parameters\\reserved",
-    "policyagent\\parameters\\cache",
-}
-
-local function LockedWithoutPaths(service, relative)
-    local key = (service .. "\\" .. relative):lower()
-    for _, pattern in ipairs(LOCKED_WITHOUT_PATHS) do
-        local pat = "^" .. pattern:gsub("[%^%$%(%)%%%.%[%]%+%-%?]", "%%%0"):gsub("%*", "[^\\]+") .. "$"
-        if key:find(pat) then return true end
-    end
-    return false
-end
 
 -- text (UTF-8) as UTF-16LE in base64, for -EncodedCommand; nil when text is not valid UTF-8.
 local function EncodeCommand(text)
@@ -513,6 +515,55 @@ local function HasDotComponent(text)
     return text:find("\\%.%.?\\") or text:find("\\%.%.?[\"'%s]") or text:find("\\%.%.?$")
 end
 
+-- Whether one path (ScanText, the part just after a drive root) names dir or something below it once
+-- resolved as Windows resolves it: empty components (doubled separators) and "." dropped, ".." taking
+-- back the component before it but never going above the root, trailing dots and spaces of a
+-- component ignored. Only ever adds to NamesDir: whatever names dir as written still does.
+local function PathNamesDir(path, segments)
+    local stack = {}
+    for part in path:gmatch("[^\\]+") do
+        if part == ".." then
+            stack[#stack] = nil
+        elseif part ~= "." then
+            local trimmed = part:gsub("[%. ]+$", "")
+            table.insert(stack, trimmed ~= "" and trimmed or part)
+        end
+    end
+    if #stack < #segments then return false end
+    for i, names in ipairs(segments) do
+        local found = false
+        for _, name in ipairs(names) do
+            if stack[i] == name then found = true break end
+        end
+        if not found then return false end
+    end
+    return true
+end
+
+-- text (ScanText) names dir once its paths are resolved (PathNamesDir), each path on its own: a path
+-- starts at a drive root and ends at a double quote or the end of text, or at any character that may
+-- end it on a command line (blank, comma, semicolon, | < > =, single quote). Every such end is tried,
+-- so a .. in a later argument never reaches back into the path before it, while a directory name with
+-- a blank or a single quote in it is still read whole.
+local function ResolvedNamesDir(text, drive, segments)
+    for _, pos in ipairs(DriveRoots(text, drive)) do
+        local quote = text:find('"', pos, true)
+        local token = text:sub(pos, (quote or (#text + 1)) - 1)
+        if PathNamesDir(token, segments) then return true end
+        for i = 1, #token do
+            if token:sub(i, i):find("^[%s,;|<>=']") and PathNamesDir(token:sub(1, i - 1), segments) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- A value with an unexpanded %VARIABLE% left before a path.
+local function HasUnexpanded(text)
+    return tostring(text):find("%%[^%%%s]+%%[\\/]") ~= nil
+end
+
 -- Parses the scan's output for dir. Returns the scan (see ServiceScan), or nil and why the services
 -- are unknown.
 local function ParseServiceScan(output, dir)
@@ -539,9 +590,10 @@ local function ParseServiceScan(output, dir)
         elseif kind == "D" and #fields == 4 and fields[2] ~= ""
                and (fields[4] == "denied" or fields[4] == "error" or fields[4] == "gone") then
             table.insert(locked, {name = Unescape(fields[2]), at = Unescape(fields[3]), why = fields[4]})
-        elseif kind == "I" and #fields == 4 and (fields[2] == "1" or (fields[2] == "0" and fields[3] == "" and fields[4] == "")) then
+        elseif kind == "I" and #fields == 4 and (fields[2] == "1" or (fields[2] == "0" and fields[3] == "" and fields[4] == "")
+                                                 or (fields[2] == "D" and (fields[3] == "denied" or fields[3] == "error") and fields[4] == "")) then
             if own ~= nil then return nil, "two records of the FrontAPC service" end
-            own = {exists = fields[2] == "1", kind = fields[3], image = Unescape(fields[4])}
+            own = {exists = fields[2] == "1", kind = fields[3], image = Unescape(fields[4]), unreadable = fields[2] == "D"}
         elseif kind == "E" and #fields == 5 and fields[2]:match("^%d+$") and fields[3]:match("^%d+$")
                and fields[4]:match("^%d+$") and fields[5]:match("^%d+$") then
             total = {tonumber(fields[2]), tonumber(fields[3]), tonumber(fields[4]), tonumber(fields[5])}
@@ -553,14 +605,15 @@ local function ParseServiceScan(output, dir)
     if total[1] == 0 or total[2] ~= #values or total[3] ~= #unknownValues or total[4] ~= #locked or own == nil then
         return nil, "output incomplete"
     end
-    local scan = {drive = drive, segments = segments, own = own, referring = {}, maybe = {}, skipped = {}}
+    local scan = {drive = drive, segments = segments, own = own, referring = {}, maybe = {}, skipped = {}, unverified = {}}
     for _, entry in ipairs(locked) do
         local where = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\" .. entry.name .. (entry.at ~= "" and "\\" .. entry.at or "")
-        if entry.why == "gone" or (entry.why == "denied" and LockedWithoutPaths(entry.name, entry.at)) then
-            table.insert(scan.skipped, where)
-        else
-            return nil, "cannot read " .. where .. " (" .. entry.why .. ")"
-        end
+        table.insert(scan.skipped, {key = where, why = entry.why})
+    end
+    if own.unreadable then
+        -- See above: the one key that must be read.
+        return nil, "cannot read HKLM\\SYSTEM\\CurrentControlSet\\Services\\" .. DEFAULT_SERVICE .. " (" .. own.kind .. ")",
+               "own", scan.skipped
     end
     local seen = {referring = {}, maybe = {}}
     local function add(list, entry)
@@ -569,22 +622,32 @@ local function ParseServiceScan(output, dir)
             table.insert(scan[list], entry)
         end
     end
-    for _, entry in ipairs(values) do
+    local ownName = DEFAULT_SERVICE:lower()
+    local function judge(entry, unexpanded)
         local text = ScanText(entry.text)
-        if NamesDir(text, drive, segments) then add("referring", entry) end
-        if HasDotComponent(text) then add("maybe", entry) end
+        if NamesDir(text, drive, segments) or ResolvedNamesDir(text, drive, segments) then
+            add("referring", entry)
+        elseif entry.name:lower() == ownName then
+            -- FrontAPC's own: whatever cannot be told for certain counts as maybe referring.
+            if unexpanded or HasDotComponent(text) or text:find("\\\\", 3, true) then add("maybe", entry) end
+        elseif unexpanded then
+            table.insert(scan.unverified, {name = entry.name, at = entry.at, text = entry.text, why = "an unexpanded variable"})
+        end
     end
-    for _, entry in ipairs(unknownValues) do add("maybe", entry) end
+    for _, entry in ipairs(values) do judge(entry, false) end
+    for _, entry in ipairs(unknownValues) do judge(entry, true) end
     return scan
 end
 
 local _serviceScans = {}   -- lowercased Host\ path -> its last scan
 
 -- The services' view of dir (Host\ of an install path), for the service named DEFAULT_SERVICE:
--- {referring = {{name, at, text}}, maybe = {...}, own = {exists, kind, image}, skipped = {keys},
--- drive, segments}, or nil and why the services cannot be told. The last scan of dir is reused
--- unless fresh is set.
-function ServiceScan(dir, fresh)
+-- {referring = {{name, at, text}}, maybe = {...} (the FrontAPC service's own values that cannot be
+-- checked), own = {exists, kind, image}, skipped = {{key, why}}, unverified = {{name, at, text, why}},
+-- drive, segments}, or nil, why the services cannot be told and "own" when it is FrontAPC's own key
+-- that cannot be read. The last scan of dir is reused unless fresh is set. Every scan that fails
+-- writes why to the log, whoever asked for it.
+local function ScanServices(dir, fresh)
     dir = tostring(dir):gsub("/", "\\"):gsub("\\+$", "")
     local cached = _serviceScans[dir:lower()]
     if cached and not fresh then return cached end
@@ -607,13 +670,30 @@ function ServiceScan(dir, fresh)
         local first = tostring(output):match("[^\r\n]*[^\r\n%s][^\r\n]*") or ""
         return nil, "PowerShell exit code " .. tostring(code) .. ": " .. first:sub(1, 160)
     end
-    local scan, why = ParseServiceScan(output, dir)
-    if scan == nil then return nil, why end
-    for _, key in ipairs(scan.skipped) do
-        installx.LogPrint("Service scan: skipped " .. key .. " (locked by Windows, holds no program path)")
+    local scan, why, kind, skipped = ParseServiceScan(output, dir)
+    for _, entry in ipairs(scan and scan.skipped or skipped or {}) do
+        installx.LogPrint("Service scan: skipped " .. entry.key .. " (" .. entry.why .. "): cannot be read, not checked")
     end
+    for _, entry in ipairs(scan and scan.unverified or {}) do
+        local text = #entry.text > 200 and entry.text:sub(1, 197) .. "..." or entry.text
+        installx.LogPrint("Service scan: not checked HKLM\\SYSTEM\\CurrentControlSet\\Services\\" .. entry.name .. "\\"
+                          .. entry.at .. " = " .. text .. " (" .. entry.why .. "): not counted as referring to " .. dir)
+    end
+    if scan == nil then return nil, why, kind end
     _serviceScans[dir:lower()] = scan
     return scan
+end
+
+function ServiceScan(dir, fresh)
+    local scan, why, kind = ScanServices(dir, fresh)
+    if scan == nil then installx.LogPrint("Service scan failed: " .. tostring(why)) end
+    return scan, why, kind
+end
+
+-- The message for a scan that failed (kind from ServiceScan, which logged why): short.
+function ServiceScanProblem(strings, kind)
+    if kind == "own" then return string.format(strings.SERVICE_OWN_UNREADABLE, DEFAULT_SERVICE) end
+    return strings.SERVICE_UNCERTAIN
 end
 
 -- The executable of an expanded ImagePath: the quoted part, else up to the first ".exe" that ends
@@ -655,6 +735,10 @@ function ServiceRunsHost(scan)
             end
         end
     end
+    -- Not exactly Host\KeelHost.exe or Host\HostVM.exe as written, yet its ImagePath may run something
+    -- of Host\ once resolved, or cannot be told: in use, never "elsewhere" (Host\ is not deleted).
+    local image = ScanText(scan.own.image)
+    if HasUnexpanded(image) or ResolvedNamesDir(image, scan.drive, scan.segments) then return "unknown" end
     local name = DEFAULT_SERVICE:lower()
     for _, list in ipairs({scan.referring, scan.maybe}) do
         for _, entry in ipairs(list) do
@@ -673,30 +757,26 @@ local function Where(entry)
 end
 
 -- nil when FrontAPC's service ownership of hostDir is certain; otherwise the message. Also returns
--- the (fresh) scan. strings holds SERVICE_UNCERTAIN, SERVICE_OTHER_RECORDED, SERVICE_OTHER,
--- SERVICE_UNVERIFIED and SERVICE_UNRECORDED.
+-- the (fresh) scan. strings holds SERVICE_UNCERTAIN, SERVICE_OWN_UNREADABLE, SERVICE_OTHER_RECORDED,
+-- SERVICE_OTHER, SERVICE_UNVERIFIED and SERVICE_UNRECORDED.
 function ServiceOwnershipProblem(productKey, hostDir, strings)
     local value, code = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, productKey, "ServiceName")
     if value == nil and code ~= 2 then
-        return string.format(strings.SERVICE_UNCERTAIN, "ServiceName: error " .. tostring(code))
+        installx.LogPrint("Service scan failed: ServiceName: error " .. tostring(code))
+        return ServiceScanProblem(strings)
     end
     local recorded = NonEmpty(value)
     if recorded and recorded:lower() ~= DEFAULT_SERVICE:lower() then
         return string.format(strings.SERVICE_OTHER_RECORDED, recorded)
     end
-    local scan, why = ServiceScan(hostDir, true)
+    local scan, _, kind = ServiceScan(hostDir, true)
     if scan == nil then
-        return string.format(strings.SERVICE_UNCERTAIN, why)
+        return ServiceScanProblem(strings, kind)
     end
     local own = DEFAULT_SERVICE:lower()
     for _, entry in ipairs(scan.referring) do
         if entry.name:lower() ~= own then
             return string.format(strings.SERVICE_OTHER, entry.name, Where(entry), hostDir), scan
-        end
-    end
-    for _, entry in ipairs(scan.maybe) do
-        if entry.name:lower() ~= own then
-            return string.format(strings.SERVICE_UNVERIFIED, entry.name, Where(entry), hostDir), scan
         end
     end
     local run = ServiceRunsHost(scan)
@@ -711,10 +791,14 @@ function ServiceOwnershipProblem(productKey, hostDir, strings)
 end
 
 -- Just before the uninstaller deletes Host\: nil when a fresh scan finds no service referring, or
--- maybe referring, to hostDir any more; otherwise the message (and nothing may be deleted).
-function HostStillServed(hostDir, strings)
-    local scan, why = ServiceScan(hostDir, true)
-    if scan == nil then return string.format(strings.SERVICE_UNCERTAIN, why) end
+-- maybe referring, to hostDir any more; otherwise the message (and Host\ and the record stay). A scan
+-- that fails says what was done: SERVICE_RESCAN_UNCERTAIN when the uninstaller has removed the
+-- FrontAPC service (serviceRemoved), SERVICE_RESCAN_FAILED when it removed none.
+function HostStillServed(hostDir, strings, serviceRemoved)
+    local scan = ServiceScan(hostDir, true)
+    if scan == nil then
+        return (serviceRemoved and strings.SERVICE_RESCAN_UNCERTAIN or strings.SERVICE_RESCAN_FAILED) or strings.SERVICE_UNCERTAIN
+    end
     local entry = scan.referring[1] or scan.maybe[1]
     if entry then
         return string.format(strings.SERVICE_STILL_REFERS, entry.name, Where(entry), hostDir)
@@ -797,18 +881,20 @@ function PreSetup()
             if not stopped then return fail(problem) end
         end
     end
+    local serviceRemoved = false
     if ServiceIsOurs() then
         hostCommand("service remove " .. _serviceName, 60)
         local removed, now = waitService(_serviceName, 10, function(s) return s == nil end)
         if not removed then
             return fail(string.format(_strResource.SERVICE_NOT_REMOVED, _serviceName, tostring(now)))
         end
+        serviceRemoved = true
     end
 
     -- 4. The program directories of the recorded components. Data\ stays. Host\ only once a fresh
     --    scan finds no service (FrontAPC included) referring to it any more.
     if seen["Host"] then
-        local served = HostStillServed(_dirHost, _strResource)
+        local served = HostStillServed(_dirHost, _strResource, serviceRemoved)
         if served then return fail(served) end
     end
     for _, dir in ipairs(dirs) do
