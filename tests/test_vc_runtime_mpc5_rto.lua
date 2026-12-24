@@ -63,6 +63,7 @@ local function load(script)
     env.HRootKey = {HKEY_CLASSES_ROOT = 0x80000000, HKEY_LOCAL_MACHINE = HKLM}
     env.CSIDL = {COMMON_DESKTOPDIRECTORY = 0x19, COMMON_STARTMENU = 0x16}
     env.ErrorHint = function(message) table.insert(state.errors, message) end
+    env.DataCollectorState = function() return "running" end
     env.RunBatchFile = function(path) table.insert(state.commands, {command = "cmd " .. path}) end
     assert(loadfile(script, "t", env))()
     return env

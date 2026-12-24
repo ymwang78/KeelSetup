@@ -199,13 +199,16 @@ def sync_winpy(archive, sources, tmp, previous=None):
     return staged
 
 
-# Launchers have no file version. Only replace a known older vendor set, never an
-# unknown/newer local build. Do not import standalone launchers, VC DLLs, services,
-# configuration, examples, or .bat files (the upstream installer uses pause).
+# The integrated client is a vendor unit. Never overlay it with standalone files or MPC scripts.
+CLIENT_FILES = ("DataCollector.exe", "DataCollector.py", "DataViewer.exe", "DataViewer.py",
+                "tsdbAdmin.exe", "tsdbAdmin.py", "bin/nssm.exe", "config.ini", "DemoTags.csv",
+                *(action + "_TaijiDataCollector.bat" for action in ("install", "start", "stop", "uninstall")),
+                "concrt140.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+                "vcruntime140.dll", "vcruntime140_1.dll")
+LEGACY_CLIENT = "2a91ae7f842d0183d62ab607fa8ea028df70a02890bdfbef62a999b3813eb355"
 LAUNCHERS = {
-    "TaiJiDataClient": (("DataCollector.exe", "DataCollector.py", "DataViewer.exe",
-                         "DataViewer.py", "tsdbAdmin.exe", "tsdbAdmin.py", "bin/nssm.exe"),
-                        "20261125", "4ac2954600382aefce5827f6fc38cfca9697bcff15ac7921efc72665b98a54bf"),
+    "TaiJiDataClient": (CLIENT_FILES, "20261125",
+                        "f8b46d261e0956c33a16543c8feb1be6c36c4c9de6cd9422dfccbd8d47722314"),
     "TaiJiPYSim": (("pySim.exe", "pySim.py", "opcserver_win_i386/gbda3.dll",
                     "opcserver_win_i386/gbdaflat.dll", "opcserver_win_i386/hasp_windows_68851.dll",
                     "opcserver_win_i386/procdump.exe", "opcserver_win_i386/taiji-opcsim-server.exe"),
@@ -213,20 +216,60 @@ LAUNCHERS = {
 }
 
 
+def client_files(root):
+    files = set()
+    for path in root.rglob("*"):
+        require(not path.is_symlink() and not path.is_junction(), f"Unexpected link: {path}")
+        if path.is_file():
+            files.add(path.relative_to(root).as_posix())
+    return files
+
+
+def verify_client(res, archive, cache):
+    integrated, _ = latest(catalog("Tai-Ji Data"))
+    with tempfile.TemporaryDirectory(dir=res) as directory:
+        vendor, packed = Path(directory) / "vendor", Path(directory) / "packed"
+        extract(fetch("Tai-Ji Data", integrated, cache), vendor, [])
+        extract(res / archive, packed, ["TaiJiDataClient"])
+        actual = packed / "TaiJiDataClient"
+        require(client_files(actual) == client_files(vendor) == set(CLIENT_FILES),
+                "Unexpected integrated DataClient manifest")
+        for name in CLIENT_FILES:
+            require(sha(actual / name) == sha(vendor / name), f"DataClient archive mismatch: {name}")
+        print(f"Verified {len(CLIENT_FILES)} DataClient files against {integrated}")
+
+
 def launchers(stage, folder, archive, tag, tmp):
     paths, baseline, known = LAUNCHERS[folder]
     src = tmp / folder
-    extract(archive, src, paths)
+    client = folder == "TaiJiDataClient"
+    extract(archive, src, [] if client else paths)
     dest = stage / folder
+    if client:
+        require(client_files(src) == set(paths), "Review changed integrated DataClient manifest")
+        require(tag >= baseline, "DataClient downgrade")
+        require(not dest.is_symlink() and not dest.is_junction(), f"Unexpected link: {dest}")
     for rel in paths:
         if rel.endswith((".exe", ".dll")):
             machine(src / rel, 0x14c if rel.startswith("opcserver_win_i386/") else 0x8664)
         require((dest / rel).resolve().is_relative_to(stage.resolve()), f"External path: {rel}")
 
-    def fingerprint(root):
+    def fingerprint(root, paths=paths):
         return hashlib.sha256(b"".join(bytes.fromhex(sha(root / f)) for f in sorted(paths))).hexdigest()
 
-    current, official = fingerprint(dest), fingerprint(src)
+    official = fingerprint(src)
+    if client:
+        present = client_files(dest)
+        legacy = set(paths[:13])
+        require(present in (legacy, set(paths)), "Unknown local DataClient manifest")
+        current = fingerprint(dest, present)
+        if tag == baseline:
+            require(official == known, "Changed integrated payload at the same version")
+        if present == legacy:
+            require(current == LEGACY_CLIENT, "Unknown legacy DataClient inputs")
+            return [(src / f, dest / f) for f in paths if f not in present or sha(src / f) != sha(dest / f)]
+    else:
+        current = fingerprint(dest)
     print(f"{folder} {tag} local SHA256={current} official SHA256={official}", flush=True)
     if current == official:
         return []
@@ -240,7 +283,10 @@ def apply_changes(changes, tmp):
     try:
         for index, (source, dest) in enumerate(changes):
             backup = tmp / f"backup-{index}"
-            shutil.copy2(dest, backup)
+            if dest.exists():
+                shutil.copy2(dest, backup)
+            else:
+                backup = None
             with tempfile.TemporaryDirectory(dir=dest.parent) as work:
                 candidate = Path(work) / dest.name
                 shutil.copyfile(source, candidate)
@@ -250,7 +296,10 @@ def apply_changes(changes, tmp):
             print(f"Updated {dest} SHA256={sha(dest)}", flush=True)
     except Exception:
         for backup, dest in reversed(backups):
-            shutil.copy2(backup, dest)
+            if backup is None:
+                dest.unlink(missing_ok=True)
+            else:
+                shutil.copy2(backup, dest)
         raise
 
 
@@ -334,10 +383,14 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--before-rebuild", action="store_true")
     mode.add_argument("--rebuilt-candidate", dest="after_rebuild", action="store_true")
+    mode.add_argument("--verify-client", choices=("Win32.7z", "TaiJiDataClient.7z"))
     args = parser.parse_args()
     cache = Path(os.environ["LOCALAPPDATA"]) / "TaiJiMPC" / "component-cache"
     cache.mkdir(parents=True, exist_ok=True)
     try:
-        sync(args.stage.resolve(), args.res.resolve(), cache, args.before_rebuild, args.after_rebuild)
+        if args.verify_client:
+            verify_client(args.res.resolve(), args.verify_client, cache)
+        else:
+            sync(args.stage.resolve(), args.res.resolve(), cache, args.before_rebuild, args.after_rebuild)
     except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as exc:
         parser.exit(1, f"Tai-Ji component check failed: {exc}\n")

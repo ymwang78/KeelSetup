@@ -47,6 +47,42 @@ CSIDL = {
 
 -- Run a batch file via cmd.exe; returns true on success.
 -- Silently skips files that do not exist.
+-- An NSSM registration belongs here only when both the wrapper and the wrapped
+-- application match. Distinguish access failures and pending removal from absence.
+function DataCollectorState(root)
+    local key = "SYSTEM\\CurrentControlSet\\Services\\TaiJiDataCollector"
+    local state = installx.ServiceState("TaiJiDataCollector")
+    local image, kind, stage = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, key, "ImagePath")
+    if not state and image == nil and kind == 2 and stage == "key" then return "absent" end
+    if state ~= "running" and state ~= "stopped" then return "conflict" end
+    local app = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, key .. "\\Parameters", "Application")
+    local function matches(value, relative)
+        if type(value) ~= "string" then return false end
+        value = value:match('^%s*"([^"]+)"%s*$') or value:match("^%s*(.-)%s*$")
+        return value:gsub("/", "\\"):lower() == (root .. "\\TaiJiDataClient\\" .. relative):lower()
+    end
+    if not matches(image, "bin\\nssm.exe") or not matches(app, "DataCollector.exe") then return "conflict" end
+    return state
+end
+
+-- Keep the vendor scripts unmodified. Redirect stdin so their final PAUSE
+-- cannot hang setup. PAUSE can mask a failed NSSM command, so verify SCM too.
+function RunDataCollectorBatch(root, remove)
+    local dir = root .. "\\TaiJiDataClient\\"
+    local path = dir .. (remove and "uninstall_TaijiDataCollector.bat" or "install_TaijiDataCollector.bat")
+    if path:find('[%%"\r\n]') or not installx.FilePathExists(path) then return false end
+    local state = DataCollectorState(root)
+    if remove and state == "absent" then return true end
+    if state == "conflict" or (not remove and state ~= "absent") then return false end
+    local exit, _, _, _, timeout = installx.ProcessCaptureOutput('cmd.exe /d /v:off /s /c ""' .. path .. '" <nul"', 60)
+    if exit ~= 0 or timeout then return false end
+    for i = 1, 30 do
+        if DataCollectorState(root) == (remove and "absent" or "running") then return true end
+        installx.Sleep(200)
+    end
+    return false
+end
+
 function RunBatchFile(batchPath, waitSeconds)
     if not installx.FilePathExists(batchPath) then
         installx.LogPrint("Skip missing batch file: " .. batchPath)

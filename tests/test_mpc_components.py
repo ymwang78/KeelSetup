@@ -16,6 +16,36 @@ class ComponentTests(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
 
+    def test_integrated_manifest_and_archive(self):
+        vendor = self.root / "vendor"
+        packed = self.root / "packed/TaiJiDataClient"
+        for folder in (vendor, packed):
+            for name in m.CLIENT_FILES:
+                path = folder / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(name)
+        def unpack(archive, dest, masks):
+            import shutil
+            shutil.copytree(vendor if not masks else packed.parent, dest)
+        with patch.object(m, "catalog", return_value=["TaiJiDataClient-win-" + mode + "-20261125.7z"
+                                                    for mode in ("integrated", "standalone")]), \
+                patch.object(m, "fetch"), patch.object(m, "extract", side_effect=unpack):
+            for archive in ("Win32.7z", "TaiJiDataClient.7z"):
+                m.verify_client(self.root, archive, self.root)
+            (packed / "msvcp140_2.dll").write_text("wrong")
+            with self.assertRaisesRegex(ValueError, "msvcp140_2"):
+                m.verify_client(self.root, "Win32.7z", self.root)
+            (packed / "msvcp140_2.dll").unlink()
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                m.verify_client(self.root, "TaiJiDataClient.7z", self.root)
+
+    def test_new_dll_rolled_back(self):
+        src, dst = self.root / "vendor", self.root / "new.dll"
+        src.write_bytes(b"data")
+        with self.assertRaises(FileNotFoundError):
+            m.apply_changes([(src, dst), (self.root / "missing", self.root / "other")], self.root)
+        self.assertFalse(dst.exists())
+
     def test_exact_pair_and_numeric_selection(self):
         names = ["TaijiPYSim-v" + v + "-win-" + mode + ".7z"
                  for mode in ("standalone", "integrated") for v in ("2.9.0", "2.10.0", "3.0.0")]

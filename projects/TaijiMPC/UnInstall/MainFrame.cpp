@@ -240,8 +240,12 @@ void CUninstallMainFrame::UnInstall()
 
     // Product-specific cleanup (services, COM, registry, shortcuts, sibling
     // directories) is implemented in UnInstall.lua PreSetup().
-    if (m_luaPtr)
-        m_luaPtr->PreSetup();
+    if (!m_luaPtr || !m_luaPtr->CallStrictStatusFunction("PreSetup")) {
+        MessageBox(GetHWND(), L"Uninstall stopped. Check TaiJiDataCollector ownership and the setup log.",
+                   L"TaiJiMPC5", MB_OK | MB_ICONERROR);
+        if (m_pCloseBtn) m_pCloseBtn->SetEnabled(true);
+        return;
+    }
 
 	int nUnInstall = 0;  //要删除文件个数;
 	int ndelindex = 0;	 //已删除文件个数;

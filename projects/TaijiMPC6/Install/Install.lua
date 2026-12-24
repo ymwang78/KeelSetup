@@ -1661,7 +1661,12 @@ local function SetupComponentService(key, waitSec)
         end
         commandOk = installx.ProcessExecute("net.exe start " .. service.name, true, waitSec)
     else
-        commandOk = RunBatchFile(_dirCompany .. "\\" .. service.install, waitSec)
+        if service.name == "TaiJiDataCollector" then
+            commandOk = RunDataCollectorBatch(_dirCompany, false)
+            if not commandOk then return false, "TaiJiDataCollector: installation or startup failed" end
+        else
+            commandOk = RunBatchFile(_dirCompany .. "\\" .. service.install, waitSec)
+        end
     end
     HandOverSelectedService(service.name, commandOk)
     return true
@@ -1978,6 +1983,9 @@ function PrepareInstall()
     end
 
     local secured, problem, code = SecureInstallDirectories()
+    if secured and ComponentSelected("DataService.Client") then
+        secured, problem, code = installx.PrepareDataClientLogs(_dirCompany)
+    end
     if not secured then
         FailSetup(string.format(_strResource.UNSAFE_PATH, tostring(problem), tostring(code)))
         return false
@@ -2010,7 +2018,9 @@ function PrepareInstall()
     if #resourceIDs == 0 then
         return FailPrepare(_strResource.EXTRACT_START_FAILED)
     end
-    local unzipOk = installx.FilePathUnzip(resourceIDs, _dirCompany)
+    local config = "TaiJiDataClient\\config.ini"
+    local preserve = ComponentSelected("DataService.Client") and installx.FilePathExists(_dirCompany .. "\\" .. config)
+    local unzipOk = installx.FilePathUnzip(resourceIDs, _dirCompany, preserve and {config} or nil)
     if not unzipOk then
         return FailPrepare(_strResource.EXTRACT_START_FAILED)
     end

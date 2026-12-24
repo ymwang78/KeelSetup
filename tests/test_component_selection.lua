@@ -76,6 +76,7 @@ os.getenv = function(k)
     return realGetenv(k)
 end
 CSIDL = {COMMON_DESKTOPDIRECTORY = 25, COMMON_STARTMENU = 22}
+RunDataCollectorBatch = function(root) return RunBatchFile(root .. "\\TaiJiDataClient\\install_TaijiDataCollector.bat") end
 RunBatchFile = function(path) table.insert(commands, "bat " .. path) return true end
 ErrorHint = function(message) table.insert(errors, message) end
 installx = {
@@ -267,6 +268,7 @@ installx = {
     ProcessStopAtPath = function(path) table.insert(commands, "stoppath " .. path) return true, 0 end,
     FilePathMkdir = function() return true end,
     -- Which directories get secured is tests/test_taijimpc6_security.lua's business.
+    PrepareDataClientLogs = function() return true end,
     FilePathSecure = function(path) table.insert(commands, "secure " .. path) return true end,
     HostVMInfoAttribute = function(path, name, element)
         local body = fileText[lower(path)]

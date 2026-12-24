@@ -373,7 +373,12 @@ local function StartHostSetup()
 	-- Check the shared runtime before touching processes, without requiring pykeelhost.
 	local _dirTaiJiDataSvc = _dirCompany .. "\\TaiJiDataSvc"
 	local hostvm6Running = IsTaijiMPC6HostVMRunning()
-	local dataCollectorRunning = ServiceActiveUnderDir("TaiJiDataCollector", "TaiJiDataClient")
+    local collector = DataCollectorState(_dirCompany)
+    if collector == "conflict" then
+        ErrorHint("TaiJiDataCollector: incompatible or unreadable service registration")
+        return false
+    end
+    local dataCollectorRunning = collector == "running"
 	local pySimRunning = ServiceActiveUnderDir("TaiJiOPCSim", "TaiJiPYSim")
 	local _dirWinPy313 = _dirCompany .. "\\WinPy313"
 	local _dirCommon = _dirCompany .. "\\Common"
@@ -407,6 +412,11 @@ local function StartHostSetup()
     end
     if not installx.FilePathSecure(_dirCompany .. "\\TaijiHost5", true, {"keelhost.d", "hostvm.d"}) then
         ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
+        return false
+    end
+    local ready, problem, code = installx.PrepareDataClientLogs(_dirCompany)
+    if not ready then
+        ErrorHint("TaiJiDataClient: " .. tostring(problem) .. " (" .. tostring(code) .. ")")
         return false
     end
     local old, new = _dirCompany .. "\\HostVM5", _dirCompany .. "\\TaijiHost5"
@@ -484,6 +494,9 @@ local function StartHostSetup()
             table.insert(skipPrefixes, "Common\\" .. name)
         end
 	end
+    if not skipDataClient and installx.FilePathExists(_dirDataClient .. "\\config.ini") then
+        table.insert(skipPrefixes, "TaiJiDataClient\\config.ini")
+    end
 	if skipDataClient then
 		table.insert(skipPrefixes, "TaiJiDataClient")
 		installx.LogPrint("Skip TaiJiDataClient entries, TaiJiDataCollector service is running: " .. _dirDataClient)
@@ -1157,7 +1170,6 @@ local function FinishHostSetup()
 	else
 		installx.LogPrint("Skip install_TaiJiDataSvc.bat, TaiJiDataSvc already exists")
 	end
-	RunBatchFile(_dirCompany .. "\\TaiJiDataClient\\install_TaiJiDataClient.bat", 30)
 	if installx.ServiceState("TaiJiOPCSim") == nil then
 		RunBatchFile(_dirCompany .. "\\TaijiPYSim\\install_taijiopcsim.bat", 30)
 	else
@@ -1184,6 +1196,13 @@ local function FinishHostSetup()
         installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "InstallPath", pythonDir)
         installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "PythonPath", pythonDir)
         installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\WOW6432Node\\TaijiControl\\PythonEnv", "Version", "3.13")
+    end
+
+    -- Register only after PythonEnv is available. Keep existing owned services as found.
+    local collector = DataCollectorState(_dirCompany)
+    if collector == "conflict" or (collector == "absent" and not RunDataCollectorBatch(_dirCompany, false)) then
+        ErrorHint("TaiJiDataCollector: installation or startup verification failed")
+        return false
     end
 
     local desktopDir = installx.FilePathGetSpecialLocation(CSIDL.COMMON_DESKTOPDIRECTORY)
