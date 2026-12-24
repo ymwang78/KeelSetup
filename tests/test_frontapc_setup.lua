@@ -115,6 +115,7 @@ installx = {
         return true
     end,
     RegQueryValue = function(root, path, name)
+        if regReadDenied[lower(path .. "|*")] then return nil, 5, "key" end   -- the key cannot be opened
         if regReadDenied[lower(path .. "|" .. name)] then return nil, 5, "value" end
         local values = registry[lower(path)]
         if values == nil then return nil, 2, "key" end
@@ -492,10 +493,13 @@ end
 check(commandAt("shortcut " .. DECK_SHORTCUT .. " -> " .. INSTALL .. "\\Deck\\KeelDeck.exe (FrontAPC)"),
       "the KeelDeck shortcut is FrontAPC's")
 
--- A second FrontAPC service (/service=) shows its name in the display name.
+-- The service name is fixed (review round 3): /service= naming another service is refused before
+-- anything is changed; naming FrontAPC is accepted.
 install({args = {s = true, service = "FrontAPC2"}})
-check(runSetup() == true and commandAt('config "FrontAPC2" DisplayName= "FrontAPC Server (FrontAPC2)"'),
-      "display name of a second service")
+check(runSetup() == false and failed:find("FrontAPC2", 1, true) and unzipped == nil and commandAt("reg ") == nil
+      and commandAt("secure ") == nil, "/service=FrontAPC2 refused: " .. tostring(failed))
+install({args = {s = true, service = "frontapc"}})
+check(runSetup() == true and commandAt("service install FrontAPC"), "/service=FrontAPC accepted")
 
 -- A shortcut that is not FrontAPC's is left alone and not recorded.
 install({args = {components = "FrontAPC.KeelDeck", s = true}, existingShortcut = "foreign"})
@@ -795,7 +799,7 @@ addFile(INSTALL .. "\\Data\\fs01\\_config.zssm")
 check(runSetup() == true, "leftover marker and Data\\ accepted")
 
 -- P1: every record write is read back; a lost service name stops setup before extraction.
-install({args = {s = true, service = "FA2"}, regWriteFails = {"Software\\FrontAPC|ServiceName"}})
+install({args = {s = true}, regWriteFails = {"Software\\FrontAPC|ServiceName"}})
 check(runSetup() == false and failed:find("ServiceName", 1, true) and unzipped == nil, "service name not recorded: no extraction")
 install({args = {s = true}, regWriteFails = {"Software\\FrontAPC\\Components|FrontAPC.Server"}})
 check(runSetup() == false and unzipped == nil, "component not recorded: no extraction")
@@ -810,11 +814,12 @@ regWriteFails[lower("Software\\FrontAPC|ToolsPathAdded")] = true
 AddToolsToPath()
 check(getReg(ENV_KEY, "Path") == "C:\\Windows" and getReg(PRODUCT_KEY, "ToolsPathAdded") == nil, "unrecorded PATH entry taken out")
 
--- P1: the uninstaller does not remove Host\ while the service it belongs to cannot be identified.
-uninstall({installed = ALL, recorded = ALL, serviceName = false, services = {FA2 = {"running", HOST .. "\\KeelHost.exe"}}})
-check(QueryByKey("UninstallError"):find("ServiceName", 1, true) and exists(HOST .. "\\KeelHost.exe")
+-- P1: a record naming another service (an early build's /service=) deletes nothing: removing
+-- Host\ would leave that service behind.
+uninstall({installed = ALL, recorded = ALL, serviceName = "FA2", services = {FA2 = {"running", HOST .. "\\KeelHost.exe"}}})
+check(QueryByKey("UninstallError"):find("FA2", 1, true) and exists(HOST .. "\\KeelHost.exe")
       and exists(INSTALL .. "\\Deck\\KeelDeck.exe") and getReg(PRODUCT_KEY, "InstallPath") == INSTALL,
-      "service name missing: nothing deleted, record kept")
+      "other service name recorded: nothing deleted, record kept")
 check(#commands == 0 and QueryByKey("RecordError") ~= "", "nothing stopped; the native host is told before it starts")
 -- Our service with the online service unrecorded: inconsistent, nothing deleted.
 uninstall({installed = ALL, recorded = {"Common.Runtime", "FrontAPC.KeelDeck"},
@@ -871,5 +876,65 @@ install({args = {s = true, path = "D:\\Program Files\\FrontAPC (x64)"}})
 StartSetup()
 check(ui.text["pathedit"] == "D:\\Program Files\\FrontAPC (x64)" and unzipped ~= nil and failed == nil,
       "an ordinary long path accepted: " .. tostring(failed))
+
+----------------------------------------------------------------------------------------------------
+-- Review round 3
+
+-- P1: the service name is FrontAPC whatever the record says, so repair and uninstall agree. A
+-- full record without ServiceName: uninstall goes ahead and removes the FrontAPC service.
+uninstall({installed = ALL, recorded = ALL, serviceName = false, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
+check(QueryByKey("UninstallError") == "" and registry[lower("SYSTEM\\CurrentControlSet\\Services\\FrontAPC")] == nil
+      and not exists(HOST), "missing ServiceName: FrontAPC's service removed with Host\\")
+-- The same state, repaired first (modeler only), then uninstalled: no service left behind.
+install({args = {s = true, components = "FrontAPC.Modeler"}, installed = ALL, recorded = ALL, serviceName = false,
+         services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
+addFile(HOST .. "\\KeelHost.exe")
+check(runSetup() == true and getReg(PRODUCT_KEY, "ServiceName") == "FrontAPC", "repair records FrontAPC")
+runUninstaller()
+check(QueryByKey("UninstallError") == "" and registry[lower("SYSTEM\\CurrentControlSet\\Services\\FrontAPC")] == nil
+      and not exists(HOST), "uninstall after the repair removes the service")
+-- A live installation recorded with another service name is not repaired: refused before any change,
+-- and the uninstaller refuses too.
+install({args = {s = true}, installed = ALL, recorded = ALL, serviceName = "FA2",
+         services = {FA2 = {"running", HOST .. "\\KeelHost.exe"}}})
+check(runSetup() == false and failed:find("FA2", 1, true) and unzipped == nil and commandAt("reg ") == nil
+      and commandAt("stop ") == nil and commandAt("secure ") == nil, "record with service FA2: repair refused")
+check(getReg(PRODUCT_KEY, "ServiceName") == "FA2" and serviceStates.FA2 == "running", "record and FA2 untouched")
+runUninstaller()
+check(QueryByKey("UninstallError"):find("FA2", 1, true) and exists(INSTALL .. "\\" .. MARKERS["FrontAPC.Server"]), "and not uninstalled either")
+
+-- P2: a stale record of the same path (no marker, no service, empty directory) does not narrow the
+-- defaults of the fresh install that replaces it.
+install({args = {s = true}, recorded = {"Common.Runtime", "FrontAPC.Modeler"}, marker = false})
+check(selection() == table.concat(ALL, ","), "stale same-path record: all components by default: " .. selection())
+check(runSetup() == true and getReg(COMPONENTS_KEY, "FrontAPC.Server") ~= nil and getReg(COMPONENTS_KEY, "FrontAPC.Tools") ~= nil,
+      "and all of them installed and recorded")
+-- A proven record keeps its selection (plus KeelDeck) on upgrade.
+install({args = {s = true}, installed = {"Common.Runtime", "FrontAPC.Modeler"}, recorded = {"Common.Runtime", "FrontAPC.Modeler"}})
+check(selection() == "Common.Runtime,FrontAPC.KeelDeck,FrontAPC.Modeler", "upgrade keeps the recorded selection: " .. selection())
+-- /components still wins over a stale record.
+install({args = {s = true, components = "FrontAPC.Tools"}, recorded = {"Common.Runtime", "FrontAPC.Modeler"}, marker = false})
+check(selection() == "Common.Runtime,FrontAPC.Tools", "explicit /components kept: " .. selection())
+
+-- P2: a record holding only the PATH mark is a record: the mark is cleared, not inherited, and the
+-- PATH entry it cannot be tied to stays.
+install({args = {s = true, components = "FrontAPC.Modeler"}, pathValue = "C:\\Windows;" .. INSTALL .. "\\Tools"})
+setReg(PRODUCT_KEY, "ToolsPathAdded", "1")
+check(runSetup() == true and getReg(PRODUCT_KEY, "ToolsPathAdded") == nil, "orphan PATH mark cleared: " .. tostring(failed))
+check(getReg(ENV_KEY, "Path") == "C:\\Windows;" .. INSTALL .. "\\Tools", "the PATH entry is not inferred to be FrontAPC's")
+runUninstaller()
+check(QueryByKey("UninstallError") == "" and getReg(ENV_KEY, "Path") == "C:\\Windows;" .. INSTALL .. "\\Tools",
+      "and the uninstaller keeps it")
+-- Only a shortcut record left: cleared as well, the shortcut it names removed.
+install({args = {s = true, components = "FrontAPC.Modeler"}})
+setReg(PRODUCT_KEY, "DesktopShortcut", DECK_SHORTCUT)
+addFile(DECK_SHORTCUT)
+check(runSetup() == true and getReg(PRODUCT_KEY, "DesktopShortcut") == nil and not exists(DECK_SHORTCUT),
+      "orphan shortcut record cleared")
+-- An unreadable product key counts as a record: cleared (and the clearing checked), not skipped.
+install({args = {s = true, components = "FrontAPC.Modeler"}, regReadDenied = {"Software\\FrontAPC|*"}})
+check(RecordKeysExist() == true, "a product key that cannot be opened may hold a record")
+install({args = {s = true, components = "FrontAPC.Modeler"}})
+check(RecordKeysExist() == false, "no keys: no record")
 
 print("FrontAPCSetup: " .. count .. " cases passed")

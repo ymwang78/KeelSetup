@@ -19,7 +19,7 @@
 --
 -- Command line (also for a silent /s install):
 --   /path=<dir>         install path instead of the recorded or default one
---   /service=<name>     Windows service name of FrontAPC's KeelHost instead of the recorded one or FrontAPC
+--   (no /service=: FrontAPC's KeelHost service is always named FrontAPC; see ServiceArgProblem)
 --   /components=<list>  groups ("FrontAPC") and items ("FrontAPC.Modeler") besides the required ones
 
 -- Resource ID constants (mirrors resource.h)
@@ -84,8 +84,8 @@ local _strResourceCN = {
 	HOST_CONFIG_FAILED = "无法生成 KeelHost 配置文件: ",
 	FRAGMENT_FAILED = "无法生成 FrontSensor 实例配置: ",
 	FRAGMENT_CONFLICT = "FrontSensor 实例配置与现有 KeelHost 配置部分重名，请先处理: ",
-	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s），请安装到那个目录，或用 /service= 换一个服务名",
-	BAD_SERVICE_NAME = "服务名只能包含字母、数字、点、下划线和减号: ",
+	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s）。FrontAPC 的服务名固定为 FrontAPC，请先卸载那一处，或安装到那个目录",
+	SERVICE_FIXED = "FrontAPC 的服务名固定为 FrontAPC，不支持 /service=: ",
 	BAD_PATH = "安装路径必须是本机磁盘上的绝对路径，且不含 .、..、短文件名（如 PROGRA~1）或以点、空格结尾的目录名: ",
 	UNSAFE_PATH = "无法安全地使用安装目录（%s，错误 %s）：路径上或目录里有链接点，或者目录、或目录里的文件是其他用户创建的。请检查并删除它，或换一个目录",
 	PROCESS_NOT_STOPPED = "无法关闭 %s（错误 %s）。请退出该程序后重试",
@@ -93,7 +93,7 @@ local _strResourceCN = {
 	SERVICE_CONFIG_FAILED = "无法更新 FrontAPC 服务 %s 的可执行路径为 %s，请检查服务状态后重试",
 	SERVICE_NOT_STOPPED = "FrontAPC 服务 %s 没有停下来（状态 %s），没有改动任何文件。请停止该服务后重试",
 	ALREADY_INSTALLED_PATH = "FrontAPC 已安装在 %s，一台机器只能装一份。请装到该目录（升级或修复），或先卸载它",
-	ALREADY_INSTALLED_SERVICE = "FrontAPC 已用服务名 %s 安装，一台机器只能装一份。升级或修复时不能换服务名",
+	RECORDED_SERVICE_UNSUPPORTED = "FrontAPC 登记的服务名是 %s，而本安装程序只管理名为 FrontAPC 的服务。请先用原来的安装程序卸载那一份，再安装",
 	PATH_OVERLAPS = "安装目录 %s 与其他产品的安装目录 %s 重叠，请换一个目录",
 	PATH_NOT_EMPTY = "安装目录 %s 里已有不属于 FrontAPC 的内容（%s）。请选择一个空目录或新目录",
 	PATH_NOT_PROVEN = "安装目录 %s 有 FrontAPC 的安装登记，但目录里没有与之相符的安装标识 %s，也没有登记的服务在用它，无法确认里面的文件属于 FrontAPC。请检查该目录，清空后重试，或换一个目录",
@@ -128,8 +128,8 @@ local _strResourceEN = {
 	HOST_CONFIG_FAILED = "Failed to create the KeelHost config: ",
 	FRAGMENT_FAILED = "Failed to create the FrontSensor instance config: ",
 	FRAGMENT_CONFLICT = "The FrontSensor instance config partly clashes with the KeelHost config; resolve it first: ",
-	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). Install into that directory, or choose another service name with /service=",
-	BAD_SERVICE_NAME = "A service name may only contain letters, digits, dots, underscores and dashes: ",
+	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). FrontAPC's service is always named FrontAPC: uninstall that installation, or install into its directory",
+	SERVICE_FIXED = "FrontAPC's service is always named FrontAPC; /service= is not supported: ",
 	BAD_PATH = "The install path must be an absolute path on a local drive, without ., .., 8.3 short names (such as PROGRA~1) or names ending in a dot or space: ",
 	UNSAFE_PATH = "Cannot use the install path safely (%s, error %s): a junction or link is on the way or inside, or another user created the directory or a file in it. Check and delete it, or choose another path",
 	PROCESS_NOT_STOPPED = "Could not stop %s (error %s). Close the program and try again",
@@ -137,7 +137,7 @@ local _strResourceEN = {
 	SERVICE_CONFIG_FAILED = "Could not configure the FrontAPC service %s to run %s; check the service state and try again",
 	SERVICE_NOT_STOPPED = "The FrontAPC service %s did not stop (state %s); no file was changed. Stop the service and try again",
 	ALREADY_INSTALLED_PATH = "FrontAPC is already installed in %s, and a machine has only one. Install into that directory (upgrade or repair), or uninstall it first",
-	ALREADY_INSTALLED_SERVICE = "FrontAPC is already installed with the service name %s, and a machine has only one. An upgrade or repair keeps the service name",
+	RECORDED_SERVICE_UNSUPPORTED = "FrontAPC is recorded with the service name %s, but this setup only manages a service named FrontAPC. Uninstall that installation with its own setup first",
 	PATH_OVERLAPS = "The install path %s overlaps the install path %s of another product; choose another directory",
 	PATH_NOT_EMPTY = "The install path %s already holds files that are not FrontAPC's (%s). Choose an empty or new directory",
 	PATH_NOT_PROVEN = "FrontAPC is recorded in %s, but the directory has no matching install marker %s and the recorded service does not run from it, so its files cannot be proven FrontAPC's. Check the directory, empty it and try again, or choose another one",
@@ -222,15 +222,15 @@ function DefaultInstallPath()
         or DEFAULT_PATH
 end
 
-function DefaultServiceName()
-    return NonEmpty(installx.SysGetArg("service"))
-        or NonEmpty(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, "ServiceName"))
-        or DEFAULT_SERVICE
-end
-
--- The name goes into command lines and a registry path.
-function ValidServiceName(name)
-    return type(name) == "string" and name:match("^[%w%._%-]+$") ~= nil and #name <= 80
+-- FrontAPC is a single-instance OEM product: its KeelHost service is always named FrontAPC. A
+-- fixed name means the uninstaller and a repair never have to work out which service is
+-- FrontAPC's from a record that may be incomplete. /service= naming FrontAPC is accepted (scripts
+-- written for the first builds); any other name is refused.
+function ServiceArgProblem()
+    local arg = installx.SysGetArg("service")
+    if arg == nil then return nil end
+    if type(arg) == "string" and arg:lower() == DEFAULT_SERVICE:lower() then return nil end
+    return _strResource.SERVICE_FIXED .. tostring(arg)
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -326,10 +326,12 @@ function RefreshInstalledComponents()
     end
 end
 
--- Components this setup recorded when it installed FrontAPC into the current install path.
+-- Components this setup recorded when it installed FrontAPC into the current install path, when
+-- the record is proven to describe it (RecordProvesPath: an upgrade). A stale record of the same
+-- path is replaced by a fresh install, whose defaults are all components.
 local function RecordedComponents()
     local recorded, any = {}, false
-    if not SamePath(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, "InstallPath"), _dirInstall) then
+    if not RecordProvesPath(_dirInstall) then
         return recorded, false
     end
     for _, item in ipairs(_order) do
@@ -675,11 +677,9 @@ function OnInitialize()
 	ResetInstallPath(path)
 	installx.DuiText("pathedit", _dirInstall)
 
-	_serviceName = DefaultServiceName()
-	if not ValidServiceName(_serviceName) then
-		table.insert(problems, _strResource.BAD_SERVICE_NAME .. tostring(_serviceName))
-		_serviceName = DEFAULT_SERVICE
-	end
+	_serviceName = DEFAULT_SERVICE
+	local serviceProblem = ServiceArgProblem()
+	if serviceProblem then table.insert(problems, serviceProblem) end
 	installx.LogPrint("Install path " .. _dirInstall .. ", KeelHost service " .. _serviceName)
 
 	LoadComponents()
@@ -768,9 +768,9 @@ function OnSelChanged(btnName, isSelected)
         return
     end
     -- The option has already flipped itself; the page is redrawn from the selection either way.
-    -- Once the user picks components, a bad /components argument no longer matters; a bad /service
-    -- or /path was already replaced by the default.
-    if _argError then
+    -- Once the user picks components, a bad /components argument no longer matters; a bad /path was
+    -- already replaced by the default. A /service= naming another service keeps refusing.
+    if _argError and not ServiceArgProblem() then
         _argError = nil
         installx.DuiVisible("errortiplab", false)
     end
@@ -894,12 +894,7 @@ function DescribeService(name)
         return
     end
     local sc = '"' .. Join(systemDir, "sc.exe") .. '" '
-    -- A service name other than the default (/service= on the first install) shows in the display
-    -- name.
     local display = SERVICE_DISPLAY_NAME
-    if name ~= DEFAULT_SERVICE then
-        display = display .. " (" .. name .. ")"
-    end
     installx.LogPrint("Describe service " .. name .. ": " .. display)
     installx.ProcessExecute(sc .. 'config "' .. name .. '" DisplayName= "' .. display .. '"', true, 60)
     installx.ProcessExecute(sc .. 'description "' .. name .. '" "' .. SERVICE_DESCRIPTION .. '"', true, 60)
@@ -1062,6 +1057,12 @@ local function RecordedServiceRunsFrom(dir)
     return SamePath(exe, Join(host, HOST_EXE)) or SamePath(exe, Join(host, "HostVM.exe"))
 end
 
+-- The record names dir and its marker or its service proves it: setup upgrades it.
+function RecordProvesPath(dir)
+    local recorded = RecordedInstallPath()
+    return recorded ~= nil and SamePath(recorded, dir) and (MarkerMatches(dir) or RecordedServiceRunsFrom(dir))
+end
+
 -- The recorded installation is still there: its marker, or a service of the recorded name (whatever
 -- it runs: a service is never taken over). A record whose installation was deleted by hand does not
 -- block a new one.
@@ -1136,8 +1137,9 @@ function CheckInstallPathOwnership()
         if not SamePath(recorded, _dirInstall) then
             return nil, string.format(_strResource.ALREADY_INSTALLED_PATH, recorded)
         end
-        if _serviceName:lower() ~= RecordedServiceName():lower() then
-            return nil, string.format(_strResource.ALREADY_INSTALLED_SERVICE, RecordedServiceName())
+        if RecordedServiceName():lower() ~= DEFAULT_SERVICE:lower() then
+            -- Recorded by an early build that allowed /service=: not this setup's to repair.
+            return nil, string.format(_strResource.RECORDED_SERVICE_UNSUPPORTED, RecordedServiceName())
         end
         -- The record says FrontAPC is here; the marker, or the recorded service running this
         -- path's KeelHost, says the directory is the one it describes.
@@ -1198,13 +1200,10 @@ end
 local function ClearStaleRecord()
     local hklm = HRootKey.HKEY_LOCAL_MACHINE
     local old = RecordedInstallPath()
-    local any = old or ProductValue("ServiceName") or ProductValue("InstallId")
-        or NonEmpty(installx.RegGetValue(hklm, UNINST_KEY, "UninstallString"))
-    for _, item in ipairs(_order) do
-        any = any or NonEmpty(installx.RegGetValue(hklm, COMPONENTS_KEY, item.key))
-    end
-    if not any then return true end
+    if not RecordKeysExist() then return true end
     installx.LogPrint("Replace the stale FrontAPC record of " .. tostring(old))
+    -- The PATH entry it added is <old>\Tools; without an old path there is nothing to infer it from,
+    -- and the mark goes with the key (an entry already in PATH is then nobody's to remove).
     if old and ProductValue(PATH_RECORD) == "1" then
         if not RemovePathEntry(Join(NormalizePath(old), "Tools")) then
             return false, string.format(_strResource.STALE_CLEANUP_FAILED, Join(NormalizePath(old), "Tools") .. " (PATH)")
@@ -1224,15 +1223,22 @@ local function ClearStaleRecord()
     end
     installx.RegDeleteKey(hklm, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", PRODUCT)
     installx.RegDeleteKey(hklm, "Software", PRODUCT)
-    local left = RecordedInstallPath() or ProductValue("ServiceName") or ProductValue("InstallId")
-        or ProductValue(PATH_RECORD) or NonEmpty(installx.RegGetValue(hklm, UNINST_KEY, "UninstallString"))
-    for _, item in ipairs(_order) do
-        left = left or NonEmpty(installx.RegGetValue(hklm, COMPONENTS_KEY, item.key))
-    end
-    if left then
+    if RecordKeysExist() then
         return false, string.format(_strResource.STALE_CLEANUP_FAILED, "HKLM\\" .. PRODUCT_KEY)
     end
     return true
+end
+
+-- FrontAPC's product key, its Components subkey or its uninstall entry is there (or cannot be read,
+-- so may be): whatever value is left in them (ToolsPathAdded alone, a shortcut record) is part of a
+-- record.
+function RecordKeysExist()
+    local hklm = HRootKey.HKEY_LOCAL_MACHINE
+    for _, key in ipairs({PRODUCT_KEY, COMPONENTS_KEY, UNINST_KEY}) do
+        local value, code, which = installx.RegQueryValue(hklm, key, "InstallPath")
+        if value ~= nil or which == "value" or code ~= 2 then return true end
+    end
+    return false
 end
 
 local function NewInstallId()

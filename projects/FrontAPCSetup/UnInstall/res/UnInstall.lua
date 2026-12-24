@@ -11,8 +11,8 @@
 --
 -- PreSetup() undoes projects/FrontAPCSetup/Install/Install.lua, and only for a record that is
 -- complete: the install path, Common.Runtime (every install records it), the install id matching
--- the marker file Install.lua writes into the install path, and the service name whenever the
--- online service is recorded. A record short of any of them, or one that cannot be read, deletes
+-- the marker file Install.lua writes into the install path, and no service name other than
+-- FrontAPC (the only one Install.lua installs). A record short of any of them, or one that cannot be read, deletes
 -- nothing: running setup again repairs it. Then, for the recorded components only: their programs
 -- are stopped (KeelDeck, the modeler, the command-line tools, what runs from Host\), FrontAPC's own
 -- KeelHost service is stopped and removed, their program directories (Host\, Deck\, Modeler\,
@@ -54,6 +54,7 @@ local _strResourceCN = {
     DELETE_FAILED = "无法删除 %s，可能有文件正被使用。请关闭相关程序后重新运行卸载",
     READ_FAILED  = "无法读取 FrontAPC 的安装登记 %s（错误 %s），卸载程序不删除任何东西。请以管理员身份重新运行卸载",
     INCOMPLETE   = "FrontAPC 的安装登记不完整或与安装目录不符（%s），卸载程序不删除任何东西。请重新运行 FrontAPC 安装程序修复后再卸载",
+    OTHER_SERVICE = "FrontAPC 登记的服务名是 %s，本卸载程序只管理名为 FrontAPC 的服务，不删除任何东西。请用安装它的那个版本的卸载程序卸载",
     PATH_NOT_REMOVED = "无法从系统 PATH 中删除 %s。请检查权限后重新运行卸载",
     REGISTRY_NOT_REMOVED = "无法删除注册表 HKLM\\%s。请以管理员身份重新运行卸载",
 }
@@ -68,6 +69,7 @@ local _strResourceEN = {
     DELETE_FAILED = "Could not delete %s; files may be in use. Close the programs and run the uninstaller again",
     READ_FAILED  = "Could not read the FrontAPC installation record %s (error %s); the uninstaller deletes nothing. Run it again as an administrator",
     INCOMPLETE   = "The FrontAPC installation record is incomplete or does not match the install path (%s); the uninstaller deletes nothing. Run FrontAPC setup again to repair it, then uninstall",
+    OTHER_SERVICE = "FrontAPC is recorded with the service name %s, but this uninstaller only manages a service named FrontAPC and deletes nothing. Uninstall with the uninstaller of the version that installed it",
     PATH_NOT_REMOVED = "Could not remove %s from the system PATH. Check the permissions and run the uninstaller again",
     REGISTRY_NOT_REMOVED = "Could not delete HKLM\\%s. Run the uninstaller again as an administrator",
 }
@@ -214,8 +216,8 @@ local _recordError = nil  -- why the record cannot be used, nil when it is compl
 local _components = {}    -- recorded component keys -> true
 
 -- Reads the record and checks that it is complete and describes the install path: the install
--- path, Common.Runtime, the install id matching the marker in the install path, and the service
--- name when the online service (or its Python runtime) is recorded. Sets _recordError otherwise.
+-- path, Common.Runtime, the install id matching the marker in the install path, and no service
+-- name other than FrontAPC. Sets _recordError otherwise.
 local function readRecord()
     _recordPath, _recordError, _components = nil, nil, {}
     local path, code = regQuery(PRODUCT_KEY, "InstallPath")
@@ -254,17 +256,15 @@ local function readRecord()
         return
     end
 
-    local name, nameError = regQuery(PRODUCT_KEY, "ServiceName")
-    if nameError then
-        _recordError = string.format(_strResource.READ_FAILED, "ServiceName", tostring(nameError))
+    -- The service is always FrontAPC (Install.lua refuses /service=). A record naming another one
+    -- comes from an early build that allowed it: removing Host\ would leave that service behind, so
+    -- nothing is deleted. A missing or unreadable name is no problem: it can only be FrontAPC.
+    _serviceName = DEFAULT_SERVICE
+    local name = regQuery(PRODUCT_KEY, "ServiceName")
+    if name ~= nil and name:lower() ~= DEFAULT_SERVICE:lower() then
+        _recordError = string.format(_strResource.OTHER_SERVICE, name)
         return
     end
-    if name == nil and (_components["FrontAPC.Server"] or _components["FrontAPC.Python"]) then
-        -- A service installed under another name (/service=) would be left behind with its files gone.
-        _recordError = string.format(_strResource.INCOMPLETE, "ServiceName")
-        return
-    end
-    _serviceName = name or DEFAULT_SERVICE
     if ServiceIsOurs() and not _components["FrontAPC.Server"] then
         _recordError = string.format(_strResource.INCOMPLETE, "Components\\FrontAPC.Server")
     end
