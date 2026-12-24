@@ -61,6 +61,8 @@ local opcInstalled     -- {x64 = bool, x86 = bool}
 local unsafePaths    -- lowercased paths installx.FilePathSecure refuses
 local stopErrors     -- executable path -> Win32 error
 local hostSeedAttributes
+local fsArchive      -- fs01's archive_uri as frontsensorctrl reports it; nil: the instance does not answer
+local fsSetFails     -- frontsensorctrl project str archive-uri exits 1
 local startedState   -- the state a service is in after "service start": a string, or one per second
 local sleptMs, startedAtMs = 0, 0
 
@@ -168,6 +170,20 @@ installx = {
     -- install path in the script, from the services in registry (a stand-in for its PowerShell).
     ProcessCaptureOutput = function(command)
         table.insert(commands, "capture " .. command)
+        local ctl = '"' .. INSTALL .. '\\Tools\\frontsensorctrl.exe" fs01 '
+        if command:sub(1, #ctl) == ctl then
+            local rest = command:sub(#ctl + 1)
+            assert(rest:find("--host 127.0.0.1:" .. (hostSeedAttributes.vmport or "?"), 1, true), "frontsensorctrl --host: " .. rest)
+            if rest:match("^project download %-%-json ") then
+                if fsArchive == nil then return 3, "error: connect failed\n", false, 0, false end
+                return 0, '{"errcode":0,"errdesc":"","data":{"project":"fs01","archiveUri":"' .. fsArchive .. '","archiveInputs":0}}\n', false, 0, false
+            end
+            local uri = rest:match('^project str archive%-uri "([^"]*)" ')
+            assert(uri, "unexpected frontsensorctrl " .. rest)
+            if fsSetFails or fsArchive == nil then return 1, "error: setProjectString failed\n", false, 0, false end
+            fsArchive = uri
+            return 0, "setProjectString ok\n", false, 0, false
+        end
         local prefix = '"' .. SYSTEM .. '\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '
         assert(command:sub(1, #prefix) == prefix, "unexpected capture " .. command)
         local script = decodeCommand(command:sub(#prefix + 1))
@@ -422,7 +438,7 @@ installx = {
         return true, 0
     end,
     HostVMInfoAttribute = function(path, name)
-        assert(path == HOST .. "\\keelhost.default.xml", path)
+        assert(path == HOST .. "\\keelhost.default.xml" or path == HOST .. "\\keelhost.xml", path)
         return hostSeedAttributes[name]
     end,
     FilePathDelete = function(path)
@@ -493,6 +509,9 @@ local function reset(options)
     for path, short in pairs(options.shortNames or {}) do shortNames[lower(path)] = short end
     environment = {systemdrive = "C:", systemroot = "C:\\Windows", programfiles = "C:\\Program Files"}
     hostSeedAttributes = options.hostSeedAttributes or {projects_dir = "../Data", vmport = "7840"}
+    fsArchive = options.fsArchive == nil and "" or options.fsArchive or nil
+    if options.fsArchive == false then fsArchive = nil end
+    fsSetFails = options.fsSetFails == true
     unzipped, failed, errors, serviceStates, subvms, missing = nil, nil, {}, {}, {}, {}
     failServiceConfig = options.failServiceConfig == true
     unsafePaths, startedState = {}, options.startedState or "running"
@@ -583,6 +602,10 @@ local function runSetup()
             addFile(HOST .. "\\keelhost.default.xml")
             addFile(HOST .. "\\keelhost.d\\020-frontsensor.xml.template")
             subvms[lower(HOST .. "\\keelhost.d\\020-frontsensor.xml.template")] = {"fs01"}
+            addFile(HOST .. "\\keelhost.d\\030-kbase.xml.template")
+            subvms[lower(HOST .. "\\keelhost.d\\030-kbase.xml.template")] = {"kbase01"}
+            addFile(HOST .. "\\kbase_server.json.template")
+            addFile(HOST .. "\\modules\\KeelBase\\kh_keelbase.dll")
         end
     end
     return PostSetup()
@@ -664,6 +687,109 @@ addFile(HOST .. "\\keelhost.d\\030-site.xml")
 subvms[lower(HOST .. "\\keelhost.d\\030-site.xml")] = {"fs01"}
 check(runSetup() == true and not exists(HOST .. "\\keelhost.d\\020-frontsensor.xml"), "fs01 declared by the site: no fragment")
 
+
+----------------------------------------------------------------------------------------------------
+-- FrontAPC's own KeelBase (kbase01): fragment, database ports, fs01 archiving to it
+
+local KB_FRAGMENT = HOST .. "\\keelhost.d\\030-kbase.xml"
+local KB_CONFIG = INSTALL .. "\\Data\\kbase01\\kbase_server.json"
+local KB_URI = "kbase://127.0.0.1:7840/kbase01"
+local FS_CTL_CAPTURE = "capture \"" .. INSTALL .. "\\Tools\\frontsensorctrl.exe\""
+local SET_ARCHIVE = "project str archive-uri \"" .. KB_URI .. "\" --host 127.0.0.1:7840"
+
+install({args = {s = true}})
+check(runSetup() == true, "first install with KeelBase: " .. table.concat(errors, ";"))
+check(exists(KB_FRAGMENT) and exists(KB_CONFIG), "kbase01 fragment and its database port config created")
+check(commandAt("secure " .. INSTALL .. "\\Data\\kbase01 users=false") ~= nil, "kbase01's home private: Users have no access")
+check(commandAt("copy " .. HOST .. "\\kbase_server.json.template -> " .. KB_CONFIG) ~= nil, "ports from FrontAPC's template")
+local setAt, startedAt = commandAt(SET_ARCHIVE), commandAt("service start FrontAPC")
+check(setAt and startedAt and startedAt < setAt and fsArchive == KB_URI,
+      "fs01 pointed at kbase01 with the port written out, after the service started: " .. tostring(fsArchive))
+check(getReg(PRODUCT_KEY, "KeelBaseArchivePending") == nil, "the pending mark cleared once done")
+
+-- The upgrade from the first FrontAPC (no KeelBase yet): kbase01 arrives, fs01 is pointed at it.
+local V1 = {"Common.Runtime", "Common.OpcCore", "FrontAPC.Server", "FrontAPC.Python",
+            "FrontAPC.KeelDeck", "FrontAPC.Modeler", "FrontAPC.Tools"}
+local function upgradeFromV1(options)
+    options = options or {}
+    options.args = options.args or {s = true}
+    options.installed, options.recorded, options.serviceName = V1, V1, "FrontAPC"
+    options.services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}
+    install(options)
+    addFile(HOST .. "\\keelhost.xml")
+    addFile(HOST .. "\\keelhost.d\\020-frontsensor.xml")
+    subvms[lower(HOST .. "\\keelhost.d\\020-frontsensor.xml")] = {"fs01"}
+    addFile(INSTALL .. "\\Data\\fs01\\_config.zssm")
+end
+upgradeFromV1()
+check(runSetup() == true and exists(KB_FRAGMENT) and exists(KB_CONFIG) and fsArchive == KB_URI,
+      "upgrade from v1: kbase01 added and fs01 archives to it: " .. table.concat(errors, ";"))
+check(commandAt("copy " .. HOST .. "\\keelhost.d\\020-frontsensor.xml.template") == nil, "the site's fs01 fragment kept")
+-- An archive the site set up stays as it is.
+upgradeFromV1({fsArchive = "tsdb://hist@10.0.0.5/plant"})
+check(runSetup() == true and fsArchive == "tsdb://hist@10.0.0.5/plant" and commandAt("project str") == nil
+      and getReg(PRODUCT_KEY, "KeelBaseArchivePending") == nil, "the site's archive_uri kept, mark cleared")
+-- The next upgrade: kbase01 is the site's now; nothing about fs01's archive is touched.
+upgradeFromV1()
+addFile(KB_FRAGMENT)
+subvms[lower(KB_FRAGMENT)] = {"kbase01"}
+addFile(KB_CONFIG)
+check(runSetup() == true and commandAt(FS_CTL_CAPTURE) == nil and commandAt("kbase_server.json.template") == nil
+      and commandAt("copy " .. HOST .. "\\keelhost.d\\030-kbase.xml.template") == nil,
+      "later upgrade: kbase01's fragment and config kept, fs01 not queried")
+-- kbase01's home with a config of the site's: kept.
+upgradeFromV1()
+addFile(KB_CONFIG)
+check(runSetup() == true and exists(KB_FRAGMENT) and commandAt("kbase_server.json.template") == nil, "existing kbase_server.json kept")
+-- The site declares kbase01 elsewhere: no fragment, no default for fs01.
+upgradeFromV1()
+addFile(HOST .. "\\keelhost.d\\040-site.xml")
+subvms[lower(HOST .. "\\keelhost.d\\040-site.xml")] = {"kbase01"}
+check(runSetup() == true and not exists(KB_FRAGMENT) and commandAt("project str") == nil, "kbase01 declared by the site: left alone")
+-- A partial clash is refused before anything is registered or started.
+upgradeFromV1()
+subvms[lower(HOST .. "\\keelhost.d\\030-kbase.xml.template")] = {"kbase01", "fs01"}
+local saved = runSetup
+runSetup = function()
+    commands = {}
+    StartSetup()
+    for _, res in ipairs(unzipped or {}) do addFile(INSTALL .. "\\" .. MARKERS[ITEM_OF_RES[res]]) end
+    addFile(HOST .. "\\keelhost.d\\030-kbase.xml.template")
+    addFile(HOST .. "\\kbase_server.json.template")
+    return PostSetup()
+end
+check(runSetup() == false and errors[#errors]:find("KeelBase", 1, true) and commandAt("service start") == nil,
+      "kbase01 template clashing in part: setup fails before the service starts: " .. tostring(errors[#errors]))
+runSetup = saved
+-- A moved projects_dir: the site looks after its instances' homes.
+install({args = {s = true}, hostSeedAttributes = {projects_dir = "D:/Plant", vmport = "7840"}})
+check(runSetup() == true and exists(KB_FRAGMENT) and not exists(KB_CONFIG), "projects_dir moved: no port config")
+-- Another control port: the address names it.
+install({args = {s = true}, hostSeedAttributes = {projects_dir = "../Data", vmport = "7850"}})
+check(runSetup() == true and fsArchive == "kbase://127.0.0.1:7850/kbase01", "control port of keelhost.xml used: " .. tostring(fsArchive))
+
+-- Setting it fails: setup fails and says so, the mark stays, running setup again finishes it.
+install({args = {s = true}, fsSetFails = true})
+check(runSetup() == false and errors[#errors]:find(KB_URI, 1, true) and errors[#errors]:find("frontsensorctrl.exe", 1, true),
+      "archive default that fails is reported: " .. tostring(errors[#errors]))
+check(getReg(PRODUCT_KEY, "KeelBaseArchivePending") == "1" and getReg(UNINSTALL_KEY, "UninstallString") ~= nil,
+      "the mark stays and the installation is registered")
+fsSetFails = false
+check(runSetup() == true and fsArchive == KB_URI and getReg(PRODUCT_KEY, "KeelBaseArchivePending") == nil,
+      "running setup again sets it")
+-- The instance does not answer: retried for a while, then reported.
+install({args = {s = true}, fsArchive = false})
+sleptMs = 0
+check(runSetup() == false and errors[#errors]:find("fs01", 1, true) and sleptMs >= 10000,
+      "fs01 not answering: retried, then reported (" .. sleptMs .. " ms)")
+-- Without the tools there is no frontsensorctrl: the mark waits for a run that brings them.
+install({args = {s = true, components = "FrontAPC.Server,FrontAPC.Python"}})
+check(runSetup() == true and commandAt(FS_CTL_CAPTURE) == nil and getReg(PRODUCT_KEY, "KeelBaseArchivePending") == "1",
+      "no Tools: fs01 left as it is, mark kept")
+-- The protected KeelBase worker left running from Host\ is stopped, or fails setup.
+install({args = {s = true}, installed = V1, recorded = V1, serviceName = "FrontAPC",
+         stopErrors = {[HOST .. "\\modules\\KeelBase\\guarded\\release\\keelbaseguard.exe"] = 5}})
+check(runSetup() == false and failed:find("keelbaseguard.exe", 1, true) and unzipped == nil, "KeelBase guard worker that stays: no extraction")
 
 ----------------------------------------------------------------------------------------------------
 -- Which directory is FrontAPC's (review round 1, P1: shared directories)
@@ -835,6 +961,16 @@ uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"running", H
 check(QueryByKey("UninstallError"):find("FrontAPC", 1, true) and exists(HOST .. "\\KeelHost.exe")
       and getReg(PRODUCT_KEY, "InstallPath") == INSTALL and getReg(UNINSTALL_KEY, "UninstallString") ~= nil,
       "stuck service: nothing deleted, registration kept")
+-- The protected KeelBase worker is stopped with the rest of Host\, and kbase01's data stays.
+uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}},
+           before = function() addFile(INSTALL .. "\\Data\\kbase01\\kbase_server.json") end})
+check(commandAt("stop " .. HOST .. "\\modules\\KeelBase\\guarded\\release\\keelbaseguard.exe") ~= nil
+      and not exists(HOST) and exists(INSTALL .. "\\Data\\kbase01\\kbase_server.json"),
+      "uninstall stops the KeelBase guard worker, removes Host\\, keeps kbase01's data")
+uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}},
+           stopErrors = {[HOST .. "\\modules\\KeelBase\\guarded\\release\\KeelHost.exe"] = 5}})
+check(QueryByKey("UninstallError"):find("guarded", 1, true) and getReg(PRODUCT_KEY, "InstallPath") == INSTALL,
+      "a guard worker that stays: reported, registration kept")
 check(commandAt("service remove") == nil, "a running service is not removed")
 -- A leftover process in Host\ that cannot be stopped: the service stays registered, nothing deleted.
 uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"stopped", HOST .. "\\KeelHost.exe"}},

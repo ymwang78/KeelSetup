@@ -212,7 +212,11 @@ local CLIENT_PROGRAMS = {
     {"FrontAPC.KeelDeck", "Deck\\KeelDeck.exe"}, {"FrontAPC.Modeler", "Modeler\\FrontSensor.exe"},
     {"FrontAPC.Tools", "Tools\\frontsensorctrl.exe"}, {"FrontAPC.Tools", "Tools\\frontsensor_paracmp.exe"},
 }
-local HOST_PROGRAMS = {"KeelHost.exe", "HostVM.exe", "modules\\FrontSensor\\frontsensor_scripthost.exe"}
+-- The protected KeelBase worker runs from modules\KeelBase\guarded\release\ (its launcher and a
+-- KeelHost copy of its own).
+local HOST_PROGRAMS = {"KeelHost.exe", "HostVM.exe", "modules\\FrontSensor\\frontsensor_scripthost.exe",
+                       "modules\\KeelBase\\guarded\\release\\keelbaseguard.exe",
+                       "modules\\KeelBase\\guarded\\release\\KeelHost.exe"}
 
 local _recordPath = nil   -- the recorded install path, nil without a record
 local _recordError = nil  -- why the record cannot be used, nil when it is complete

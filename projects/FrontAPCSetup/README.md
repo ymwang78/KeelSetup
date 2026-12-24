@@ -3,16 +3,21 @@
 FrontAPC 的 Windows 安装程序（InstallXpress 框架：DuiLib 界面 + Lua 脚本 + 内嵌 7z 组件包），
 产物是单个 `FrontAPCSetup_<版本>.exe`。结构照 `projects/KeelBaseSetup` 抄，组件、名字、端口换成 FrontAPC 的。
 
-FrontAPC 是 FrontSensor 软测量产品，装三样东西：
+FrontAPC 是 FrontSensor 软测量产品，装这几样东西：
 
 - **在线引擎**：FrontSensor 作为 KeelHost 的模块运行。KeelHost 是 LocalSystem 的 Windows 服务，
   `kh_frontsensor.dll` 由它的工作进程加载，实例脚本由 `frontsensor_scripthost.exe` 跑（Python 3.13 标准库）。
-- **KeelDeck 客户端**：只带 SoftSensorPlugin（FrontSensor 插件），经 KeelHost 控制面管理实例。
+- **自带的数据系统**：KeelBase 时序库作为同一个 KeelHost 的模块运行（实例 kbase01，数据在 `Data\kbase01\`），
+  fs01 的归档数据库默认指向它（`kbase://127.0.0.1:7840/kbase01`）。
+- **KeelDeck 客户端**：只带 SoftSensorPlugin（FrontSensor 插件）和 KeelBasePlugin（KeelBase 插件），经 KeelHost
+  控制面管理实例。
 - **离线建模工具**：`FrontSensor.exe`（Qt6 + Qwt）。
 
 FrontAPC 用**自己的一份 KeelHost**：自己的 `KeelHost.exe` / `zce.dll`、自己的服务（默认 `FrontAPC`）、
 自己的端口。它与 TaijiMPC6（`TaijiHost6`/`HostVM`）、KeelBaseSetup（`KeelBase`）等其他产品安装的 KeelHost
-完全分开，安装、升级、卸载互不影响。这份 KeelHost 只带 FrontSensor 模块，不带 TaijiMPC、KeelBase、KeelSim 等。
+完全分开，安装、升级、卸载互不影响。这份 KeelHost 只带 FrontSensor 和 KeelBase 两个模块，不带 TaijiMPC、KeelSim 等。
+FrontAPC 的 KeelBase 与 KeelBaseSetup 装的官方 KeelBase 互不相干：服务、端口、数据目录、注册表、授权文件都分开
+（见“FrontAPC 自带的 KeelBase”）。
 
 ## OEM 发布
 
@@ -50,11 +55,17 @@ FrontAPC 以独立 OEM 厂家的产品发布，不挂在 KeelCon 名下。安装
   Host\                          KeelHost.exe、zce.dll 及其依赖（OpenSSL 3.6、libpq 等）
     keelhost.default.xml         配置种子（dist/keelhost.xml），首次安装复制成 keelhost.xml
     keelhost.d\020-frontsensor.xml  实例 fs01（首次安装从 .template 生成）
+    keelhost.d\030-kbase.xml     实例 kbase01（同上）
+    kbase_server.json.template   kbase01 数据库端口的种子
     modules\FrontSensor\         kh_frontsensor.dll、module.xml、frontsensor_scripthost.exe、python313.dll
+    modules\KeelBase\            受保护的 KeelBase：激活模块 kh_keelbase.dll、module.xml、kbase_client.dll、
+                                 guarded\release\（keelbaseguard.exe、加密的引擎及其依赖）
     modules\WinPy313\python\     脚本宿主用的 Python 3.13 标准库（Lib\、DLLs\，不带 site-packages）
     log\
-  Data\                          KeelHost 的 projects_dir：fs01\（_config.zssm 等）、subvm.db
-  Deck\                          KeelDeck.exe、keeldeck_core.dll、Qt 运行时、plugins\SoftSensorPlugin.dll、branding.ini
+  Data\                          KeelHost 的 projects_dir：fs01\（_config.zssm 等）、kbase01\（kbase_server.json、
+                                 license\、data\）、subvm.db
+  Deck\                          KeelDeck.exe、keeldeck_core.dll、kbase_client.dll、Qt 运行时、
+                                 plugins\SoftSensorPlugin.dll 和 KeelBasePlugin.dll、branding.ini
   Modeler\                       FrontSensor.exe、Qt 运行时（windeployqt）、libQWT.dll、translations\
   Tools\                         frontsensorctrl.exe、frontsensor_paracmp.exe 及 zce 运行库
   Redist\                        vc_redist.x64.exe、opc\GBDA_Install_Prereq_x64/x86.msi
@@ -66,10 +77,14 @@ FrontAPC 以独立 OEM 厂家的产品发布，不挂在 KeelCon 名下。安装
 | 7840/TCP | KeelHost 控制面（zmis，KeelDeck 连这里；`branding.ini` 的 `DefaultLinkPort`） |
 | 7840/UDP | KeelHost 日志收集 |
 | 7841/TCP | KeelHost 事件（storm） |
-| 7842–7849/TCP | 预留给现场需要固定端口的实例 |
+| 7842/TCP | kbase01 的 REST（`Data\kbase01\kbase_server.json` 的 `rest_port`） |
+| 7843/TCP | kbase01 的数据端口（`data_port`） |
+| 7844–7849/TCP | 预留给现场需要固定端口的实例 |
 
 避开了 TaijiMPC6 的 22500/22501、KeelBaseSetup 的 7820–7829、KeelDeck/KeelCon 默认的 7830/7831，以及
-Clash 默认代理端口 7890/7891。fs01 的实例 RPC 端口由 KeelHost 分配（片段里 `vmport="0"`）。
+Clash 默认代理端口 7890/7891。fs01、kbase01 的实例 RPC 端口由 KeelHost 分配（片段里 `vmport="0"`）。
+kbase01 的 OPC UA（默认 4840）、OPC DA、OPC HDA 都关着，`opcda_register_on_start` 也关着：官方 KeelBase 用的是
+同一个 OPC DA ProgID，两份都开会抢注册。
 命令行工具连这份 KeelHost 要带 `--host 127.0.0.1:7840`（frontsensorctrl 默认连 22500）。
 
 ## 组件
@@ -78,9 +93,9 @@ Clash 默认代理端口 7890/7891。fs01 的实例 RPC 端口由 KeelHost 分�
 |---|---|---|---|
 | Common.Runtime（必装） | 150 | Common.7z | `Redist\vc_redist.x64.exe`、`Uninstall\UnInstall.exe` |
 | Common.OpcCore | 151 | OpcCore.7z | `Redist\opc\` 两个 Graybox OPC 核心组件安装包（`opc.da://` 数据源要用） |
-| FrontAPC.Server | 160 | FrontAPCServer.7z | `Host\`：KeelHost、配置种子、FrontSensor 模块、实例片段模板 |
+| FrontAPC.Server | 160 | FrontAPCServer.7z | `Host\`：KeelHost、配置种子、FrontSensor 和 KeelBase 模块、实例片段与端口模板 |
 | FrontAPC.Python | 161 | FrontAPCPython.7z | `Host\modules\WinPy313\python\`（依赖 Server） |
-| FrontAPC.KeelDeck | 162 | KeelDeck.7z | `Deck\`：KeelDeck 客户端，只带 SoftSensorPlugin |
+| FrontAPC.KeelDeck | 162 | KeelDeck.7z | `Deck\`：KeelDeck 客户端，只带 SoftSensorPlugin 和 KeelBasePlugin |
 | FrontAPC.Modeler | 163 | Modeler.7z | `Modeler\`：离线建模工具 |
 | FrontAPC.Tools | 164 | FrontAPCTools.7z | `Tools\`：frontsensorctrl、frontsensor_paracmp |
 
@@ -175,7 +190,7 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
    任何一步失败都会报错退出，这时还没有解压，文件都没动；关掉相关程序或停掉服务后重新运行即可。
 2. 实例片段是 `keelhost.d\020-frontsensor.xml`（`vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm"`）。
    `vmpath` 必须有，现在的 KeelHost 不接受缺 `vmpath` 的 `subvm_info`。片段已存在，或者现场在主配置或别的
-   片段里已经声明了 fs01，就不生成。没有数据库默认端口这一步（KeelBase 的 `kbase_server.json`）。
+   片段里已经声明了 fs01，就不生成。KeelBase 的实例 kbase01 同样处理，见下一节。
 3. 解压完先写版本和卸载项（读回核对，写不进去就失败，服务不启动），再装运行库：
    - VC++ 运行库：注册表里的版本低于随包版本才装，装完重读注册表，版本还不够就报失败。
    - OPC 核心组件：64 位、32 位两半分别检查，缺哪半装哪半，装完重新检查 COM 注册和文件，仍不可用就报失败。
@@ -193,6 +208,38 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
 
 失败与修复：上面任何一步失败，安装程序都如实报错，静默安装的退出码非 0。安装程序不会把文件回滚到旧版本，
 修复方法是排除原因后重新运行同一个安装包（同一目录），它按升级流程重装并启动服务。
+
+## FrontAPC 自带的 KeelBase
+
+KeelBase 装进 FrontAPC 自己的 KeelHost（服务 `FrontAPC`），不另开服务：
+
+- **实例**：`keelhost.d\030-kbase.xml`（`vmtype="KeelBase" vmname="kbase01" vmpath="kbase" vmport="0"`），实例目录
+  `Data\kbase01\`。片段已存在、或现场在别处声明了 kbase01 就不生成；030 片段与现场声明部分重合（例如只有
+  kbase01 却不是 KeelBase）时在启动服务前失败，什么都不覆盖。
+- **端口种子**：首次生成片段、且 `Data\kbase01\` 里还没有 `kbase_server.json`（或旧的 `config.json`）时，把
+  `Host\kbase_server.json.template` 复制过去：REST 7842、数据 7843，OPC 全关。`keelhost.xml` 的 `projects_dir`
+  不是默认的 `../Data` 时不写种子（实例不在 `Data\` 下），只记日志；现场已有的配置一律不动。
+- **fs01 默认归档到 kbase01**：本次生成了 030 片段（首次安装，或从 #38 那一版升级上来）时，在注册表记一个待办
+  `KeelBaseArchivePending=1`。服务起来后，如果 fs01 的归档地址还是空的，用 `Tools\frontsensorctrl.exe` 设成
+  `kbase://127.0.0.1:<控制端口>/kbase01`（端口取 `keelhost.xml` 的 `vmport`，默认 7840，要写全，不写端口
+  `kbase://` 会连 22500），再读回核对，成功后清掉待办。现场已经设了归档地址就不改。设不上时安装报失败，待办保留，
+  重跑安装包会再试；没装 Tools 时只记日志、待办保留。之后的升级不再碰归档地址。FrontSensor 从
+  `Host\modules\KeelBase\kbase_client.dll` 加载 kbase 客户端，令牌走控制面，配置里没有凭据。
+- **受保护引擎**：正式包里的 KeelBase 是 KeelBase Guard 加密的引擎，`module.xml` 用
+  `<worker_launcher windows="guarded/release/keelbaseguard.exe"/>` 由守护程序起工作进程，做法和检查都照搬
+  KeelBaseSetup（`build_KeelBaseSetup.protect_keelbase`）。安装和卸载停进程时也结束 `guarded\release\` 里的
+  `keelbaseguard.exe` 和那份 `KeelHost.exe`，关不掉就不解压 / 不删除。
+- **授权**：kbase01 没有授权时是只读（`activation_required`）。用户在 KeelDeck 里添加 KBase 工程、打开工程页的
+  “设置 → 授权”才看得到授权入口，没有 KBase 工程时界面上没有任何 KeelCon 登录或授权入口（KeelBasePlugin 本来
+  就是这样，未改 KeelBase 源码）。FrontAPC 的 `keeldeck_core.dll` 关掉了 KeelCon 登录，所以“登录 KeelCon / 在线
+  激活”会报“KeelCon sign-in is disabled in this build.”，只能离线激活：“导出请求”→ 到 keelcon.com 上传换取授权 →
+  “导入授权”。授权文件在 `Data\kbase01\license\`，与官方 KeelBase 的 `C:\KeelCon\KeelBase\Data\kbase01\license\`
+  互不相干，安装包不带也不复制任何授权文件。
+- **卸载**：`Data\kbase01\`（数据和授权）与 `Data\` 下其他内容一样保留。
+- **与官方 KeelBase 的隔离**：服务（`FrontAPC` 对 `KeelBase`）、端口（7840–7843 对 7820–7829）、数据目录
+  （`C:\FrontAPC\Data\kbase01` 对 `C:\KeelCon\KeelBase\Data\kbase01`）、注册表（`Software\FrontAPC` 对
+  `Software\TaijiControl\KeelBase`）、PATH（只有 `<安装目录>\Tools`）都分开；不装证书，不写密钥。唯一共用的是
+  KeelBasePlugin 的用户设置 `HKCU\Software\KeelCon\KeelBasePlugin`（组织名写死在插件里，见“已知限制”）。
 
 ## 命令行
 
@@ -255,16 +302,29 @@ KeelDeck 的用户设置（`HKCU\Software\FrontAPC\FrontAPC`，有子键）保�
 | FrontSensor 模块 | `modules/FrontSensor/backend/libsoftsensor_module.vcxproj`、`frontsensor_scripthost` | `--module-dir`：`kh_frontsensor.dll`、`module.xml`、`frontsensor_scripthost.exe` |
 | 命令行工具 | `backend/cli`、`backend/tools` 的 vcxproj | `--fs-bin`：`frontsensorctrl.exe`、`frontsensor_paracmp.exe` |
 | Python 标准库 | python.org 的 Python 3.13 x64 | `--python-dir`（运行本脚本的 Python） |
-| KeelDeck 部署目录 | `apps/KeelDeck`：`keeldeck_core` **加 `/p:KeelDeckEnableKeelConSignIn=false`**；`SoftSensorPlugin` 由 `modules/FrontSensor/plugin` 编；再用 `tools/package_windows.ps1 -Branding <本目录>/dist/branding-frontapc.ini` 装配 | `--deck-dir` |
+| KeelBase 模块 | `hosts/KeelHost/KeelHost.sln` 编出的 `modules/KeelBase`（`kh_keelbase.dll`、`module.xml`、`kbase_client.dll`） | `--keelbase-module-dir`（`<host-dir>/modules/KeelBase`） |
+| KeelBase 根密钥（正式包） | Owner 提供的授权根密钥（P-256 SEC1 DER），只读，不进仓库、不进包 | `--guard-root-der` 或环境变量 `KEELBASE_BUILD_ROOT_DER` |
+| Guard 工具的输入（正式包） | `libsrc/liblock` 的 `guardpack_commands.lib`、`klock.lib`；vcpkg `x64-windows-static-md`；Node.js | `--guard-lock-build`、`--guard-vcpkg-root`（`VCPKG_ROOT`）、`--guard-host-lib-dir`、`--guard-verify-dir` |
+| KeelDeck 部署目录 | `apps/KeelDeck`：`keeldeck_core` **加 `/p:KeelDeckEnableKeelConSignIn=false`**；`SoftSensorPlugin` 由 `modules/FrontSensor/plugin` 编，`KeelBasePlugin` 由 `modules/KeelBase/plugin` 编；再用 `tools/package_windows.ps1 -Branding <本目录>/dist/branding-frontapc.ini` 装配（它会把 `kbase_client.dll` 一起拷进来） | `--deck-dir` |
 | 离线建模工具 | `cmake -S modules/FrontSensor/modeler`（Ninja，Release，链 KeelDeck 的 libQWT） | `--modeler-exe`（必填）、`--modeler-ts` |
 | Modeler 的 Qt | Qt 6.10.3 msvc2022_64 | `--qt-dir`（默认 `C:\Qt\6.10.3\msvc2022_64`） |
 | OPC 核心组件 | `apps/KeelDeck/bin/x64/Common/opc` | `--opc-dir` |
 | VC++ 运行库 | Visual Studio 自带的 `vc_redist.x64.exe` | `--vc-redist` |
 
 ```
-python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <...> --deck-dir <...> ^
-    --modeler-exe <...>\FrontSensor.exe --modeler-ts <...>\FrontSensor_zh_CN.ts --platform-toolset v145
+python build_FrontAPCSetup.py --version 1.26.12.25 --module-dir <...> --fs-bin <...> --deck-dir <...> ^
+    --modeler-exe <...>\FrontSensor.exe --modeler-ts <...>\FrontSensor_zh_CN.ts --platform-toolset v145 ^
+    --guard-root-der <根密钥> --guard-lock-build <...> --guard-vcpkg-root <...>
 ```
+
+正式包必须带受保护引擎：不给根密钥（参数或 `KEELBASE_BUILD_ROOT_DER`）时脚本拒绝出包。本地测试可以改用
+`--development-no-guard`，装普通引擎，产物名带 `-dev`（`FrontAPCSetup_<版本>-dev.exe`），清单里
+`keelbase_engine` 是 `development`。根密钥只由 KeelBase 的 `pack-online.cjs` 读取（它核对固定的在线根指纹），
+脚本不复制、不打印它，暂存目录和包里都不会有它。
+
+liblock 现在把 Guard 要的代码分在 `guardpack_commands.lib`、`guardpack_config.lib`、`guardpack_producer.lib` 三个库里，
+KeelBaseGuard.vcxproj 只链第一个。本地出包时先用 `lib /OUT:<目录>\guardpack_commands.lib` 把三个合成一个、和
+`klock.lib` 放在同一目录，再用 `--guard-lock-build` 指过去（KeelBaseSetup 也一样，没改源码）。
 
 脚本依次做这些事：
 
@@ -277,13 +337,16 @@ python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <
    - OpenSSL 成对、同版本、不低于 3.5.6；
    - 所有 EXE/DLL 的导入都能解析；
    - `module.xml`；
-   - `Host\modules\` 里只有 FrontSensor 和 WinPy313；
-   - `KeelHost.exe module check` 要输出 `ok FrontSensor` 和 `ok instance fs01 (FrontSensor)`；
-   - KeelDeck 只带 SoftSensorPlugin，`keeldeck_core.dll` 已关掉 KeelCon 登录。
+   - `Host\modules\` 里只有 FrontSensor、KeelBase 和 WinPy313；
+   - `KeelHost.exe module check` 要输出 FrontSensor、KeelBase 两个模块和 fs01、kbase01 两个实例都 `ok`；
+     正式包还要 `module info KeelBase` 报出 `worker_launcher: guarded/release/keelbaseguard.exe`，并且空授权目录下
+     `keelbaseguard.exe check` 以 3 退出、不创建工作进程；受保护目录里的程序只按自己目录、随带的 CRT 和系统 DLL 查导入；
+   - KeelDeck 只带 SoftSensorPlugin 和 KeelBasePlugin（及 `kbase_client.dll`），`keeldeck_core.dll` 已关掉 KeelCon 登录。
 4. 打 7z 包并核对包内成员。编 Install.exe，在它的临时副本上做三项核对：版本号、调试记录、**全部 7 个**内嵌包
    与本次打出的包逐个比 SHA-256。核对都通过后，再把安装包放到 `bin\x64\Release\`。
 5. 在安装包旁边写 `FrontAPCSetup_<版本>.manifest.json`，内容包括：
-   - 本次用到的各输入的路径、文件版本、SHA-256；
+   - 本次用到的各输入的路径、文件版本、SHA-256，以及 KeelBase 引擎是受保护的还是开发版（`keelbase_engine`）；
+     根密钥不记录；
    - 7 个包和安装包的 SHA-256；
    - 打包仓的提交号，以及整个仓库（不只本工程，安装程序也编 `libsrc\`）有没有未提交的改动，有就列出文件。发布用的
      安装包必须从干净工作树构建，`setup_tree_modified` 为 `false`；
@@ -292,7 +355,7 @@ python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <
    这份清单不随包发布。
 
 导入检查是静态的，查的是导入表在打包机上能否解析。打包机上有的 System32、Python、Qt、VC 运行库，在目标机器上
-未必一样，动态加载的依赖（比如 `kbase://` 要的 `kbase_client.dll`）也查不到。这些还要靠在干净机器上实装验收。
+未必一样，动态加载的依赖也查不到（`kbase://` 要的 `kbase_client.dll` 是显式放进 `Host\modules\KeelBase\` 的）。这些还要靠在干净机器上实装验收。
 7z 包、暂存目录、安装包和清单都不入库。
 
 ## 测试
@@ -301,7 +364,7 @@ python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <
 lua tests/test_frontapc_setup.lua
 ```
 
-用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 324 个用例。覆盖的内容：
+用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 347 个用例。覆盖的内容：
 
 - 默认选择与组件依赖；
 - 目录归属：
@@ -341,6 +404,11 @@ lua tests/test_frontapc_setup.lua
 - PATH 只登记本安装程序新加的那一项；
 - 路径写法：短文件名、`..`、`.`、结尾点或空格、`\\`、UNC 都拒绝；
 - 服务归属检查、fs01 片段、服务显示名和描述、注册表只写 `Software\FrontAPC`、快捷方式及其记录；
+- 自带的 KeelBase：首次安装和从 #38 升级都生成 kbase01 片段和端口种子、把 fs01 的归档设成 kbase01；现场已有归档地址、
+  已有 `kbase_server.json`、已声明 kbase01 时不动；片段部分冲突在启动服务前失败；`projects_dir` 改过时不写种子；
+  控制端口改成 7850 时归档地址跟着用 7850；设归档失败如实报错、待办保留、重跑成功；fs01 一时不应答会重试；
+  没装 Tools 时待办保留；之后的升级不再查询；守护进程关不掉时不解压；卸载结束守护进程、保留 `Data\kbase01\`，
+  守护进程关不掉时报错、登记保留；
 - 卸载：
   - 只删登记过的组件的目录，只结束登记过的组件的程序；
   - 没有登记、登记读不出、缺 `Common.Runtime`、登记了别的服务名、标识不符时什么都不删、什么都不结束；
@@ -356,7 +424,10 @@ lua tests/test_frontapc_setup.lua
 - `Host\` 和 `Tools\` 里的 `libpq.dll`、`libintl-9.dll`、`libiconv-2.dll`（zce.dll 依赖）带着杭州泰极豫才软件有限公司的
   Authenticode 签名，文件属性的“数字签名”页能看到。KeelHost.exe、zce.dll、KeelDeck.exe 等其余二进制不签名；
   KeelDeck.exe 的版本资源是 KeelDeck，FrontSensor.exe 的是 ZJU / FRONT-Sensor。
-- FrontSensor 插件的“归档数据库”可以选 KeelBase（`kbase://`），但 `kbase_client.dll` 没随包，FrontAPC 不带 KeelBase。
+- KeelBasePlugin 的 QSettings 组织名写死为 `KeelCon`，用户设置在 `HKCU\Software\KeelCon\KeelBasePlugin`，与官方 KeelDeck
+  共用；插件内嵌的翻译里还有 KeelCon 字样（“登录 KeelCon”等）。这两处都要改 KeelBase 插件的二进制，安装包没动。
+- 关掉 KeelCon 登录的 `keeldeck_core.dll` 下，KeelBasePlugin 的“登录 KeelCon / 在线激活”用不了，只能离线激活。
+- kbase01 的 OPC DA 要是现场打开，会与官方 KeelBase 抢同一个 ProgID；默认关着。
 - Python 只有标准库：脚本沙箱只允许标准库模块，所以不带 TaijiMPC6 那份 WinPy313 的第三方包。
 - 不签名，也不接 KeelLock，与 TaijiMPC6 相同。FrontSensor 没有授权检查。
 - 建模器主线上的 `FrontSensor_zh_CN.ts` 还没有译文，界面是英文。

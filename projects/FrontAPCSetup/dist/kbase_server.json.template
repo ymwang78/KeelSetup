@@ -1,0 +1,8 @@
+{
+  "rest_port": 7842,
+  "data_port": 7843,
+  "opcua_enabled": false,
+  "opcda_enabled": false,
+  "opchda_enabled": false,
+  "opcda_register_on_start": false
+}

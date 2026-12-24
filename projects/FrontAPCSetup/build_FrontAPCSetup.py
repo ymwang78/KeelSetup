@@ -1,27 +1,40 @@
 #!/usr/bin/env python3
 """Build the FrontAPC Windows installer, FrontAPCSetup_<version>.exe.
 
-FrontAPC is the FrontSensor soft-sensor product: its own KeelHost service with the FrontSensor module,
-KeelDeck with SoftSensorPlugin only, and the offline modeler FrontSensor.exe. The layout and the
-checks follow projects/KeelBaseSetup/build_KeelBaseSetup.py (see README.md for the inputs).
+FrontAPC is the FrontSensor soft-sensor product: its own KeelHost service with the FrontSensor module
+and FrontAPC's own KeelBase historian (the KeelBase module, instance kbase01), KeelDeck with
+SoftSensorPlugin and KeelBasePlugin only, and the offline modeler FrontSensor.exe. The layout and the
+checks follow projects/KeelBaseSetup/build_KeelBaseSetup.py, whose protected KeelBase packaging this
+script reuses (see README.md for the inputs).
 
 Run with Python 3.13 on the build machine, after these have been built (x64 Release):
   - KeelHost (hosts/KeelHost/KeelHost.sln) and the FrontSensor module, kh_frontsensor.dll and
     frontsensor_scripthost.exe (modules/FrontSensor/backend/libsoftsensor_module.vcxproj), plus
     frontsensorctrl.exe and frontsensor_paracmp.exe;
-  - the KeelDeck client with SoftSensorPlugin, keeldeck_core.dll built without the KeelCon sign-in
+  - the KeelBase module (kh_keelbase.dll, module.xml, kbase_client.dll; KeelHost.sln builds it into
+    <host-dir>/modules/KeelBase);
+  - the KeelDeck client with SoftSensorPlugin and KeelBasePlugin, keeldeck_core.dll built without the KeelCon sign-in
     (/p:KeelDeckEnableKeelConSignIn=false), deployed by apps/KeelDeck/tools/package_windows.ps1
     with dist/branding-frontapc.ini;
   - the offline modeler FrontSensor.exe (cmake -S modules/FrontSensor/modeler).
 
-    python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --deck-dir <...> --modeler-exe <...>
+    python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --deck-dir <...> --modeler-exe <...> \
+        --guard-root-der <the authorized KeelBase root key>   (or KEELBASE_BUILD_ROOT_DER; a release)
+        --development-no-guard                                (a local test build, FrontAPCSetup_<v>-dev.exe)
+
+The release carries the protected KeelBase engine: the plain kh_keelbase.dll is encrypted into
+Host/modules/KeelBase/guarded/release/ by the KeelBase Guard tools, with the same steps and checks as
+KeelBaseSetup (protect_keelbase() there). The root key is only read, by the KeelBase packer; it is
+never copied, logged or packed.
 
 Steps:
   1. MSBuild the uninstaller (UnInstall.exe goes into the required Common.7z).
   2. Stage every component archive under bin/stage/<archive>/, with the paths it gets under the
      install path (see collect_components()); the modeler is deployed there with windeployqt.
   3. Check the staged binaries and their imports, verify module.xml, check that the server carries
-     the FrontSensor module only, and use `KeelHost.exe module check` to load it and resolve fs01.
+     the FrontSensor and KeelBase modules only, and use `KeelHost.exe module check` to load them and
+     resolve fs01 and kbase01; a protected build also checks that the guarded worker refuses to start
+     without a license.
   4. Pack each component into Install/res/<archive>.7z and check the archive's members.
   5. Write the version (and the bundled vc_redist's) into Install.lua and the .rc files, MSBuild the
      installer, put the sources back, verify a unique temporary copy, and move it to
@@ -64,12 +77,19 @@ INSTALL_RC = INSTALL_DIR / "Install.rc"
 UNINSTALL_RC = UNINSTALL_DIR / "UnInstall.rc"
 RESOURCE_H = INSTALL_DIR / "resource.h"
 FRAGMENT_TEMPLATE = SETUP_ROOT / "dist" / "020-frontsensor.xml.template"
+KB_FRAGMENT_TEMPLATE = SETUP_ROOT / "dist" / "030-kbase.xml.template"
+KB_PORTS_TEMPLATE = SETUP_ROOT / "dist" / "kbase_server.json.template"
+KEELBASE_BUILD = SETUP_ROOT.parent / "KeelBaseSetup" / "build_KeelBaseSetup.py"
 HOST_CONFIG_SEED = SETUP_ROOT / "dist" / "keelhost.xml"
 DECK_BRANDING = SETUP_ROOT / "dist" / "branding-frontapc.ini"
-# The one KeelDeck plugin FrontAPC ships and loads (branding-frontapc.ini [Plugins] Enabled).
-DECK_PLUGINS = ("SoftSensorPlugin.dll",)
+# The KeelDeck plugins FrontAPC ships and loads (branding-frontapc.ini [Plugins] Enabled).
+DECK_PLUGINS = ("SoftSensorPlugin.dll", "KeelBasePlugin.dll")
 MODULE_NAME = "FrontSensor"
 INSTANCE_NAME = "fs01"
+KB_MODULE_NAME = "KeelBase"
+KB_INSTANCE_NAME = "kbase01"
+# The protected KeelBase worker's directory (build_KeelBaseSetup.GUARD_PREFIX).
+GUARD_PREFIX = "Host/modules/KeelBase/guarded/release/"
 
 SEVEN_ZIP_ARGS = ["-t7z", "-mx=5", "-m0=LZMA2", "-md=16m", "-mfb=32", "-ms=64m", "-mmt=on"]
 
@@ -466,8 +486,10 @@ DECK_SUBDIRS = {"plugins", "platforms", "styles", "imageformats", "iconengines",
 
 
 def collect_deck_files(deck_dir):
-    """Stage the KeelDeck deployment prepared by tools/package_windows.ps1, with SoftSensorPlugin only."""
+    """Stage the KeelDeck deployment prepared by tools/package_windows.ps1, with SoftSensorPlugin and
+    KeelBasePlugin only."""
     required = ("KeelDeck.exe", "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf",
+                "kbase_client.dll",  # KeelBasePlugin's data-plane client, beside KeelDeck.exe
                 "platforms/qwindows.dll", "license/README.md",
                 *(f"plugins/{name}" for name in DECK_PLUGINS))
     files = {f"Deck/{member}": deck_dir / member for member in required}
@@ -540,9 +562,28 @@ def check_openssl(host_dir):
         raise SystemExit(f"{host_dir}: {OPENSSL_DLLS} have different versions {sorted(versions)}")
 
 
-def collect_components(args, modeler_files):
+def collect_keelbase_files(args, guarded_files=None):
+    """FrontAPC's own KeelBase in the server archive: the module (the plain engine of a development
+    build, or the activation module plus the guarded payload of a release), kbase_client.dll, which
+    FrontSensor loads from this module directory for kbase://, and the templates Install.lua turns
+    into the instance kbase01 (keelhost.d/030-kbase.xml) and its database ports."""
+    module_dir = args.keelbase_module_dir
+    files = {
+        f"Host/modules/{KB_MODULE_NAME}/kbase_client.dll": module_dir / "kbase_client.dll",
+        "Host/keelhost.d/030-kbase.xml.template": KB_FRAGMENT_TEMPLATE,
+        "Host/kbase_server.json.template": KB_PORTS_TEMPLATE,
+    }
+    if guarded_files is None:
+        files.update({f"Host/modules/{KB_MODULE_NAME}/{name}": module_dir / name
+                      for name in ("kh_keelbase.dll", "module.xml")})
+    else:
+        files.update(guarded_files)
+    return files
+
+
+def collect_components(args, modeler_files, guarded_files=None):
     """The archives and what goes into each, with the paths they get under the install path
-    (default C:\\FrontAPC): Host\\ is FrontAPC's own KeelHost with the FrontSensor module,
+    (default C:\\FrontAPC): Host\\ is FrontAPC's own KeelHost with the FrontSensor and KeelBase modules,
     Deck\\ the client, Modeler\\ the offline modeler, Tools\\ the command-line tools, Redist\\ the
     runtime installers, Uninstall\\ the uninstaller."""
     host_dir, module_dir, fs_bin = args.host_dir, args.module_dir, args.fs_bin
@@ -563,6 +604,7 @@ def collect_components(args, modeler_files):
     # beside the module (the KeelHostModuleFiles of libsoftsensor_module.vcxproj puts it there).
     server.update({f"Host/modules/{MODULE_NAME}/{name}": module_dir / name
                    for name in ("kh_frontsensor.dll", "module.xml", "frontsensor_scripthost.exe")})
+    server.update(collect_keelbase_files(args, guarded_files))
     tools = {f"Tools/{name}": fs_bin / name for name in TOOL_EXES}
     tools.update({f"Tools/{name}": host_dir / name for name in TOOL_RUNTIME})
     components = [
@@ -582,19 +624,22 @@ def collect_components(args, modeler_files):
 
 
 def check_server_modules(components):
-    """FrontAPC's KeelHost carries the FrontSensor module only (and the script host's Python)."""
+    """FrontAPC's KeelHost carries the FrontSensor and KeelBase modules only (and the script host's Python)."""
     for component in components:
         for member in component.files:
             parts = PureWindowsPath(member).parts
             if len(parts) > 3 and parts[0] == "Host" and parts[1] == "modules" \
-                    and parts[2] not in (MODULE_NAME, "WinPy313"):
-                raise SystemExit(f"{component.archive}: {member} is not part of FrontAPC (modules: {MODULE_NAME} only)")
+                    and parts[2] not in (MODULE_NAME, KB_MODULE_NAME, "WinPy313"):
+                raise SystemExit(f"{component.archive}: {member} is not part of FrontAPC (modules: {MODULE_NAME} and {KB_MODULE_NAME} only)")
 
 
-def check_imports(components, stage_root=STAGE_ROOT):
+def check_imports(components, stage_root=STAGE_ROOT, kb=None, guard_crt_dlls=frozenset()):
     """Every DLL a staged binary imports must be found where Windows will look at run time: the
     binary's own directory, Host/ (the KeelHost process loads the module and starts the script host),
-    Windows, or the VC++ runtime that Common.7z installs."""
+    Windows, or the VC++ runtime that Common.7z installs. The protected KeelBase worker's binaries
+    (GUARD_PREFIX) are checked as KeelBaseSetup checks them: against their own directory, the CRT
+    DLLs bundled there and the Windows system DLLs only, never Host/; its encrypted engine was
+    checked in plain text before it was packed."""
     stage_root = Path(stage_root)
     system_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     host_dir = stage_root / Path(SERVER_ARCHIVE_NAME).stem / "Host"
@@ -604,6 +649,14 @@ def check_imports(components, stage_root=STAGE_ROOT):
         for member in component.files:
             path = root / PureWindowsPath(member)
             if path.suffix.lower() not in (".exe", ".dll", ".pyd"):
+                continue
+            if kb is not None and member.lower().startswith(GUARD_PREFIX.lower()):
+                if member == GUARD_PREFIX + kb.GUARD_ENGINE:
+                    continue
+                guard_dir = root / PureWindowsPath(GUARD_PREFIX)
+                for name in pe_imports(path):
+                    if not kb.guard_import_is_available(name, [path.parent, guard_dir], guard_crt_dlls):
+                        problems.append(f"{member} imports {name}, which the protected KeelBase payload does not carry")
                 continue
             search = [path.parent]
             top = PureWindowsPath(member).parts[0]
@@ -624,10 +677,13 @@ def check_imports(components, stage_root=STAGE_ROOT):
     print("Import check passed")
 
 
-def check_module_loads(stage_root=STAGE_ROOT):
-    """Load the packaged module and resolve fs01 without starting the service."""
+def check_module_loads(stage_root=STAGE_ROOT, protected=False, verify_dir=None):
+    """Load the packaged modules and resolve fs01 and kbase01 without starting the service. The
+    guarded KeelBase worker refuses a module directory that it, or any ancestor, lets a non-trusted
+    principal write to: a protected build can run the check in verify_dir instead (see
+    projects/KeelBaseSetup/README.md, --guard-verify-dir)."""
     stage_root = Path(stage_root)
-    check_root = stage_root / "_check"
+    check_root = (Path(verify_dir) if protected and verify_dir else stage_root) / "_check"
     if check_root.exists():
         shutil.rmtree(check_root)
     shutil.copytree(stage_root / Path(SERVER_ARCHIVE_NAME).stem, check_root)
@@ -635,6 +691,7 @@ def check_module_loads(stage_root=STAGE_ROOT):
     host = check_root / "Host"
     shutil.copy2(host / "keelhost.default.xml", host / "keelhost.xml")
     shutil.copy2(host / "keelhost.d" / "020-frontsensor.xml.template", host / "keelhost.d" / "020-frontsensor.xml")
+    shutil.copy2(host / "keelhost.d" / "030-kbase.xml.template", host / "keelhost.d" / "030-kbase.xml")
     try:
         try:
             result = subprocess.run([str(host / "KeelHost.exe"), "module", "check"], cwd=host,
@@ -645,16 +702,85 @@ def check_module_loads(stage_root=STAGE_ROOT):
                 f"{format_subprocess_output(exc.stdout, exc.stderr)}"
             ) from exc
         print(result.stdout.strip())
+        expected = ((MODULE_NAME, INSTANCE_NAME), (KB_MODULE_NAME, KB_INSTANCE_NAME))
         if (result.returncode != 0
-                or not re.search(rf"^ok\s+{MODULE_NAME} ", result.stdout, re.M)
-                or not re.search(rf"^ok\s+instance {INSTANCE_NAME} \({MODULE_NAME}\)", result.stdout, re.M)):
+                or not all(re.search(rf"^ok\s+{module} ", result.stdout, re.M) for module, _ in expected)
+                or not all(re.search(rf"^ok\s+instance {instance} \({module}\)", result.stdout, re.M)
+                           for module, instance in expected)):
             raise SystemExit(
                 f"KeelHost.exe module check failed (exit {result.returncode}):\n"
                 f"{format_subprocess_output(result.stdout, result.stderr)}"
             )
+        if protected:
+            try:
+                info = subprocess.run([str(host / "KeelHost.exe"), "module", "info", KB_MODULE_NAME], cwd=host,
+                                      capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+            except subprocess.TimeoutExpired as exc:
+                raise SystemExit(f"KeelHost.exe module info {KB_MODULE_NAME} timed out after {exc.timeout}s") from exc
+            selector = "worker_launcher: guarded/release/keelbaseguard.exe"
+            if info.returncode != 0 or selector not in info.stdout.splitlines():
+                raise SystemExit(
+                    f"KeelHost.exe module info {KB_MODULE_NAME} did not report '{selector}' (exit {info.returncode}; "
+                    f"KeelHost built without guarded worker_launcher support?):\n"
+                    f"{format_subprocess_output(info.stdout, info.stderr)}"
+                )
     finally:
         if check_root.exists():
             shutil.rmtree(check_root)
+
+
+def load_keelbase_build():
+    """projects/KeelBaseSetup/build_KeelBaseSetup.py as a module: its protected KeelBase packaging
+    (protect_keelbase and its checks) is used as is, so that FrontAPC's guarded payload is made and
+    checked the same way as KeelBaseSetup's."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("build_KeelBaseSetup", KEELBASE_BUILD)
+    module = importlib.util.module_from_spec(spec)
+    # No __pycache__ in the source tree: the manifest records whether the tree was clean.
+    dont_write = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = dont_write
+    return module
+
+
+def protect_keelbase(kb, args, msbuild_exe, work_dir):
+    """The guarded KeelBase payload: {member: file} for Host/modules/KeelBase/ and the CRT DLL names
+    bundled into it. build_KeelBaseSetup.protect_keelbase() takes its own argument names."""
+    from types import SimpleNamespace
+    kb_args = SimpleNamespace(
+        workspace=args.workspace, host_dir=args.host_dir, module_dir=args.keelbase_module_dir,
+        guard_root_der=args.guard_root_der, guard_host_lib_dir=args.guard_host_lib_dir,
+        guard_lock_build=args.guard_lock_build, guard_vcpkg_root=args.guard_vcpkg_root,
+        vc_redist=args.vc_redist, platform_toolset=args.platform_toolset,
+    )
+    files, crt_dlls = kb.protect_keelbase(kb_args, msbuild_exe, Path(work_dir))
+    unexpected = [m for m in files if not m.startswith(f"Host/modules/{KB_MODULE_NAME}/")]
+    if unexpected:
+        raise SystemExit(f"protected KeelBase payload outside Host/modules/{KB_MODULE_NAME}/: {unexpected}")
+    return files, crt_dlls
+
+
+def check_guard_gate(stage_root=STAGE_ROOT):
+    """The packaged guarded worker refuses to start without a license: with an empty license
+    directory keelbaseguard.exe exits 3 before it creates the worker (as KeelBaseSetup checks)."""
+    launcher = Path(stage_root) / Path(SERVER_ARCHIVE_NAME).stem / PureWindowsPath(GUARD_PREFIX) / "keelbaseguard.exe"
+    with tempfile.TemporaryDirectory(prefix="frontapc-unlicensed-") as empty:
+        try:
+            result = subprocess.run([str(launcher), "check", empty], capture_output=True,
+                                    encoding="utf-8", errors="replace", timeout=45)
+        except subprocess.TimeoutExpired as exc:
+            raise SystemExit(f"Protected KeelBase gate check timed out after {exc.timeout}s") from exc
+    if (result.returncode != 3 or "Worker created: 0" not in result.stderr
+            or "cannot read kbase.dongle" not in result.stderr):
+        raise SystemExit(
+            f"Protected KeelBase gate check failed (exit {result.returncode}, expected 3 with "
+            f"'Worker created: 0' and 'cannot read kbase.dongle'):\n"
+            f"{format_subprocess_output(result.stdout, result.stderr)}"
+        )
+    print("Protected KeelBase launch denied before worker creation without a license")
 
 
 def pack(components, seven_zip, stage_root=STAGE_ROOT):
@@ -745,7 +871,7 @@ def staged_pdb_paths(stage_root=STAGE_ROOT):
     return found
 
 
-def write_build_manifest(target, version, args, archive_hashes, installer_path, foreign_pdb_paths):
+def write_build_manifest(target, version, args, archive_hashes, installer_path, foreign_pdb_paths, protected):
     """FrontAPCSetup_<version>.manifest.json next to the installer: the inputs this build used (path,
     file version, SHA-256), the archives' and the installer's digests, and the binaries whose debug
     record names a build directory. It records what the build machine provided; it is not shipped."""
@@ -767,6 +893,11 @@ def write_build_manifest(target, version, args, archive_hashes, installer_path, 
         "KeelDeck.exe": args.deck_dir / "KeelDeck.exe",
         "keeldeck_core.dll": args.deck_dir / "keeldeck_core.dll",
         "SoftSensorPlugin.dll": args.deck_dir / "plugins" / "SoftSensorPlugin.dll",
+        "KeelBasePlugin.dll": args.deck_dir / "plugins" / "KeelBasePlugin.dll",
+        "kbase_client.dll (Deck)": args.deck_dir / "kbase_client.dll",
+        "kh_keelbase.dll (plain engine)": args.keelbase_module_dir / "kh_keelbase.dll",
+        "module.xml (KeelBase)": args.keelbase_module_dir / "module.xml",
+        "kbase_client.dll (Host)": args.keelbase_module_dir / "kbase_client.dll",
         "FrontSensor.exe": args.modeler_exe,
         "Qt6Core.dll (modeler)": args.qt_dir / "bin" / "Qt6Core.dll",
         "vc_redist.x64.exe": args.vc_redist,
@@ -781,6 +912,8 @@ def write_build_manifest(target, version, args, archive_hashes, installer_path, 
         "setup_commit": commit.stdout.strip() or None,
         "setup_tree_modified": bool(modified) or dirty.returncode != 0,
         "setup_tree_changes": modified,
+        # "protected": the KeelBase engine is the guarded one (a release); "development": plain.
+        "keelbase_engine": "protected" if protected else "development",
         "inputs": {name: describe(path) for name, path in inputs.items()},
         "archives": archive_hashes,
         "installer": {"name": Path(target).name, "sha256": hashlib.sha256(Path(installer_path).read_bytes()).hexdigest()},
@@ -826,6 +959,17 @@ def parse_args(argv=None):
     parser.add_argument("--workspace", type=Path, default=workspace, help="the cxxproj workspace (default: found above this script)")
     parser.add_argument("--host-dir", type=Path, help="KeelHost Release output with zce.dll and its DLLs (default: <workspace>/hosts/KeelHost/bin/x64/Release)")
     parser.add_argument("--module-dir", type=Path, help="kh_frontsensor.dll, module.xml, frontsensor_scripthost.exe (default: <workspace>/hosts/KeelHost/bin/x64/KeelHost/modules/FrontSensor)")
+    parser.add_argument("--keelbase-module-dir", type=Path, help="kh_keelbase.dll, module.xml, kbase_client.dll (default: <host-dir>/modules/KeelBase)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--guard-root-der", type=Path,
+                      help="the authorized KeelBase build root key (P-256 SEC1 DER) for the protected engine "
+                           "(default: the KEELBASE_BUILD_ROOT_DER environment variable); only read, by the KeelBase packer")
+    mode.add_argument("--development-no-guard", action="store_true",
+                      help="pack the plain KeelBase engine: a local test build, FrontAPCSetup_<version>-dev.exe")
+    parser.add_argument("--guard-host-lib-dir", type=Path, help="KeelHost Release libraries (zce.lib) for the Guard tools (default: <host-dir>)")
+    parser.add_argument("--guard-lock-build", type=Path, help="liblock build with guardpack_commands.lib and klock.lib (default: <workspace>/libsrc/liblock/build)")
+    parser.add_argument("--guard-vcpkg-root", type=Path, help="vcpkg root with x64-windows-static-md (default: VCPKG_ROOT)")
+    parser.add_argument("--guard-verify-dir", type=Path, help="where to run the protected module check when the build tree's ACLs let other users write (see KeelBaseSetup)")
     parser.add_argument("--fs-bin", type=Path, help="frontsensorctrl.exe and frontsensor_paracmp.exe (default: <host-dir>)")
     parser.add_argument("--python-dir", type=Path, default=Path(sys.base_prefix),
                         help="Windows x64 Python 3.13 whose standard library the script host gets (default: this Python)")
@@ -849,6 +993,19 @@ def parse_args(argv=None):
     args.host_dir = args.host_dir or ws / "hosts" / "KeelHost" / "bin" / "x64" / "Release"
     args.module_dir = args.module_dir or ws / "hosts" / "KeelHost" / "bin" / "x64" / "KeelHost" / "modules" / MODULE_NAME
     args.fs_bin = args.fs_bin or args.host_dir
+    args.keelbase_module_dir = args.keelbase_module_dir or args.host_dir / "modules" / KB_MODULE_NAME
+    if not args.development_no_guard and args.guard_root_der is None and os.environ.get("KEELBASE_BUILD_ROOT_DER"):
+        args.guard_root_der = Path(os.environ["KEELBASE_BUILD_ROOT_DER"])
+    if not args.development_no_guard and args.guard_root_der is None:
+        parser.error("a release needs the KeelBase root key for the protected engine: pass --guard-root-der "
+                     "(or set KEELBASE_BUILD_ROOT_DER); --development-no-guard builds a local test installer")
+    if args.guard_root_der is not None:
+        args.guard_root_der = args.guard_root_der.resolve()
+        if not args.guard_root_der.is_file():
+            parser.error(f"the --guard-root-der input does not exist: {args.guard_root_der}")
+    for name in ("guard_host_lib_dir", "guard_lock_build", "guard_vcpkg_root", "guard_verify_dir"):
+        if getattr(args, name) is not None:
+            setattr(args, name, getattr(args, name).resolve())
     args.deck_dir = args.deck_dir or ws / "apps" / "KeelDeck" / "dist" / "package" / "FrontAPC"
     args.modeler_ts = args.modeler_ts or ws / "modules" / "FrontSensor" / "modeler" / "translations" / "FrontSensor_zh_CN.ts"
     args.qwt_dll = args.qwt_dll or args.deck_dir / "libQWT.dll"
@@ -858,7 +1015,7 @@ def parse_args(argv=None):
         parser.error("--modeler-exe is required (the Release FrontSensor.exe of modules/FrontSensor/modeler)")
     if args.vc_redist is None:
         parser.error("cannot find vc_redist.x64.exe in Visual Studio; pass --vc-redist")
-    for name in ("host_dir", "module_dir", "fs_bin", "deck_dir", "opc_dir", "qt_dir", "python_dir"):
+    for name in ("host_dir", "module_dir", "keelbase_module_dir", "fs_bin", "deck_dir", "opc_dir", "qt_dir", "python_dir"):
         if not getattr(args, name).is_dir():
             parser.error(f"--{name.replace('_', '-')} {getattr(args, name)} is not a directory")
     for name in ("modeler_exe", "modeler_ts", "qwt_dll", "vc_redist", "host_config"):
@@ -876,10 +1033,13 @@ def main():
     if msbuild_exe is None or seven_zip is None:
         raise SystemExit("MSBuild and 7-Zip are required (MSBuild from Visual Studio, 7z on PATH)")
     vc_redist_version = file_version(args.vc_redist)
+    protected = args.guard_root_der is not None
+    kb = load_keelbase_build() if protected else None
 
     with build_lock(BUILD_LOCK_FILE):
         version = resolve_version(args.version)
         print(f"FrontAPCSetup {version}: KeelHost {args.host_dir}, FrontSensor {args.module_dir}, "
+              f"KeelBase {args.keelbase_module_dir} ({'protected' if protected else 'plain, development build'}), "
               f"KeelDeck {args.deck_dir}, modeler {args.modeler_exe}, vc_redist {vc_redist_version}")
         check_openssl(args.host_dir)
 
@@ -891,18 +1051,25 @@ def main():
 
             print("\n== 2. Stage")
             check_module_xml(args.module_dir / "module.xml", MODULE_NAME)
+            check_module_xml(args.keelbase_module_dir / "module.xml", KB_MODULE_NAME)
+            guard_crt_dlls = frozenset()
             with tempfile.TemporaryDirectory(prefix="frontapc-modeler-") as work:
+                guarded_files = None
+                if protected:
+                    guarded_files, guard_crt_dlls = protect_keelbase(kb, args, msbuild_exe, Path(work) / "guard")
                 modeler_files = deploy_modeler(args.modeler_exe, args.qwt_dll, args.modeler_ts,
                                                args.qt_dir / "bin", Path(work) / "Modeler")
-                components = collect_components(args, modeler_files)
+                components = collect_components(args, modeler_files, guarded_files)
                 check_package_definitions(components)
                 check_sources(components)
                 check_server_modules(components)
                 stage(components, STAGE_ROOT)
 
             print("\n== 3. Check")
-            check_imports(components, STAGE_ROOT)
-            check_module_loads(STAGE_ROOT)
+            check_imports(components, STAGE_ROOT, kb, guard_crt_dlls)
+            check_module_loads(STAGE_ROOT, protected, args.guard_verify_dir)
+            if protected:
+                check_guard_gate(STAGE_ROOT)
 
             print("\n== 4. Pack")
             archive_hashes = pack(components, seven_zip, STAGE_ROOT)
@@ -920,9 +1087,10 @@ def main():
             restore_sources(originals)
 
         installer = OUTPUT_DIR / "Install.exe"
-        target = args.output_dir / f"FrontAPCSetup_{version}.exe"
+        suffix = "" if protected else "-dev"
+        target = args.output_dir / f"FrontAPCSetup_{version}{suffix}.exe"
         publish_installer(installer, target, version, archive_ids, archive_hashes)
-        write_build_manifest(target, version, args, archive_hashes, target, foreign_pdb_paths)
+        write_build_manifest(target, version, args, archive_hashes, target, foreign_pdb_paths, protected)
         print(f"\n=> {target} ({target.stat().st_size // (1024 * 1024)} MiB)")
 
 

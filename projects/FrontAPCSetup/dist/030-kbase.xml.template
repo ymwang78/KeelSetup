@@ -1,0 +1,14 @@
+<hostvm_fragment>
+    <!-- The KeelBase instance of FrontAPCSetup: FrontAPC's own historian, apart from any KeelBase
+         installed elsewhere on the machine. Install.lua copies this template to 030-kbase.xml when
+         it is not there yet (first install, or the upgrade that brings KeelBase); from then on
+         030-kbase.xml belongs to the site and upgrades keep it.
+         vmtype="KeelBase": the KeelBase module in this KeelHost (modules\KeelBase).
+         vmname="kbase01": the instance and its home, <projects_dir of keelhost.xml>\kbase01, which
+         keeps its config (kbase_server.json: REST 7842, data 7843, OPC servers off), its license
+         (license\) and its data (data\).
+         vmaddr="", vmport="0": KeelHost picks the instance's control port on the host interfaces;
+         FrontSensor (kbase://127.0.0.1:7840/kbase01) and KeelDeck find it through the control
+         port 7840. -->
+    <subvm_info vmtype="KeelBase" vmname="kbase01" vmpath="kbase" vmaddr="" vmport="0" />
+</hostvm_fragment>
