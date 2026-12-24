@@ -49,12 +49,10 @@ CSIDL = {
 -- Silently skips files that do not exist.
 -- An NSSM registration belongs here only when both the wrapper and the wrapped
 -- application match. Distinguish access failures and pending removal from absence.
-function DataCollectorState(root)
+function DataCollectorRegistration(root)
     local key = "SYSTEM\\CurrentControlSet\\Services\\TaiJiDataCollector"
-    local state = installx.ServiceState("TaiJiDataCollector")
     local image, kind, stage = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, key, "ImagePath")
-    if not state and image == nil and kind == 2 and stage == "key" then return "absent" end
-    if state ~= "running" and state ~= "stopped" then return "conflict" end
+    if image == nil and kind == 2 and stage == "key" then return "absent" end
     local app = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, key .. "\\Parameters", "Application")
     local function matches(value, relative)
         if type(value) ~= "string" then return false end
@@ -62,7 +60,15 @@ function DataCollectorState(root)
         return value:gsub("/", "\\"):lower() == (root .. "\\TaiJiDataClient\\" .. relative):lower()
     end
     if not matches(image, "bin\\nssm.exe") or not matches(app, "DataCollector.exe") then return "conflict" end
-    return state
+    return "owned"
+end
+
+function DataCollectorState(root)
+    local state = installx.ServiceState("TaiJiDataCollector")
+    local registration = DataCollectorRegistration(root)
+    if state == nil and registration == "absent" then return "absent" end
+    if registration == "owned" and (state == "running" or state == "stopped") then return state end
+    return "conflict"
 end
 
 -- Keep the vendor scripts unmodified. Redirect stdin so their final PAUSE

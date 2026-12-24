@@ -58,7 +58,14 @@ end
 
 HRootKey = {HKEY_LOCAL_MACHINE = 2}
 CSIDL = {COMMON_DESKTOPDIRECTORY = 25, COMMON_STARTMENU = 22}
-RunDataCollectorBatch = function(root) return RunBatchFile(root .. "\\TaiJiDataClient\\install_TaijiDataCollector.bat") end
+dofile("libsrc/InstallXpress/install_base.lua")
+RunDataCollectorBatch = function(root)
+    local key = lower("SYSTEM\\CurrentControlSet\\Services\\TaiJiDataCollector")
+    registry[key] = {imagepath = root .. "\\TaiJiDataClient\\bin\\nssm.exe"}
+    registry[key .. "\\parameters"] = {application = root .. "\\TaiJiDataClient\\DataCollector.exe"}
+    serviceStates.taijidatacollector = "running"
+    return RunBatchFile(root .. "\\TaiJiDataClient\\install_TaijiDataCollector.bat")
+end
 RunBatchFile = function(path) table.insert(commands, "bat " .. path) return true end
 ErrorHint = function(message) table.insert(errors, message) end
 installx = {

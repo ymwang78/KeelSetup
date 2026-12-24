@@ -76,7 +76,16 @@ os.getenv = function(k)
     return realGetenv(k)
 end
 CSIDL = {COMMON_DESKTOPDIRECTORY = 25, COMMON_STARTMENU = 22}
-RunDataCollectorBatch = function(root) return RunBatchFile(root .. "\\TaiJiDataClient\\install_TaijiDataCollector.bat") end
+dofile("libsrc/InstallXpress/install_base.lua")
+RunDataCollectorBatch = function(root, remove)
+    if not remove then
+        local key = ("SYSTEM\\CurrentControlSet\\Services\\TaiJiDataCollector"):lower()
+        registry[key] = {imagepath = root .. "\\TaiJiDataClient\\bin\\nssm.exe"}
+        registry[key .. "\\parameters"] = {application = root .. "\\TaiJiDataClient\\DataCollector.exe"}
+        serviceStates.TaiJiDataCollector = "running"
+    end
+    return RunBatchFile(root .. "\\TaiJiDataClient\\install_TaijiDataCollector.bat")
+end
 RunBatchFile = function(path) table.insert(commands, "bat " .. path) return true end
 ErrorHint = function(message) table.insert(errors, message) end
 installx = {
@@ -130,6 +139,9 @@ installx = {
     end,
     -- `TaijiHost.exe version` of the TaijiHost.exe this setup installed.
     ProcessCaptureOutput = function(command, waitSec)
+        if command == "net.exe start TaiJiDataCollector" then
+            return installx.ProcessExecute(command, true, waitSec) and 0 or 1
+        end
         table.insert(commands, "capture " .. command)
         if command == '"' .. ROOT .. '\\TaijiHost6\\TaijiHost.exe" version' then
             return 0, "3.26.12.2\r\n", false, 0, false
@@ -371,6 +383,9 @@ installx = {
 local function registerService(name, state, imagePath)
     local key = lower("SYSTEM\\CurrentControlSet\\Services\\" .. name)
     registry[key] = registry[key] or {}
+    if name == "TaiJiDataCollector" then
+        registry[key .. "\\parameters"] = {application = ROOT .. "\\TaiJiDataClient\\DataCollector.exe"}
+    end
     if imagePath then
         registry[key].imagepath = imagePath
     elseif name == "TaijiHost6" then
@@ -964,7 +979,41 @@ local function runUninstall(opts)
     end
     assert(loadfile("projects/TaijiMPC6/UnInstall/res/UnInstall.lua"))()
     OnInitialize()
-    PreSetup()
+    return PreSetup()
+end
+
+-- Same wrapper, wrong wrapped executable. Refuse both setup and teardown before touching it.
+do
+    local name = "TaiJiDataCollector"
+    local key = lower("SYSTEM\\CurrentControlSet\\Services\\" .. name .. "\\Parameters")
+    local opts = {installed = {"Common.Runtime", "Common.WinPy313", "DataService.Client"},
+                  services = {name}, args = {components = "DataService.Client"}}
+    scenario(opts)
+    registry[key].application = "D:\\Other\\DataCollector.exe"
+    StartSetup()
+    check(not unzipped and not hasCommand("net.exe stop " .. name), "collector Application conflict blocks stop")
+    scenario(opts)
+    StartSetup()
+    registry[key].application = "D:\\Other\\DataCollector.exe"
+    check(OnInstallAborted() == false and not hasCommand("net.exe start " .. name),
+          "collector Application changed while paused, no restore")
+    scenario({installed = opts.installed, stoppedServices = {name}, args = opts.args})
+    StartSetup()
+    local capture = installx.ProcessCaptureOutput
+    installx.ProcessCaptureOutput = function(command, wait)
+        if command == "net.exe start " .. name then return 1 end
+        return capture(command, wait)
+    end
+    check(PostSetup() == false, "originally stopped collector failed to start")
+    installx.ProcessCaptureOutput = capture
+    local original = RunDataCollectorBatch
+    local called = false
+    RunDataCollectorBatch = function() called = true return false end
+    check(runUninstall({serviceSpecs = {[name] = {"running", '"D:\\Other\\nssm.exe"'}}}) == false
+          and not called, "do not run uninstall script for a foreign collector")
+    check(runUninstall({serviceSpecs = {[name] = {"running"}}}) == false and called
+          and not hasCommand("uninstall_TaiJiDataSvc"), "failed collector removal stops cleanup")
+    RunDataCollectorBatch = original
 end
 
 -- Uninstalling a fresh TaijiHost6 site removes owned TaijiHost6 service & directory, leaves HostVM5 untouched.
