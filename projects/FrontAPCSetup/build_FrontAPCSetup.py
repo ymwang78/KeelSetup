@@ -422,21 +422,32 @@ def write_versions(version, vc_redist_version):
     return originals
 
 
-def write_deck_digests(components, install_lua=INSTALL_LUA):
-    """Writes the SHA-256 of the packed Deck/branding.ini and Deck/keeldeck_core.dll into Install.lua,
-    whose CheckDeckFiles() refuses an upgrade that left either of them old (an extraction the user
-    let skip a file in use). Run after write_versions(), whose originals restore Install.lua."""
-    deck = next(c for c in components if c.archive == "KeelDeck.7z").files
-    digests = {name: hashlib.sha256(Path(deck[f"Deck/{name}"]).read_bytes()).hexdigest()
-               for name in ("branding.ini", "keeldeck_core.dll")}
+def file_fingerprint(path):
+    """"<size>:<FNV-1a 32-bit, 8 hex digits>" of a file, as Install.lua's FileFingerprint() computes it."""
+    data = Path(path).read_bytes()
+    value = 0x811C9DC5
+    for byte in data:
+        value = ((value ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return f"{len(data)}:{value:08x}"
+
+
+def write_deck_fingerprints(stage_root=STAGE_ROOT, install_lua=INSTALL_LUA):
+    """Checks the staged Deck/keeldeck_core.dll and Deck/branding.ini, the very copies pack() puts into
+    KeelDeck.7z (review round 2 of #43: not the deploy directory or dist/, which may have changed since
+    stage()), and writes their fingerprints into Install.lua for CheckDeckFiles(), which only warns.
+    Run after write_versions(), whose originals restore Install.lua."""
+    deck = Path(stage_root) / "KeelDeck" / "Deck"
+    core, branding = deck / "keeldeck_core.dll", deck / "branding.ini"
+    check_deck_keelcon_signin(core, branding)
+    fingerprints = {"branding.ini": file_fingerprint(branding), "keeldeck_core.dll": file_fingerprint(core)}
     text = install_lua.read_bytes().decode("utf-8")
-    for constant, name in (("DECK_BRANDING_SHA256", "branding.ini"), ("DECK_CORE_SHA256", "keeldeck_core.dll")):
-        text, count = re.subn(rf'^local {constant} = "[0-9a-f]*"', f'local {constant} = "{digests[name]}"',
+    for constant, name in (("DECK_BRANDING_FINGERPRINT", "branding.ini"), ("DECK_CORE_FINGERPRINT", "keeldeck_core.dll")):
+        text, count = re.subn(rf'^local {constant} = "[0-9a-f:]*"', f'local {constant} = "{fingerprints[name]}"',
                               text, flags=re.M)
         if count != 1:
             raise SystemExit(f"{install_lua}: no single 'local {constant} = ...' line")
     install_lua.write_bytes(text.encode("utf-8"))
-    return digests
+    return fingerprints
 
 
 def restore_sources(originals):
@@ -572,47 +583,56 @@ KEELCON_ON_DEMAND_MARKER = b"KeelCon: sessions on demand, startup restore skippe
 BRANDING_FALSE = ("false", "0", "no", "off")  # what KeelDeck's readIniSettingBool() takes as false
 
 
-def ini_keelcon_account_button(text):
-    """The value QSettings (IniFormat) gives KeelCon/AccountButton in this branding.ini text, or None
-    when it gives none. Anything QSettings might read differently from this strict reading is refused
-    (SystemExit) rather than guessed: a [KeelCon] section or AccountButton key in another case, the
-    section or the key twice, a line in [KeelCon] without '=', a continuation line, or the key in
-    another section (QSettings reads "KeelCon/AccountButton=" under [General] as the same key). Unlike
-    configparser there is no [DEFAULT] inheritance and no ':' separator (review round 1 of #43)."""
+def ini_keelcon_account_button(data):
+    """The value QSettings (IniFormat) gives KeelCon/AccountButton in this branding.ini (bytes), or
+    None when it gives none. Rather than re-implement QSettings' INI reader (key escapes such as %XX
+    and %UXXXX, '\\' as '/', quoting, line continuation, which whitespace it trims), only a canonical
+    form is accepted, one in which QSettings has nothing to unescape or join, so it reads every line
+    as written (review round 2 of #43). Every line except comments (';' in the first column) must be
+    printable ASCII without leading or trailing blanks and without '%', '\\' or '"'. The key must be
+    exactly one line "AccountButton=<word>" in exactly one [KeelCon] section; any other line that
+    mentions AccountButton, in any case and in any section (QSettings reads "KeelCon/AccountButton="
+    under [General] as the same key), is refused (SystemExit)."""
     def refuse(why):
         raise SystemExit(f"branding.ini: {why}; write exactly one 'AccountButton=false' in one [KeelCon] section")
-    def unescape(key):  # QSettings writes some characters of keys as %XX
-        return re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), key)
-    section, seen_section, value = "General", False, None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith(";") or line.startswith("#"):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    if data.startswith(b"\xef\xbb\xbf"):
+        refuse("it starts with a byte order mark")
+    section, seen_section, value = b"General", False, None
+    for number, line in enumerate(data.splitlines(), 1):  # \r, \n or \r\n, as QSettings splits them
+        if not line or line.startswith(b";"):
             continue
-        if line.endswith("\\"):
-            refuse("a line continues on the next one")
-        if line.startswith("["):
-            if not line.endswith("]"):
-                refuse(f"malformed section header {line!r}")
-            section = line[1:-1].strip()
-            if section.lower() == "keelcon":
-                if section != "KeelCon":
-                    refuse(f"section [{section}] is not [KeelCon]")
+        if any(c < 0x20 or c > 0x7e for c in line):
+            refuse(f"line {number} has a byte that is not printable ASCII (a tab, a no-break space, ...)")
+        if line != line.strip(b" "):
+            refuse(f"line {number} starts or ends with a blank")
+        for c in (b"%", b"\\", b'"'):
+            if c in line:
+                refuse(f"line {number} has {c.decode()!r}, which QSettings unescapes, joins or unquotes")
+        if line.startswith(b"["):
+            if not line.endswith(b"]"):
+                refuse(f"line {number} is a malformed section header")
+            section = line[1:-1]
+            if section.lower() == b"keelcon":
+                if section != b"KeelCon":
+                    refuse(f"section [{section.decode()}] is not [KeelCon]")
                 if seen_section:
                     refuse("[KeelCon] appears twice")
                 seen_section = True
+            if b"accountbutton" in section.lower():
+                refuse(f"section [{section.decode()}]")
             continue
-        if "=" not in line:
-            if section == "KeelCon":
-                refuse(f"{line!r} in [KeelCon] has no '='")
+        if section == b"KeelCon" and b"=" not in line:
+            refuse(f"line {number} in [KeelCon] has no '='")
+        if b"accountbutton" not in line.lower():
             continue
-        key = unescape(line.split("=", 1)[0].strip())
-        if "accountbutton" not in key.lower():
-            continue
-        if section != "KeelCon" or key != "AccountButton":
-            refuse(f"{key!r} in [{section}]")
+        match = re.fullmatch(rb"AccountButton=([A-Za-z0-9]+)", line)
+        if section != b"KeelCon" or not match:
+            refuse(f"line {number} ({line.decode()!r} in [{section.decode()}])")
         if value is not None:
             refuse("AccountButton appears twice")
-        value = line.split("=", 1)[1].split(";", 1)[0].strip()
+        value = match.group(1).decode()
     return value
 
 
@@ -626,7 +646,7 @@ def check_deck_keelcon_signin(core_dll, branding_ini):
                          "[KeelCon] AccountButton with on-demand sessions), so the \"KeelCon: Sign In\" "
                          "button or a startup session check would come without a KBase project: rebuild "
                          "keeldeck_core.dll from a KeelDeck that has keelcontrol/KeelDeck#519")
-    value = ini_keelcon_account_button(Path(branding_ini).read_text(encoding="utf-8-sig"))
+    value = ini_keelcon_account_button(Path(branding_ini).read_bytes())
     if value is None or value.lower() not in BRANDING_FALSE:
         raise SystemExit(f"{Path(branding_ini).name}: [KeelCon] AccountButton must be false "
                          "(the KeelCon sign-in belongs on the KBase license page only)")
@@ -1658,9 +1678,9 @@ def main(argv=None):
             if protected:
                 check_guard_gate(STAGE_ROOT)
 
-            deck_digests = write_deck_digests(components)
-            print("Install.lua checks the installed Deck files: "
-                  + ", ".join(f"{name} {digest[:16]}..." for name, digest in deck_digests.items()))
+            deck_fingerprints = write_deck_fingerprints(STAGE_ROOT)
+            print("Staged Deck files checked; Install.lua compares the installed ones (a warning only): "
+                  + ", ".join(f"{name} {value}" for name, value in deck_fingerprints.items()))
 
             print("\n== 4. Pack")
             archive_hashes = pack(components, seven_zip, STAGE_ROOT)
