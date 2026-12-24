@@ -220,6 +220,17 @@
   <ItemGroup>
     <Manifest Include="res\Install.exe.manifest" />
   </ItemGroup>
+  <!-- 组件可以不带：/p:Omit_<包名>=true 时资源里不嵌它。 -->
+  <ItemDefinitionGroup Condition="'$(Omit_Ident)'=='true'">
+    <ResourceCompile>
+      <PreprocessorDefinitions>OMIT_IDENT;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Omit_TaiJiDataSvc)'=='true'">
+    <ResourceCompile>
+      <PreprocessorDefinitions>OMIT_TAIJIDATASVC;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ResourceCompile>
+  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>

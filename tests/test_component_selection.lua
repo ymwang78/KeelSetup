@@ -18,7 +18,7 @@ local MARKERS = {
 }
 local SYSTEM = "C:\\Windows\\System32"
 
-local installed, missing, args, files, fileText, dirFiles, dirSubdirs, registry, commands, logs, ui, unzipped, failed, errors, chosenPath, serviceStates
+local installed, missing, args, files, fileText, dirFiles, dirSubdirs, registry, commands, logs, ui, unzipped, failed, errors, chosenPath, serviceStates, unreadable
 local failServiceConfig, failWritePath, pyVmPaths
 -- procEnv: this installer's own environment, which ProcessExecute expands %VAR% in, in the whole
 -- command, as InstallXpress.cpp does with ExpandEnvironmentStringsW. setBinPath: what
@@ -90,7 +90,8 @@ RunBatchFile = function(path) table.insert(commands, "bat " .. path) return true
 ErrorHint = function(message) table.insert(errors, message) end
 installx = {
     PackageInfo = function(res)
-        if missing[res] or SIZES[res] == nil then return nil end
+        if missing[res] or SIZES[res] == nil then return nil, "missing" end
+        if unreadable[res] then return nil, "unreadable" end
         return {size = SIZES[res] * MB, entries = 10}
     end,
     FilePathExists = function(path)
@@ -421,6 +422,8 @@ local function scenario(options)
     freeBytes = 100 * 1024 * MB
     for _, key in ipairs(options.installed or {}) do installed[key] = true end
     for _, res in ipairs(options.missing or {}) do missing[res] = true end
+    unreadable = {}
+    for _, res in ipairs(options.unreadable or {}) do unreadable[res] = true end
     -- services: registered and running; stoppedServices: registered but stopped;
     -- serviceSpecs: {name = {state, imagePath}} for custom ImagePath testing.
     serviceStates = {}
@@ -558,6 +561,44 @@ check(SelectComponent("TaijiMPC.KeelHost", true) == false, "TaijiHost6 refused")
 -- ... but it can where Python is already installed.
 scenario({missing = {152}, installed = {"Common.WinPy313", "TaijiMPC.KeelHost"}})
 check(ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 with installed Python")
+
+-- An installer without Ident.7z still installs TaijiHost6, on a machine with or without the worker.
+scenario({missing = {151}})
+check(ui.visible["item_Common_Ident"] == false and not ComponentSelected("Common.Ident")
+      and ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 without the identification archive: " .. selection())
+scenario({missing = {151}, args = {components = "TaijiMPC.KeelHost"}})
+check(#errors == 0 and selection() == "Common.Runtime,Common.WinPy313,TaijiMPC.KeelHost",
+      "/components without the identification archive: " .. selection())
+scenario({missing = {151, 170}})
+check(ComponentSelected("TaijiMPC.KeelHost") and not ComponentSelected("DataService.Svr"),
+      "neither identification nor data server: " .. selection())
+scenario({missing = {170}})
+check(ComponentSelected("Common.Ident") and ComponentSelected("TaijiMPC.KeelHost")
+      and not ComponentSelected("DataService.Svr"), "only the data server missing: " .. selection())
+check(ui.visible["item_DataService_Svr"] == false and ComponentSelected("DataService.Client"),
+      "the data server is hidden, the client stays: " .. selection())
+-- A package that is there but cannot be read is not the same as one left out.
+scenario({unreadable = {151}})
+check(not ComponentSelected("Common.Ident") and not ComponentSelected("TaijiMPC.KeelHost"),
+      "unreadable identification archive: " .. selection())
+check(SelectComponent("TaijiMPC.KeelHost", true) == false, "TaijiHost6 refused while identification is unreadable")
+-- It is a damaged installer: a silent install fails and names the component.
+scenario({unreadable = {151}, args = {s = true}})
+StartSetup()
+check(failed ~= nil and failed:find("Common.Ident", 1, true) ~= nil and unzipped == nil,
+      "silent install fails on an unreadable archive: " .. tostring(failed))
+-- Picking other components does not clear it.
+scenario({unreadable = {170}, args = {components = "Nonsense"}})
+OnSelChanged("item_Tool_RUS", false)
+StartSetup()
+check(unzipped == nil and errors[#errors]:find("DataService.Svr", 1, true) ~= nil
+      and errors[#errors]:find("Nonsense", 1, true) == nil,
+      "still refused after a click, the bad argument cleared: " .. tostring(errors[#errors]))
+-- An installed component whose archive cannot be read is reported all the same.
+scenario({unreadable = {151}, installed = {"Common.Ident"}, args = {s = true}})
+StartSetup()
+check(failed ~= nil and failed:find("Common.Ident", 1, true) ~= nil and unzipped == nil,
+      "installed component with an unreadable archive: " .. tostring(failed))
 
 -- /components: exactly the named groups and items plus what they need and the required runtime.
 scenario({args = {components = "TaijiMPC, dataservice.client"}})
