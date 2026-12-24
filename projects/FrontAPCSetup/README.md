@@ -128,6 +128,8 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
   - 有名字不是 `FrontAPC` 的服务引用了本目录的 `Host\`，或者它的配置里有核实不了的路径（以未展开的环境变量
     开头，或带 `.`、`..` 路径段），可能指向 `Host\`；
   - 登记里没有服务名，却有服务引用了本目录的 `Host\`（哪怕它叫 `FrontAPC`，要先恢复登记里的 `ServiceName`）；
+  - `FrontAPC` 服务引用了本目录的 `Host\`，运行的却不是 `Host\KeelHost.exe`（或早期版本的 `Host\HostVM.exe`），
+    例如包装程序、`Host\` 里别的程序、未展开的变量；
   - 列不出完整的服务清单（PowerShell 运行失败、退出码不是 0、超时、输出被截断、有解析不了的行、结尾的计数缺失或对不上）。
 
   只有确定除了 `FrontAPC` 之外没有服务引用 `Host\`（登记里缺服务名时，要确定没有任何服务引用它），才继续。
@@ -140,8 +142,19 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
   `\\?\`、`\??\` 前缀、`C$` 管理共享都算同一个目录，而 `HostBackup\`、`Host.old\`、`Host.exe` 这类同前缀的名字不算。
   不用 `reg.exe`：它的输出按系统语言本地化、不展开变量，全部服务的值远超 `ProcessCaptureOutput` 的 64 KiB；也不用
   `sc.exe qc` 逐个查询：七百多个服务就要起七百多个进程，输出同样本地化，还看不到 `Parameters` 下包装程序的路径；
-  `Win32_Service` 的 `PathName` 也只有 `ImagePath`。Windows 锁住、管理员也打不开的深层子键（如 `mpssvc\Parameters\AppCs`）
-  跳过；服务键本身或它的 `Parameters` 打不开就算列不出。
+  `Win32_Service` 的 `PathName` 也只有 `ImagePath`。打不开的键一律报出来，由 Lua 判断：
+  只有 Windows 自己锁住、管理员也打不开、又不含程序路径的几个键（实测 Windows Server 2025 上的
+  `mpssvc\Parameters\AppCs`、`mpssvc\Parameters\PortKeywords\*`、`BTHPORT\Parameters\Keys`、`NDIS\Parameters\Reserved`、
+  `PolicyAgent\Parameters\Cache`、`ExecutionContext\Parameters\Reserved\ExecutionContextProfiles\*`、`ADOVMPPackage\Final`，
+  加上任何服务直属的 `Security` 子键——只放二进制的安全描述符）在拒绝访问时跳过，并逐个写进日志；扫描期间被删掉的
+  键也跳过。其余打不开的键（服务键本身、`Parameters` 及其下任何子键、服务自定义的子键，以及拒绝访问以外的读取
+  错误）都按列不出处理，报错里写出键名。别的 Windows 版本若还有别的锁住的键，会在报错里看到它，核实后加进
+  `LOCKED_WITHOUT_PATHS`。
+
+  归属只有一套判断：扫描同时取出 `FrontAPC` 服务展开后的 `ImagePath`，`ServiceRunsHost` 用与扫描相同的规范化规则
+  判断它是不是本目录的 `KeelHost.exe`。安装的升级判断、停服前的归属检查、旧 `HostVM.exe` 的就地改配、装完后的核对，
+  卸载的停服、删服，都只用这个结论，不再各自读 `ImagePath` 比字符串。卸载在删除 `Host\` 之前再扫描一次，只要还有
+  任何服务（包括 `FrontAPC`）引用或可能引用 `Host\`，或者扫描失败，就不删 `Host\`，登记保留。
 - **路径写法**：只接受本机盘符开头的绝对路径。不能有 `.`、`..`、空的一级（`\\`），不能有以点或空格结尾的目录名，
   也不能用 8.3 短文件名（如 `PROGRA~1`），保证同一个目录只有一种写法、按文本比较即按目录比较。
 
@@ -204,7 +217,8 @@ FrontAPC 的东西，每一步都核对结果：
    - 卸载程序就在登记的目录里；
    - 登记了必装的 `Common.Runtime`（每次安装都会登记它），登记的 `InstallId` 与安装目录里的 `FrontAPC.install` 相符；
    - 服务归属确定，规则与安装时相同（见“服务归属必须确定”）：读不出服务名、登记了别的服务名、有别的服务引用
-     `Host\`、缺服务名却有服务引用 `Host\`、列不出服务，都不卸，否则删掉 `Host\` 会留下一个服务；
+     `Host\`、缺服务名却有服务引用 `Host\`、`FrontAPC` 引用 `Host\` 却不是运行本目录的 KeelHost、列不出服务，
+     都不卸，否则删掉 `Host\` 会留下一个服务；
    - 本目录的服务存在时，必须登记了 Server。
 
    这一步在卸载确认框之前做。
@@ -215,7 +229,8 @@ FrontAPC 的东西，每一步都核对结果：
    - 删除服务，并确认已经删掉（最多等 10 秒；如果“服务”管理工具开着，服务会停在“标记为删除”）。
 
    别处安装的同名服务、其他产品的服务都不碰。
-4. 只删除登记过的组件对应的程序目录：Server/Python 对应 `Host\`，KeelDeck 对应 `Deck\`，Modeler 对应 `Modeler\`，
+4. 删 `Host\` 之前重新扫描一次服务，仍有服务引用或可能引用 `Host\`、或扫描失败时报错，什么都不删，登记保留。
+   之后只删除登记过的组件对应的程序目录：Server/Python 对应 `Host\`，KeelDeck 对应 `Deck\`，Modeler 对应 `Modeler\`，
    Tools 对应 `Tools\`，运行库/OPC 对应 `Redist\`。`Host\keelhost.xml` 和 `keelhost.d\` 里现场改过的配置会随
    `Host\` 一起删掉，需要保留的话先备份。`Data\`（实例工程和数据）保留，安装目录空了才删。OPC Core Components
    和 VC++ 运行库不卸载。
@@ -286,7 +301,7 @@ python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <
 lua tests/test_frontapc_setup.lua
 ```
 
-用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 247 个用例。覆盖的内容：
+用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 324 个用例。覆盖的内容：
 
 - 默认选择与组件依赖；
 - 目录归属：
@@ -305,7 +320,15 @@ lua tests/test_frontapc_setup.lua
   正斜杠和大小写、8.3 短名、段尾的点、`\\?\` 与 `\??\` 前缀、`C$` 管理共享、`REG_MULTI_SZ`、非 ASCII 服务名都算引用，
   安装和卸载都拒绝；未展开的变量、`.`/`..` 路径段按核实不了拒绝并提示检查；`HostBackup\`、`Host.old\`、`Host-2\`、
   `Host.exe`、别的目录下的 `FrontAPC\Host`、别的盘、显示名里的 `%变量%` 都不算，照常卸载、升级，那个服务不动；
-  服务清单输出有多余行、计数不对、缺结尾、结尾后还有行、被截断、超时、退出码非 0 时都拒绝；带单引号、中文和
+  服务清单输出有多余行、计数不对、缺结尾、结尾后还有行、被截断、超时、退出码非 0、缺或多出 `FrontAPC` 记录时都拒绝；
+- 同名服务：`FrontAPC` 的 `ImagePath` 写成 `%SystemDrive%`（带不带引号）、8.3 短名、正斜杠加大小写、`\\?\` 前缀
+  或普通路径时，卸载（停着的和运行中的）都停服、删服、再删 `Host\`，升级照常；`%SystemDrive%` 的服务能证明登记；
+  `%SystemDrive%` 写法的旧 `HostVM.exe` 服务就地改配；`FrontAPC` 指向 `Host\` 里别的程序、经 `cmd.exe` 间接运行、
+  未展开变量、`..`、引号不配对、没有 `.exe` 时，以及经包装程序在 `Parameters` 里指向 `Host\` 时，安装和卸载都拒绝；
+  指向别的目录的 `FrontAPC` 不停不删、`Host\` 照删，安装则拒绝；删 `Host\` 前的复查失败或仍有服务引用时什么都不删；
+- 打不开的键：服务键、`Parameters`、`Parameters` 的子键、自定义子键、`Parameters` 下的 `Security`、读取错误、
+  通配不跨级都拒绝；Windows 自己锁住的那几类和扫描期间消失的键跳过并写日志，安装和卸载照常；
+带单引号、中文和
   BMP 以外字符的安装目录也能正确传给扫描脚本；
 - 组件默认值：同目录的过期登记不缩小默认选择，证明过的登记升级时保留原选择，`/components=` 优先；
 - 只剩 `ToolsPathAdded` 或快捷方式记录的登记照样按旧登记清掉，PATH 里原有的那一项不被认领、卸载也不删；

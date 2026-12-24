@@ -51,6 +51,8 @@ local serviceList      -- nil: the scan lists the services; "fails": cannot run;
                        -- is cut off, timed out, or comes with exit code 1
 local shortNames       -- lowercased existing directory -> its 8.3 short name (default: its name uppercased)
 local environment      -- lowercased variable -> value, for %VARIABLE% in service settings
+local logs             -- what the scripts logged
+local lockedKeys       -- lowercased "<service>[\\<subkey>]" the scan cannot open -> "denied", "error", "gone"
 local serviceCase      -- lowercased service name -> its name
 local stuckServices    -- service name -> true: "service stop" / "service remove" have no effect
 local deleteFails      -- lowercased paths FilePathDelete cannot remove
@@ -169,7 +171,9 @@ installx = {
         local prefix = '"' .. SYSTEM .. '\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '
         assert(command:sub(1, #prefix) == prefix, "unexpected capture " .. command)
         local script = decodeCommand(command:sub(#prefix + 1))
-        if serviceList == "fails" then return nil, 5 end
+        local removed = false
+        for _, c in ipairs(commands) do if c:find("service remove", 1, true) then removed = true end end
+        if serviceList == "fails" or (serviceList == "failafterremove" and removed) then return nil, 5 end
         if serviceList == "error" then return 1, "Exception calling \"OpenSubKey\": Requested registry access is not allowed.\r\n", false, 0, false end
         local literal = assert(script:match("\n%$dir = '(.-)'\n"), "no $dir in the scan")
         assert(not literal:gsub("''", ""):find("'"), "a quote ends $dir early: " .. literal)
@@ -187,21 +191,41 @@ installx = {
                 if short then table.insert(keys, short:lower()) end
             end
         end
-        local names, seen, values, unknown = {}, {}, 0, 0
+        local names, seen, values, unknown, locked = {}, {}, 0, 0, 0
         for key in pairs(registry) do
             local name = key:match("^system\\currentcontrolset\\services\\([^\\]+)")
             if name and not seen[name] then seen[name] = true table.insert(names, name) end
         end
+        local lockedList = {}
+        for key, why in pairs(lockedKeys) do
+            table.insert(lockedList, key)
+            local name = key:match("^[^\\]+")
+            if not seen[name] then seen[name] = true table.insert(names, name) end
+        end
         table.sort(names)
+        table.sort(lockedList)
+        local function isLocked(name, rel)
+            local path = rel == "" and name or name .. "\\" .. rel
+            for _, key in ipairs(lockedList) do
+                if path == key or path:sub(1, #key + 1) == key .. "\\" then return true end
+            end
+            return false
+        end
+        for _, key in ipairs(lockedList) do
+            local name, rel = key:match("^([^\\]+)\\?(.*)$")
+            table.insert(lines, "D\t" .. esc(serviceCase[name] or name) .. "\t" .. esc(rel) .. "\t" .. lockedKeys[key])
+            locked = locked + 1
+        end
         for _, name in ipairs(names) do
             local shown = serviceCase[name] or name
             local held = {}
             for key, entries in pairs(registry) do
                 local own = "system\\currentcontrolset\\services\\" .. name
-                if key == own or key:sub(1, #own + 1) == own .. "\\" then
+                local rel = key == own and "" or (key:sub(1, #own + 1) == own .. "\\" and key:sub(#own + 2)) or nil
+                if rel and not isLocked(name, rel) then
                     for valueName, value in pairs(entries) do
                         for _, text in ipairs(type(value) == "table" and value or {value}) do
-                            if type(text) == "string" then table.insert(held, {valueName, text}) end
+                            if type(text) == "string" then table.insert(held, {rel == "" and valueName or rel .. "\\" .. valueName, text}) end
                         end
                     end
                 end
@@ -222,10 +246,23 @@ installx = {
                 end
             end
         end
+        if serviceList == "referafterremove" and removed then
+            table.insert(lines, "V\tLate\tImagePath\t" .. esc(dir .. "\\KeelHost.exe")) values = values + 1
+        end
+        local ownKey = registry["system\\currentcontrolset\\services\\frontapc"]
+        local ownRecord = "I\t0\t\t"
+        if ownKey then
+            local image = ownKey.imagepath
+            image = image and image:gsub("%%([^%%]+)%%", function(var) return environment[var:lower()] end) or ""
+            ownRecord = "I\t1\t" .. (ownKey.imagepath and "ExpandString" or "none") .. "\t" .. esc(image)
+        end
+        if serviceList ~= "noown" then table.insert(lines, ownRecord) end
+        if serviceList == "twoown" then table.insert(lines, ownRecord) end
         local total = #names + 200   -- the system's own services
         if serviceList == "garbage" then table.insert(lines, 1, "WARNING: something else") end
         if serviceList == "count" then values = values + 1 end
-        if serviceList ~= "noend" then table.insert(lines, "E\t" .. total .. "\t" .. values .. "\t" .. unknown) end
+        if serviceList == "lockedcount" then locked = locked + 1 end
+        if serviceList ~= "noend" then table.insert(lines, "E\t" .. total .. "\t" .. values .. "\t" .. unknown .. "\t" .. locked) end
         if serviceList == "afterend" then table.insert(lines, "A\t1\tLATE") end
         local output = table.concat(lines, "\n") .. "\n"
         if serviceList == "truncated" then return 0, output, true, 0, false end   -- complete-looking, but flagged
@@ -258,7 +295,7 @@ installx = {
         end
         return true
     end,
-    LogPrint = function() end,
+    LogPrint = function(message) table.insert(logs, message) end,
     SysACP = function() return 936 end,
     SysGetArg = function(name) return args[name] end,
     SysPathAdd = function(path)
@@ -451,7 +488,8 @@ local function reset(options)
     for _, key in ipairs(options.regDeleteFails or {}) do regDeleteFails[lower(key)] = true end
     markerWriteFails = options.markerWriteFails == true
     serviceList, serviceCase = options.serviceList, {}
-    shortNames = {}
+    shortNames, lockedKeys, logs = {}, {}, {}
+    for key, why in pairs(options.lockedKeys or {}) do lockedKeys[lower(key)] = why end
     for path, short in pairs(options.shortNames or {}) do shortNames[lower(path)] = short end
     environment = {systemdrive = "C:", systemroot = "C:\\Windows", programfiles = "C:\\Program Files"}
     hostSeedAttributes = options.hostSeedAttributes or {projects_dir = "../Data", vmport = "7840"}
@@ -1197,7 +1235,7 @@ withService("other drive", "Backup", "ImagePath", "D:\\FrontAPC\\Host\\KeelHost.
 withService("display text with a variable", "Backup", "DisplayName", "@frontapc.inf,%FrontAPC.SvcDesc%;FrontAPC helper", false)
 
 -- P1/P3: a scan that did not finish, or whose output does not parse, leaves the services unknown.
-for _, mode in ipairs({"garbage", "count", "noend", "afterend", "truncated", "timedout", "exit"}) do
+for _, mode in ipairs({"garbage", "count", "noend", "afterend", "truncated", "timedout", "exit", "noown", "twoown", "lockedcount"}) do
     uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, serviceList = mode})
     check(QueryByKey("UninstallError") ~= "" and uninstallerUntouched() and serviceStates.FrontAPC == "running",
           "scan output " .. mode .. ": uninstall refused: " .. QueryByKey("UninstallError"))
@@ -1224,9 +1262,156 @@ for _, load in ipairs({function() install({args = {s = true}}) end,
     serviceCase.fa2 = "FA2"
     setReg(SERVICES_KEY .. "FA2", "ImagePath", "\"" .. ODD .. "\\Host\\KeelHost.exe\" daemon FA2")
     setReg(SERVICES_KEY .. "Backup", "ImagePath", ODD .. "\\HostBackup\\KeelHost.exe")
-    local names, maybe = ServicesReferencing(ODD .. "\\Host")
-    check(names ~= nil and table.concat(names, ",") == "FA2" and #maybe == 0,
-          "ServicesReferencing(" .. ODD .. "\\Host) = " .. tostring(names and table.concat(names, ",") or maybe))
+    local scan, why = ServiceScan(ODD .. "\\Host", true)
+    local names = {}
+    for _, entry in ipairs(scan and scan.referring or {}) do table.insert(names, entry.name) end
+    check(scan ~= nil and table.concat(names, ",") == "FA2" and #scan.maybe == 0 and ServiceRunsHost(scan) == "absent",
+          "ServiceScan(" .. ODD .. "\\Host) = " .. (scan and table.concat(names, ",") or tostring(why)))
+end
+
+
+----------------------------------------------------------------------------------------------------
+-- Review round 6: one judgement of the FrontAPC service, scan and action alike; unreadable keys
+
+local FRONTAPC_KEY = SERVICES_KEY .. "FrontAPC"
+local function frontapcImage(image)
+    return function() setReg(FRONTAPC_KEY, "ImagePath", image) end
+end
+-- P1: FrontAPC's own ImagePath in another spelling of this Host\KeelHost.exe: the uninstaller stops
+-- and removes it, then deletes Host\; setup upgrades it.
+for _, case in ipairs({
+        {"%SystemDrive% path", "%SystemDrive%\\FrontAPC\\Host\\KeelHost.exe daemon FrontAPC"},
+        {"quoted %SystemDrive% path", "\"%SystemDrive%\\FrontAPC\\Host\\KeelHost.exe\" daemon FrontAPC"},
+        {"8.3 short name", "C:\\FRONTA~1\\Host\\KeelHost.exe daemon FrontAPC", {[INSTALL] = "FRONTA~1"}},
+        {"slashes and case", "\"c:/FRONTAPC/host/keelhost.EXE\" daemon FrontAPC"},
+        {"\\\\?\\ prefix", "\\\\?\\C:\\FrontAPC\\Host\\KeelHost.exe daemon FrontAPC"},
+        {"plain path", "C:\\FrontAPC\\Host\\KeelHost.exe daemon FrontAPC"}}) do
+    for _, state in ipairs({"stopped", "running"}) do
+        uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {state, HOST .. "\\KeelHost.exe"}},
+                   before = frontapcImage(case[2]), shortNames = case[3]})
+        check(QueryByKey("UninstallError") == "" and registry[lower(FRONTAPC_KEY)] == nil and serviceStates.FrontAPC == nil
+              and not exists(HOST) and getReg(PRODUCT_KEY, "InstallPath") == nil,
+              "FrontAPC as " .. case[1] .. " (" .. state .. "): stopped, removed, then Host deleted: " .. QueryByKey("UninstallError"))
+    end
+    install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, shortNames = case[3]})
+    frontapcImage(case[2])()
+    check(runSetup() == true and commandAt("service stop FrontAPC") ~= nil, "FrontAPC as " .. case[1] .. ": upgraded: " .. tostring(failed))
+end
+-- The marker lost, the record proven by FrontAPC running this Host\ in a %SystemDrive% spelling.
+install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, marker = false})
+frontapcImage("%SystemDrive%\\FrontAPC\\Host\\KeelHost.exe daemon FrontAPC")()
+check(RecordProvesPath(INSTALL) == true, "the %SystemDrive% service proves the record")
+-- A legacy HostVM.exe FrontAPC in a %SystemDrive% spelling is reconfigured in place.
+install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC})
+frontapcImage("%SystemDrive%\\FrontAPC\\Host\\HostVM.exe daemon FrontAPC")()
+check(runSetup() == true and commandAt("sc.exe config FrontAPC") ~= nil, "legacy HostVM.exe FrontAPC reconfigured: " .. tostring(failed))
+
+-- FrontAPC referring to Host\ without running its KeelHost: refused before anything, both ways.
+for _, image in ipairs({"C:\\FrontAPC\\Host\\tools\\other.exe daemon FrontAPC",
+                        "C:\\Windows\\System32\\cmd.exe /c C:\\FrontAPC\\Host\\KeelHost.exe",
+                        "%FRONTAPC_HOME%\\Host\\KeelHost.exe daemon FrontAPC",
+                        "C:\\FrontAPC\\Data\\..\\Host\\KeelHost.exe daemon FrontAPC",
+                        "\"C:\\FrontAPC\\Host\\KeelHost.exe daemon FrontAPC",
+                        "C:\\FrontAPC\\Host\\KeelHost daemon FrontAPC"}) do
+    uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = frontapcImage(image)})
+    check(QueryByKey("UninstallError"):find("ImagePath", 1, true) and uninstallerUntouched()
+          and serviceStates.FrontAPC == "running", "FrontAPC as " .. image .. ": uninstall refused: " .. QueryByKey("UninstallError"))
+    install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC})
+    frontapcImage(image)()
+    check(runSetup() == false and untouched(), "FrontAPC as " .. image .. ": setup refused: " .. tostring(failed))
+end
+-- FrontAPC whose wrapper settings name Host\ while ImagePath runs something elsewhere: refused too.
+uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = function()
+    setReg(FRONTAPC_KEY, "ImagePath", "C:\\Tools\\srvany.exe")
+    setReg(FRONTAPC_KEY .. "\\Parameters", "Application", HOST .. "\\KeelHost.exe")
+end})
+check(QueryByKey("UninstallError") ~= "" and uninstallerUntouched(), "FrontAPC wrapping Host\\: refused: " .. QueryByKey("UninstallError"))
+-- FrontAPC running another directory's KeelHost, nothing of it naming this Host\: never stopped or
+-- removed; Host\ goes.
+uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = frontapcImage("%SystemDrive%\\Other\\Host\\KeelHost.exe daemon FrontAPC")})
+check(QueryByKey("UninstallError") == "" and commandAt(SERVICE_COMMAND) == nil and registry[lower(FRONTAPC_KEY)] ~= nil
+      and not exists(HOST), "FrontAPC of another directory: kept, Host deleted")
+install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC})
+frontapcImage("C:\\FrontAPC\\HostBackup\\KeelHost.exe daemon FrontAPC")()
+check(runSetup() == false and failed:find("HostBackup", 1, true) and untouched(), "setup refuses FrontAPC of HostBackup\\: " .. tostring(failed))
+
+-- Before Host\ is deleted a fresh scan must find no service referring to it: a scan that fails then,
+-- or a service that refers to it then, keeps Host\ and the record.
+for _, mode in ipairs({"failafterremove", "referafterremove"}) do
+    uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, serviceList = mode})
+    check(QueryByKey("UninstallError") ~= "" and exists(HOST .. "\\KeelHost.exe") and getReg(PRODUCT_KEY, "InstallPath") == INSTALL
+          and getReg(UNINSTALL_KEY, "UninstallString") ~= nil and commandAt("service remove FrontAPC") ~= nil,
+          "rescan before deleting Host (" .. mode .. "): nothing deleted: " .. QueryByKey("UninstallError"))
+end
+-- Without Server no Host\ is deleted, so no rescan either.
+uninstall({installed = {"Common.Runtime", "FrontAPC.Modeler"}, recorded = {"Common.Runtime", "FrontAPC.Modeler"}, serviceList = "failafterremove"})
+check(QueryByKey("UninstallError") == "", "no Host\\ to delete: no rescan needed")
+
+-- P2: keys the scan cannot open. The service key, Parameters and anything below it, a key of a
+-- service's own, any read error other than access denied: the services are unknown.
+for _, locked in ipairs({{"FA2", "denied"}, {"FA2\\Parameters", "denied"}, {"FA2\\Parameters\\Sub", "denied"},
+                         {"FA2\\Custom", "denied"}, {"mpssvc\\Parameters\\AppCs", "error"},
+                         {"ExecutionContext\\Parameters\\Reserved\\ExecutionContextProfiles\\A\\B", "denied"},
+                         {"FA2\\Parameters\\Security", "denied"}}) do
+    local keys = {[locked[1]] = locked[2]}
+    uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, lockedKeys = keys})
+    check(QueryByKey("UninstallError"):lower():find(lower(locked[1]), 1, true) and uninstallerUntouched(),
+          "locked " .. locked[1] .. " (" .. locked[2] .. "): uninstall refused: " .. QueryByKey("UninstallError"))
+    install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, lockedKeys = keys})
+    check(runSetup() == false and untouched(), "locked " .. locked[1] .. ": setup refused")
+end
+-- The keys Windows locks that hold no program path are skipped, and logged.
+local WINDOWS_LOCKED = {["mpssvc\\Parameters\\AppCs"] = "denied", ["BTHPORT\\Parameters\\Keys"] = "denied",
+    ["mpssvc\\Parameters\\PortKeywords\\DHCP"] = "denied", ["NDIS\\Parameters\\Reserved"] = "denied",
+    ["ExecutionContext\\Parameters\\Reserved\\ExecutionContextProfiles\\Balanced"] = "denied",
+    ["PolicyAgent\\Parameters\\Cache"] = "denied", ["ADOVMPPackage\\Final"] = "denied",
+    ["FA2\\Security"] = "denied", ["FA3\\Parameters"] = "gone"}
+uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, lockedKeys = WINDOWS_LOCKED})
+local skippedLogged = 0
+for _, line in ipairs(logs) do if line:find("Service scan: skipped", 1, true) then skippedLogged = skippedLogged + 1 end end
+check(QueryByKey("UninstallError") == "" and not exists(HOST) and skippedLogged >= 9,
+      "Windows' own locked keys skipped and logged (" .. skippedLogged .. "): " .. QueryByKey("UninstallError"))
+install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, lockedKeys = WINDOWS_LOCKED})
+check(runSetup() == true, "and setup goes on: " .. tostring(failed))
+
+-- P3: the messages name where the value is.
+uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = function()
+    serviceCase.fa2 = "FA2"
+    setReg(SERVICES_KEY .. "FA2\\Parameters", "Application", "%TOOLS%\\x.exe")
+end})
+check(QueryByKey("UninstallError"):find("parameters\\application = %TOOLS%\\x.exe", 1, true), "where the unverifiable value is: " .. QueryByKey("UninstallError"))
+
+-- The service as configured is checked by the same judgement: KeelHost not registering it, or sc.exe
+-- not changing a legacy HostVM.exe service, fails setup.
+install({args = {s = true}, failServiceConfig = true})
+check(runSetup() == false and (errors[#errors] or ""):find("KeelHost.exe", 1, true), "service not configured: setup fails: " .. tostring(errors[#errors]))
+install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, failServiceConfig = true})
+frontapcImage("%SystemDrive%\\FrontAPC\\Host\\HostVM.exe daemon FrontAPC")()
+check(runSetup() == false and commandAt("sc.exe config FrontAPC") ~= nil and (errors[#errors] or ""):find("KeelHost.exe", 1, true),
+      "legacy service not reconfigured: setup fails: " .. tostring(errors[#errors]))
+
+-- Both scripts' copies of the shared judgements, called directly (setup's second gate,
+-- CheckServiceOwner, would hide a fault in its copy of ServiceOwnershipProblem).
+local STRINGS = {SERVICE_UNCERTAIN = "uncertain %s", SERVICE_OTHER_RECORDED = "recorded %s", SERVICE_OTHER = "other %s %s %s",
+                 SERVICE_UNVERIFIED = "unverified %s %s %s", SERVICE_UNRECORDED = "unrecorded %s %s", SERVICE_STILL_REFERS = "still %s %s %s"}
+for _, load in ipairs({function(o) install(o) end, function(o) uninstall(o) end}) do
+    load({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC, serviceList = "fails"})
+    check((ServiceOwnershipProblem(PRODUCT_KEY, HOST, STRINGS) or ""):find("^uncertain"), "scan failure: uncertain")
+    check((HostStillServed(HOST, STRINGS) or ""):find("^uncertain"), "rescan failure: uncertain")
+    load({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC})
+    setReg(PRODUCT_KEY, "ServiceName", "FrontAPC") service("FrontAPC", "running", HOST .. "\\KeelHost.exe")
+    frontapcImage("C:\\FrontAPC\\Host\\tools\\other.exe daemon FrontAPC")()
+    check((ServiceOwnershipProblem(PRODUCT_KEY, HOST, STRINGS) or ""):find("^unverified FrontAPC"), "FrontAPC running other.exe: unverified")
+    check((HostStillServed(HOST, STRINGS) or ""):find("^still FrontAPC"), "rescan: FrontAPC still refers")
+    load({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC})
+    setReg(PRODUCT_KEY, "ServiceName", "FrontAPC") service("FrontAPC", "running", HOST .. "\\KeelHost.exe")   -- the uninstaller fixture already ran PreSetup
+    check(ServiceOwnershipProblem(PRODUCT_KEY, HOST, STRINGS) == nil and ServiceRunsHost(ServiceScan(HOST)) == "keelhost",
+          "FrontAPC running Host\\KeelHost.exe: certain")
+    registry[lower(FRONTAPC_KEY)] = nil
+    check(HostStillServed(HOST, STRINGS) == nil, "rescan: nothing refers any more")
+    serviceCase.fa2 = "FA2"
+    setReg(SERVICES_KEY .. "FA2", "ImagePath", HOST .. "\\KeelHost.exe daemon FA2")
+    check((HostStillServed(HOST, STRINGS) or ""):find("^still FA2"), "rescan: another service still refers")
 end
 
 print("FrontAPCSetup: " .. count .. " cases passed")
