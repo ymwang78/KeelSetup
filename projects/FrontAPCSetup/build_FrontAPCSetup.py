@@ -34,6 +34,7 @@ The archives, the staging directory and the installer are build outputs (ignored
 import argparse
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -457,6 +458,13 @@ def collect_python_files(python_dir):
     return files
 
 
+# The directories of a package_windows.ps1 deployment: Qt plugin folders, translations, licenses and
+# KeelDeck's plugins. Anything else in --deck-dir (a stray build tree, a second plugin folder) fails
+# the build instead of being packed.
+DECK_SUBDIRS = {"plugins", "platforms", "styles", "imageformats", "iconengines", "tls", "generic",
+                "networkinformation", "translations", "license"}
+
+
 def collect_deck_files(deck_dir):
     """Stage the KeelDeck deployment prepared by tools/package_windows.ps1, with SoftSensorPlugin only."""
     required = ("KeelDeck.exe", "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf",
@@ -467,6 +475,10 @@ def collect_deck_files(deck_dir):
         if not path.is_file() or path.name.startswith("."):
             continue
         relative = path.relative_to(deck_dir)
+        # Only license/ nests (per-component license folders); the Qt plugin folders are flat.
+        if len(relative.parts) > 1 and (relative.parts[0] not in DECK_SUBDIRS
+                                        or (len(relative.parts) > 2 and relative.parts[0] != "license")):
+            raise SystemExit(f"{deck_dir}: unexpected {relative.as_posix()} (not part of a package_windows.ps1 deployment)")
         if len(relative.parts) == 2 and relative.parts[0] == "plugins" and path.name not in DECK_PLUGINS:
             raise SystemExit(f"{deck_dir}: unexpected KeelDeck plugin {path.name} (FrontAPC ships {', '.join(DECK_PLUGINS)} only)")
         if relative.parts[0] == "license" or path.suffix.lower() in (".dll", ".qm"):
@@ -674,23 +686,111 @@ def pack(components, seven_zip, stage_root=STAGE_ROOT):
     return archive_hashes
 
 
-def verify_embedded_server_archive(installer_path, expected_sha256,
-                                   res_type=SERVER_RESOURCE_TYPE, res_id=SERVER_RESOURCE_ID):
-    """The INSTALLSOFT server archive embedded in Install.exe is the verified 7z of this build."""
+def verify_embedded_archive(installer_path, archive, res_id, expected_sha256, res_type=SERVER_RESOURCE_TYPE):
+    """The INSTALLSOFT archive embedded in Install.exe is the verified 7z of this build."""
     embedded = read_pe_resource(installer_path, res_type, res_id)
     actual_sha256 = hashlib.sha256(embedded).hexdigest()
     if actual_sha256 != expected_sha256:
         raise SystemExit(
-            f"{installer_path} embedded {res_type}/{res_id} ({SERVER_ARCHIVE_NAME}) digest "
+            f"{installer_path} embedded {res_type}/{res_id} ({archive}) digest "
             f"{actual_sha256} does not match this build's verified archive {expected_sha256}"
         )
-    print(f"Verified embedded {SERVER_ARCHIVE_NAME} in {Path(installer_path).name} "
-          f"(sha256={actual_sha256[:16]}...)")
+    print(f"Verified embedded {archive} in {Path(installer_path).name} (sha256={actual_sha256[:16]}...)")
 
 
-def publish_installer(installer_path, target_path, expected_version, expected_server_sha256):
-    """Copy Install.exe into a unique temp file next to target_path, verify its version and embedded
-    server archive on that copy, and atomically publish it."""
+def verify_embedded_archives(installer_path, archive_ids, archive_hashes):
+    """Every component archive (archive name -> resource ID), not only the server's."""
+    for archive, res_id in sorted(archive_ids.items(), key=lambda item: item[1]):
+        verify_embedded_archive(installer_path, archive, res_id, archive_hashes[archive])
+
+
+def verify_embedded_server_archive(installer_path, expected_sha256,
+                                   res_type=SERVER_RESOURCE_TYPE, res_id=SERVER_RESOURCE_ID):
+    verify_embedded_archive(installer_path, SERVER_ARCHIVE_NAME, res_id, expected_sha256, res_type)
+
+
+# The CodeView record a linker writes: "RSDS", a 16-byte GUID, a 4-byte age, then the PDB path.
+CODEVIEW_RECORD = re.compile(rb"RSDS.{20}([^\x00]{1,512})\x00", re.S)
+
+
+def pdb_paths(pe_path):
+    """The PDB paths recorded in a PE file's debug data."""
+    return [m.group(1).decode("utf-8", "replace") for m in CODEVIEW_RECORD.finditer(Path(pe_path).read_bytes())
+            if m.group(1).lower().endswith(b".pdb")]
+
+
+def is_build_machine_path(path):
+    return re.match(r"^([A-Za-z]:)?[\\/]", path) is not None
+
+
+def check_own_pdb_paths(pe_paths):
+    """This project's own executables (Install.exe, UnInstall.exe) name only their PDB file, never
+    a directory of the build machine (/PDBALTPATH:%_PDB% in the Release link options)."""
+    for pe_path in pe_paths:
+        leaked = [path for path in pdb_paths(pe_path) if is_build_machine_path(path)]
+        if leaked:
+            raise SystemExit(f"{pe_path} records the build machine's PDB path {leaked[0]}: link with /PDBALTPATH:%_PDB%")
+        print(f"Debug record of {Path(pe_path).name}: {', '.join(pdb_paths(pe_path)) or 'none'}")
+
+
+def staged_pdb_paths(stage_root=STAGE_ROOT):
+    """Staged binaries from other builds (KeelHost, FrontSensor, KeelDeck, Qt) whose debug record
+    names a directory: listed in the build manifest, since this setup cannot relink them."""
+    found = {}
+    for path in sorted(Path(stage_root).rglob("*")):
+        if path.suffix.lower() in (".exe", ".dll", ".pyd") and path.is_file():
+            leaked = [p for p in pdb_paths(path) if is_build_machine_path(p)]
+            if leaked:
+                found[path.relative_to(stage_root).as_posix()] = leaked[0]
+    return found
+
+
+def write_build_manifest(target, version, args, archive_hashes, installer_path, foreign_pdb_paths):
+    """FrontAPCSetup_<version>.manifest.json next to the installer: the inputs this build used (path,
+    file version, SHA-256), the archives' and the installer's digests, and the binaries whose debug
+    record names a build directory. It records what the build machine provided; it is not shipped."""
+    def describe(path):
+        path = Path(path)
+        try:
+            version = file_version(path)  # KeelHost.exe, for one, carries no version resource
+        except (ValueError, OSError):
+            version = None
+        return {"path": str(path), "version": version, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    inputs = {
+        "KeelHost.exe": args.host_dir / "KeelHost.exe",
+        "zce.dll": args.host_dir / "zce.dll",
+        "kh_frontsensor.dll": args.module_dir / "kh_frontsensor.dll",
+        "frontsensor_scripthost.exe": args.module_dir / "frontsensor_scripthost.exe",
+        "frontsensorctrl.exe": args.fs_bin / "frontsensorctrl.exe",
+        "frontsensor_paracmp.exe": args.fs_bin / "frontsensor_paracmp.exe",
+        "python313.dll": args.python_dir / "python313.dll",
+        "KeelDeck.exe": args.deck_dir / "KeelDeck.exe",
+        "keeldeck_core.dll": args.deck_dir / "keeldeck_core.dll",
+        "SoftSensorPlugin.dll": args.deck_dir / "plugins" / "SoftSensorPlugin.dll",
+        "FrontSensor.exe": args.modeler_exe,
+        "Qt6Core.dll (modeler)": args.qt_dir / "bin" / "Qt6Core.dll",
+        "vc_redist.x64.exe": args.vc_redist,
+    }
+    commit = subprocess.run(["git", "-C", str(SETUP_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
+    dirty = subprocess.run(["git", "-C", str(SETUP_ROOT), "status", "--porcelain", "--", "."], capture_output=True, text=True)
+    manifest = {
+        "version": version,
+        "setup_commit": commit.stdout.strip() or None,
+        "setup_tree_modified": bool(dirty.stdout.strip()),
+        "inputs": {name: describe(path) for name, path in inputs.items()},
+        "archives": archive_hashes,
+        "installer": {"name": Path(target).name, "sha256": hashlib.sha256(Path(installer_path).read_bytes()).hexdigest()},
+        "binaries_with_build_paths": foreign_pdb_paths,
+    }
+    path = Path(target).with_suffix(".manifest.json")
+    path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"Build manifest {path}")
+    return path
+
+
+def publish_installer(installer_path, target_path, expected_version, archive_ids, archive_hashes):
+    """Copy Install.exe into a unique temp file next to target_path, verify its version, its debug
+    record and every embedded archive on that copy, and atomically publish it."""
     target_path = Path(target_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=target_path.parent, prefix=f".{target_path.stem}-", suffix=".exe.tmp")
@@ -702,7 +802,8 @@ def publish_installer(installer_path, target_path, expected_version, expected_se
         actual_version = file_version(tmp_path)
         if actual_version != expected_version:
             raise SystemExit(f"{tmp_path} has version {actual_version}, expected {expected_version}")
-        verify_embedded_server_archive(tmp_path, expected_server_sha256)
+        check_own_pdb_paths([tmp_path])
+        verify_embedded_archives(tmp_path, archive_ids, archive_hashes)
         os.replace(tmp_path, target_path)
         published = True
     finally:
@@ -782,6 +883,7 @@ def main():
         originals = write_versions(version, vc_redist_version)
         try:
             msbuild(msbuild_exe, r"src\UnInstall", args.platform_toolset)
+            check_own_pdb_paths([OUTPUT_DIR / "UnInstall.exe"])
 
             print("\n== 2. Stage")
             check_module_xml(args.module_dir / "module.xml", MODULE_NAME)
@@ -800,6 +902,11 @@ def main():
 
             print("\n== 4. Pack")
             archive_hashes = pack(components, seven_zip, STAGE_ROOT)
+            archive_ids = {c.archive: c.res_id for c in components}
+            foreign_pdb_paths = staged_pdb_paths(STAGE_ROOT)
+            if foreign_pdb_paths:
+                print(f"{len(foreign_pdb_paths)} staged binaries from other builds record a build directory "
+                      "in their debug data (listed in the build manifest)")
             if args.stage_only:
                 return
 
@@ -810,7 +917,8 @@ def main():
 
         installer = OUTPUT_DIR / "Install.exe"
         target = args.output_dir / f"FrontAPCSetup_{version}.exe"
-        publish_installer(installer, target, version, archive_hashes[SERVER_ARCHIVE_NAME])
+        publish_installer(installer, target, version, archive_ids, archive_hashes)
+        write_build_manifest(target, version, args, archive_hashes, target, foreign_pdb_paths)
         print(f"\n=> {target} ({target.stat().st_size // (1024 * 1024)} MiB)")
 
 

@@ -88,49 +88,91 @@ Clash 默认代理端口 7890/7891。fs01 的实例 RPC 端口由 KeelHost 分�
 选 Python 会带上 Server，取消 Server 会同时取消 Python。完成页的 Run 按钮打开本次安装目录里的 KeelDeck。
 完成页还可以勾选“把命令行工具目录加入 PATH”（`<安装目录>\Tools`），只在装了 Tools 时显示。
 
+## 只装一份，只装进属于 FrontAPC 的目录
+
+FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个服务、一套注册表项、快捷方式和卸载程序。
+卸载程序会删除登记目录下的程序子目录，所以安装程序只往能证明属于 FrontAPC 的目录里装。在改目录权限、停进程、
+解压之前先做下面这些检查，任何一项不过都直接失败，什么都不改：
+
+- **已经装了一份**：`HKLM\Software\FrontAPC` 里登记了目录，并且那里的 `Uninstall\UnInstall.exe` 或登记的服务
+  还在。这时只能装回同一个目录、用同一个服务名（即升级或修复）；换 `/path=`、`/service=`、或在界面上换目录
+  都会被拒绝。如果登记的安装已经被手工删掉（卸载程序和服务都不在了），登记不再阻止新安装。
+- **与其他产品的目录重叠**：拒绝与其他产品登记的安装目录相同、在它下面、或包含它的目录。这些登记包括
+  `Software\TaijiControl` 的 `InstallPath`（TaijiMPC 5/6，默认 `C:\TaijiControl`）、`Software\TaijiControl\KeelBase`
+  （KeelBaseSetup）、`Software\ZJU`（Rto）。
+- **首次装进的目录必须是空的**：目录可以不存在、是空的、或只有之前卸载留下的 `Data\`；有别的文件或子目录就拒绝，
+  提示里列出前几个。这样 KeelBase 的根目录（有 `Host\`、`Uninstall\`）即使没登记也装不进去。
+
+检查通过后，先把安装目录、服务名和所选组件登记到 `HKLM\Software\FrontAPC`，再解压。之后哪一步失败，
+目录都已经登记为 FrontAPC 的：重新运行安装包会按升级修复，卸载程序也能把它卸掉。
+
 ## 安装做了什么
 
-与 KeelBaseSetup 相同的部分（服务归属检查、`FilePathSecure` 加固目录、停服务、解压、`keelhost.xml`
-种子与旧 `hostvm.xml` 迁移、VC++ 运行库和 OPC 核心组件按需安装、启动后观察 5 秒）细节见
-`projects/KeelBaseSetup/README.md`。FrontAPC 不同的地方：
+与 KeelBaseSetup 相同的部分（服务归属检查、`FilePathSecure` 加固目录、解压、`keelhost.xml` 种子与旧
+`hostvm.xml` 迁移、启动后观察 5 秒）细节见 `projects/KeelBaseSetup/README.md`。FrontAPC 不同的地方：
 
-1. 实例片段是 `keelhost.d\020-frontsensor.xml`（`vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm"`）。
+1. **解压前停干净**：
+   - 先结束本安装目录里要替换的程序：KeelDeck、FrontSensor.exe、frontsensorctrl、frontsensor_paracmp。
+   - 再停服务，并向服务控制管理器确认它已经停下（最多等 30 秒）；状态查不到也算失败。
+   - 最后结束 `Host\` 里残留的 KeelHost、HostVM 和 frontsensor_scripthost 进程。
+
+   任何一步失败都会报错退出，这时还没有解压，文件都没动；关掉相关程序或停掉服务后重新运行即可。
+2. 实例片段是 `keelhost.d\020-frontsensor.xml`（`vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm"`）。
    `vmpath` 必须有，现在的 KeelHost 不接受缺 `vmpath` 的 `subvm_info`。片段已存在，或者现场在主配置或别的
-   片段里已经声明了 fs01，就不生成。
-2. 没有数据库默认端口这一步（KeelBase 的 `kbase_server.json`）。
-3. 装完服务、读回 `ImagePath` 核对后，用 `%SystemRoot%\System32\sc.exe` 设服务的显示名和描述。KeelHost 注册
-   服务时显示名就是服务名、没有描述。用 `/service=` 装的第二份，显示名带上服务名，比如
-   `FrontAPC Server (FrontAPC2)`。
-4. 注册表只写 `HKLM\Software\FrontAPC`（`InstallPath`、`Version`、`ServiceName`、各快捷方式路径、
-   `StartMenuDir`、`Components\<组件>`）和卸载项。`Software\TaijiControl` 不读也不写。
-5. 快捷方式：公共桌面放 KeelDeck 和 Modeler 两个，公共开始菜单 `Programs\FrontAPC\` 放 KeelDeck、Modeler、
-   卸载三个。只给本次安装后存在的组件建。路径记在 `HKLM\Software\FrontAPC` 里。同名快捷方式已存在、又不是
-   本安装程序建的，就不覆盖。
+   片段里已经声明了 fs01，就不生成。没有数据库默认端口这一步（KeelBase 的 `kbase_server.json`）。
+3. 解压完先写完整登记（版本、卸载项），再装运行库：
+   - VC++ 运行库：注册表里的版本低于随包版本才装，装完重读注册表，版本还不够就报失败。
+   - OPC 核心组件：64 位、32 位两半分别检查，缺哪半装哪半，装完重新检查 COM 注册和文件，仍不可用就报失败。
+
+   安装程序拿不到这些程序的退出码，所以以装完后的实际状态为准。需要重启（3010）时注册表照样会更新。
+4. 装完服务、读回 `ImagePath` 核对后，用 `%SystemRoot%\System32\sc.exe` 设服务的显示名 `FrontAPC Server`
+   和描述（KeelHost 注册服务时显示名就是服务名、没有描述），然后启动服务并观察。
+5. 注册表只写 `HKLM\Software\FrontAPC` 和卸载项，`Software\TaijiControl` 不读也不写。登记的内容有：
+   `InstallPath`、`Version`、`ServiceName`、各快捷方式路径、`StartMenuDir`、`Components\<组件>`；
+   本安装程序把 Tools 加进 PATH 时，再写 `ToolsPathAdded=1`。
+6. 快捷方式：公共桌面放 KeelDeck 和 Modeler 两个，公共开始菜单 `Programs\FrontAPC\` 放 KeelDeck、Modeler、
+   卸载三个。只给本次安装后存在的组件建，路径记在注册表里。同名快捷方式已存在、又不是本安装程序建的，就不覆盖。
+7. PATH：完成页勾选了才加 `<安装目录>\Tools`。PATH 里原来就有这一项时，安装程序不加也不登记，卸载时也不删。
+
+失败与修复：上面任何一步失败，安装程序都如实报错，静默安装的退出码非 0。安装程序不会把文件回滚到旧版本，
+修复方法是排除原因后重新运行同一个安装包（同一目录、同一服务名），它按升级流程重装并启动服务。
 
 ## 命令行
 
 ```
 FrontAPCSetup_1.26.12.24.exe /s                                    静默安装，失败时退出码非 0
-FrontAPCSetup_1.26.12.24.exe /s /path=D:\FrontAPC                  安装目录
-FrontAPCSetup_1.26.12.24.exe /s /service=FrontAPC2                 服务名（同一台机器装第二份时用）
+FrontAPCSetup_1.26.12.24.exe /s /path=D:\FrontAPC                  首次安装的目录（必须为空或不存在）
 FrontAPCSetup_1.26.12.24.exe /s /components=FrontAPC.Modeler       只装指定的组/组件（及必装组件）
 FrontAPCSetup_1.26.12.24.exe /s /components=FrontAPC.KeelDeck,FrontAPC.Tools
-UnInstall.exe /s                                                   静默卸载
+UnInstall.exe /s                                                   静默卸载，失败时退出码 1
 ```
 
-同一台机器装第二份时，除了 `/service=`，还要在它的 `Host\keelhost.xml` 里换端口。
+`/service=<名称>` 只在首次安装时可用，用来换服务名；之后的升级必须用同一个服务名。FrontAPC 不支持同一台
+机器装第二份。
 
 ## 卸载
 
-`<安装目录>\Uninstall\UnInstall.exe`（“应用和功能”里的 FrontAPC 指向它，需要管理员权限）：
+`<安装目录>\Uninstall\UnInstall.exe`（“应用和功能”里的 FrontAPC 指向它，需要管理员权限）。只删能证明属于
+FrontAPC 的东西，每一步都核对结果：
 
-- 服务运行的是本安装目录的 KeelHost 时，停止并删除它；别处安装的同名服务不碰，其他产品的服务也不碰。
-- 先结束本安装目录里的 KeelDeck、FrontSensor.exe、frontsensorctrl，再删除 `Host\`、`Deck\`、`Modeler\`、
-  `Tools\`、`Redist\`、`Uninstall\`。
-- `Data\`（实例工程和数据）保留；安装目录空了才删除。OPC Core Components 和 VC++ 运行库不卸载。
-- 删除记录过的快捷方式（只删公共桌面和公共开始菜单下的），`Programs\FrontAPC\` 空了就删。
-- 删除 `HKLM\Software\FrontAPC`、卸载项，以及 PATH 里的 `<安装目录>\Tools`。
-- KeelDeck 的用户设置（`HKCU\Software\FrontAPC\FrontAPC`，有子键）保留，与 KeelBaseSetup 相同。
+1. 没有 `HKLM\Software\FrontAPC` 的登记，或者卸载程序不在登记的目录里，就报错退出，什么都不删。
+2. 先结束本安装目录里的 KeelDeck、FrontSensor.exe、frontsensorctrl、frontsensor_paracmp。
+3. 服务运行的是本安装目录的 KeelHost 时：
+   - 停止它，并确认已经停下（最多等 30 秒）；
+   - 结束 `Host\` 里残留的进程；
+   - 删除服务，并确认已经删掉（最多等 10 秒；如果“服务”管理工具开着，服务会停在“标记为删除”）。
+
+   别处安装的同名服务、其他产品的服务都不碰。
+4. 只删除登记过的组件对应的程序目录：Server/Python 对应 `Host\`，KeelDeck 对应 `Deck\`，Modeler 对应 `Modeler\`，
+   Tools 对应 `Tools\`，运行库/OPC 对应 `Redist\`。`Host\keelhost.xml` 和 `keelhost.d\` 里现场改过的配置会随
+   `Host\` 一起删掉，需要保留的话先备份。`Data\`（实例工程和数据）保留，安装目录空了才删。OPC Core Components
+   和 VC++ 运行库不卸载。
+5. 删除登记过的快捷方式（只删公共桌面和公共开始菜单下的），`Programs\FrontAPC\` 空了就删。
+6. 只在登记了 `ToolsPathAdded=1` 时从 PATH 删去 `<安装目录>\Tools`。最后删除 `HKLM\Software\FrontAPC` 和卸载项。
+
+失败与重试：第 1–5 步任何一步失败（服务停不下、删不掉，文件被占用删不掉），卸载就停在那一步并报错，静默卸载
+的退出码为 1。登记、卸载项和卸载程序本身都保留，排除原因后重新运行卸载程序即可，已经完成的步骤会跳过。
+KeelDeck 的用户设置（`HKCU\Software\FrontAPC\FrontAPC`，有子键）保留，与 KeelBaseSetup 相同。
 
 ## 构建
 
@@ -145,6 +187,7 @@ UnInstall.exe /s                                                   静默卸载
 | Python 标准库 | python.org 的 Python 3.13 x64 | `--python-dir`（运行本脚本的 Python） |
 | KeelDeck 部署目录 | `apps/KeelDeck`：`keeldeck_core` **加 `/p:KeelDeckEnableKeelConSignIn=false`**；`SoftSensorPlugin` 由 `modules/FrontSensor/plugin` 编；再用 `tools/package_windows.ps1 -Branding <本目录>/dist/branding-frontapc.ini` 装配 | `--deck-dir` |
 | 离线建模工具 | `cmake -S modules/FrontSensor/modeler`（Ninja，Release，链 KeelDeck 的 libQWT） | `--modeler-exe`（必填）、`--modeler-ts` |
+| Modeler 的 Qt | Qt 6.10.3 msvc2022_64 | `--qt-dir`（默认 `C:\Qt\6.10.3\msvc2022_64`） |
 | OPC 核心组件 | `apps/KeelDeck/bin/x64/Common/opc` | `--opc-dir` |
 | VC++ 运行库 | Visual Studio 自带的 `vc_redist.x64.exe` | `--vc-redist` |
 
@@ -155,8 +198,11 @@ python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <
 
 脚本依次做这些事：
 
-1. 编 UnInstall.exe。
-2. 把各组件暂存到 `bin\stage\<包>\`，Modeler 用 windeployqt 部署，编译 `.qm`。
+1. 编 UnInstall.exe，并检查它的调试记录只写 `UnInstall.pdb`，不带打包机上的目录（Release 链接加了
+   `/PDBALTPATH:%_PDB%`；Install.exe 同样处理）。
+2. 把各组件暂存到 `bin\stage\<包>\`，Modeler 用 windeployqt 部署，编译 `.qm`。收集范围是固定的：
+   - Python 只收 `Lib\`、`DLLs\` 下的标准库，不收 site-packages、test 等；
+   - Deck 只收 package_windows.ps1 部署出来的那几个子目录，多出别的目录就报错。
 3. 检查以下各项，有一项不过就失败：
    - OpenSSL 成对、同版本、不低于 3.5.6；
    - 所有 EXE/DLL 的导入都能解析；
@@ -164,9 +210,19 @@ python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <
    - `Host\modules\` 里只有 FrontSensor 和 WinPy313；
    - `KeelHost.exe module check` 要输出 `ok FrontSensor` 和 `ok instance fs01 (FrontSensor)`；
    - KeelDeck 只带 SoftSensorPlugin，`keeldeck_core.dll` 已关掉 KeelCon 登录。
-4. 打 7z 包，编 Install.exe，核对内嵌的 Server 包，再把安装包放到 `bin\x64\Release\`。
+4. 打 7z 包并核对包内成员。编 Install.exe，在它的临时副本上做三项核对：版本号、调试记录、**全部 7 个**内嵌包
+   与本次打出的包逐个比 SHA-256。核对都通过后，再把安装包放到 `bin\x64\Release\`。
+5. 在安装包旁边写 `FrontAPCSetup_<版本>.manifest.json`，内容包括：
+   - 本次用到的各输入的路径、文件版本、SHA-256；
+   - 7 个包和安装包的 SHA-256；
+   - 打包仓的提交号，以及工作区有没有未提交的改动；
+   - 其他构建产出的二进制里，调试记录带打包机目录的那些。
 
-7z 包、暂存目录和安装包都不入库。
+   这份清单不随包发布。
+
+导入检查是静态的，查的是导入表在打包机上能否解析。打包机上有的 System32、Python、Qt、VC 运行库，在目标机器上
+未必一样，动态加载的依赖（比如 `kbase://` 要的 `kbase_client.dll`）也查不到。这些还要靠在干净机器上实装验收。
+7z 包、暂存目录、安装包和清单都不入库。
 
 ## 测试
 
@@ -174,16 +230,22 @@ python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <
 lua tests/test_frontapc_setup.lua
 ```
 
-用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`）。覆盖的内容：
+用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 90 个用例。覆盖的内容：
 
 - 默认选择与组件依赖；
-- 默认目录 `C:\FrontAPC`，并且另一厂商的 `Software\TaijiControl` 不影响默认目录；
-- 服务归属检查；
-- fs01 片段的生成与跳过；
-- 服务装好后用 System32 的 sc.exe 设显示名和描述，第二份服务的显示名；
-- 注册表只写 `Software\FrontAPC`，Publisher 是 FrontAPC；
-- 五个快捷方式及其记录、开始菜单目录，不覆盖别人的快捷方式；
-- 卸载：服务、目录、快捷方式、注册表、PATH，`Data\` 保留，其他产品的服务和键不碰。
+- 目录归属：
+  - 只装建模器、选 KeelBase 根目录时直接失败，不改权限、不停进程、不写注册表；
+  - 拒绝其他产品目录下的路径和有外来文件的目录，只有 `Data\` 的目录可以装；
+  - 解压前就写好登记，中断后可以修复；
+- 单实例：已有一份时换目录、换服务名都被拒绝，第一份的登记保持不变；登记的安装已被手工删掉时不阻止新安装；
+- 解压前停干净：服务停不下、脚本宿主或 paracmp 关不掉时不解压；
+- VC++ 运行库、OPC 核心组件装完仍不可用时报失败，此时安装已登记、可修复；
+- PATH 只登记本安装程序新加的那一项；
+- 服务归属检查、fs01 片段、服务显示名和描述、注册表只写 `Software\FrontAPC`、快捷方式及其记录；
+- 卸载：
+  - 只删登记过的组件的目录；
+  - 没有登记、服务停不下、删不掉、残留进程关不掉、目录删不掉时都报错，登记和卸载项保留；删不掉的情况重跑一次能卸完；
+  - PATH 只删自己加的那一项，`Data\` 保留，其他产品的服务和键不碰。
 
 ## 已知限制
 
@@ -225,3 +287,27 @@ FrontSensor origin/main 432acb4（后端、插件、建模器）、Python 3.13.1
   - 全新机器上真正安装 VC++ 运行库和 OPC 核心组件（本机已有，按检查跳过）；
   - 界面上的自定义安装页（组件勾选）和卸载确认框；
   - 以普通用户身份写安装目录。
+
+### 评审 Round 1 修复后复测（2026-12-24，同一台机器，HostVM、KeelBase 服务全程 Running）
+
+- **拒绝不属于 FrontAPC 的目录**：以下三种都是退出码 1，注册表不写，目标目录不建：
+  - `/s /path=C:\KeelCon\KeelBase /components=FrontAPC.Modeler`：KeelBase 根目录的 ACL 和文件列表（含修改时间）前后一致，没有建 `Modeler\`；
+  - 装进有外来文件的目录；
+  - 装进 `C:\TaijiControl\FrontAPC`：日志提示与 `C:\TaijiControl` 重叠。
+- **首次安装**：先在系统 PATH 里加了 `C:\FrontAPC\Tools`，再 `/s` 安装。退出码 0，服务 Running，fs01 deployed。
+  7 个组件都登记了；PATH 那一项原来就有，所以没有登记 `ToolsPathAdded`。
+- **单实例**：
+  - `/s /path=<另一目录>`：退出码 1，目录没建，登记仍是 `C:\FrontAPC`；
+  - `/s /service=FrontAPC2`：退出码 1，没有 FrontAPC2 服务，原服务照常 Running。
+- **升级**：`/s` 退出码 0，服务进程换了（PID 35160 → 15332），Running。日志里 VC++ 运行库、OPC 两半都按检查跳过。
+- **卸载失败与重试**：
+  - 另一进程独占打开 `Deck\branding.ini` 时 `UnInstall.exe /s` 退出码 1。服务已删、`Host\` 已删，`Deck\`
+    删不掉就停在这一步，登记、卸载项、快捷方式、卸载程序都还在。
+  - 释放文件后再运行卸载，退出码 0，只剩 `Data\`，登记、卸载项、快捷方式、开始菜单目录都清掉。
+  - 原来就有的 PATH 项没有被删。
+- **构建**：
+  - UnInstall.exe、Install.exe 的调试记录只写文件名（`UnInstall.pdb`、`Install.pdb`）；
+  - 7 个内嵌包逐个核对 SHA-256 一致，清单里列出了 94 个带打包机目录的外来二进制。
+- **没测**：
+  - 服务停不下、服务删不掉（标记为删除）、VC/OPC 装完仍不可用：本机造不出这些情况，只有 Lua 用例覆盖；
+  - 干净机器上的实装。

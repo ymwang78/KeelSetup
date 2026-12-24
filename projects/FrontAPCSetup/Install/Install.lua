@@ -91,6 +91,13 @@ local _strResourceCN = {
 	PROCESS_NOT_STOPPED = "无法关闭 %s（错误 %s）。请退出该程序后重试",
 	SERVICE_NOT_STARTED = "FrontAPC 服务 %s 没有启动起来（状态 %s），请查看 %s 下的日志",
 	SERVICE_CONFIG_FAILED = "无法更新 FrontAPC 服务 %s 的可执行路径为 %s，请检查服务状态后重试",
+	SERVICE_NOT_STOPPED = "FrontAPC 服务 %s 没有停下来（状态 %s），没有改动任何文件。请停止该服务后重试",
+	ALREADY_INSTALLED_PATH = "FrontAPC 已安装在 %s，一台机器只能装一份。请装到该目录（升级或修复），或先卸载它",
+	ALREADY_INSTALLED_SERVICE = "FrontAPC 已用服务名 %s 安装，一台机器只能装一份。升级或修复时不能换服务名",
+	PATH_OVERLAPS = "安装目录 %s 与其他产品的安装目录 %s 重叠，请换一个目录",
+	PATH_NOT_EMPTY = "安装目录 %s 里已有不属于 FrontAPC 的内容（%s）。请选择一个空目录或新目录",
+	VC_FAILED = "VC++ 运行库安装后版本仍为 %s（需要 %s），请手动运行 %s 后重新运行安装程序",
+	OPC_FAILED = "OPC 核心组件（%s）安装后仍不可用，请手动运行 %s 后重新运行安装程序",
 	REQUIRED = "必装",
 	INSTALLED = "已安装",
 	INSTALLED_VERSION = "已安装版本 %s",
@@ -124,6 +131,13 @@ local _strResourceEN = {
 	PROCESS_NOT_STOPPED = "Could not stop %s (error %s). Close the program and try again",
 	SERVICE_NOT_STARTED = "The FrontAPC service %s did not start (state %s); see the logs in %s",
 	SERVICE_CONFIG_FAILED = "Could not configure the FrontAPC service %s to run %s; check the service state and try again",
+	SERVICE_NOT_STOPPED = "The FrontAPC service %s did not stop (state %s); no file was changed. Stop the service and try again",
+	ALREADY_INSTALLED_PATH = "FrontAPC is already installed in %s, and a machine has only one. Install into that directory (upgrade or repair), or uninstall it first",
+	ALREADY_INSTALLED_SERVICE = "FrontAPC is already installed with the service name %s, and a machine has only one. An upgrade or repair keeps the service name",
+	PATH_OVERLAPS = "The install path %s overlaps the install path %s of another product; choose another directory",
+	PATH_NOT_EMPTY = "The install path %s already holds files that are not FrontAPC's (%s). Choose an empty or new directory",
+	VC_FAILED = "After installing the VC++ runtime its version is still %s (needs %s). Run %s by hand, then run setup again",
+	OPC_FAILED = "The OPC Core Components (%s) are still unusable after installing them. Run %s by hand, then run setup again",
 	REQUIRED = "required",
 	INSTALLED = "installed",
 	INSTALLED_VERSION = "Installed version %s",
@@ -858,8 +872,8 @@ function DescribeService(name)
         return
     end
     local sc = '"' .. Join(systemDir, "sc.exe") .. '" '
-    -- A service name other than the default (/service=) shows in the display name, so two FrontAPC
-    -- services on one machine can be told apart.
+    -- A service name other than the default (/service= on the first install) shows in the display
+    -- name.
     local display = SERVICE_DISPLAY_NAME
     if name ~= DEFAULT_SERVICE then
         display = display .. " (" .. name .. ")"
@@ -893,29 +907,176 @@ end
 
 -- Stop programs whose files will be replaced before stopping the service. If a program remains
 -- open, leave the service running and report the problem before extraction can prompt for a retry.
+-- The programs of each component that may be running from the install path.
+local COMPONENT_PROGRAMS = {
+    ["FrontAPC.KeelDeck"] = {DECK_EXE},
+    ["FrontAPC.Modeler"] = {MODELER_EXE},
+    ["FrontAPC.Tools"] = {"Tools\\frontsensorctrl.exe", "Tools\\frontsensor_paracmp.exe"},
+    -- What may still run from Host\ once the service has stopped: KeelHost (also as a worker), the
+    -- legacy HostVM.exe and the FrontSensor script host.
+    ["FrontAPC.Server"] = {"Host\\KeelHost.exe", "Host\\HostVM.exe", "Host\\modules\\FrontSensor\\frontsensor_scripthost.exe"},
+}
+
+local function StopPrograms(key)
+    for _, relative in ipairs(COMPONENT_PROGRAMS[key]) do
+        local path = Join(_dirInstall, relative)
+        local stopped, code = installx.ProcessStopAtPath(path)
+        if not stopped then
+            return false, string.format(_strResource.PROCESS_NOT_STOPPED, path, code)
+        end
+    end
+    return true
+end
+
+-- "service stop" waits for the service, but does not report whether it stopped: poll the service
+-- control manager. Absent (nil) counts as stopped; "unknown" (not queryable) does not.
+local SERVICE_STOP_WAIT_SECONDS = 30
+function WaitServiceStopped(name)
+    local state
+    for _ = 1, SERVICE_STOP_WAIT_SECONDS do
+        state = installx.ServiceState(name)
+        if state == nil or state == "stopped" then return true end
+        installx.Sleep(1000)
+    end
+    state = installx.ServiceState(name)
+    return state == nil or state == "stopped", state
+end
+
+-- Stop programs whose files will be replaced before stopping the service. Every step is checked
+-- before extraction starts: a program that stays open or a service that does not stop fails setup
+-- with nothing changed, so running it again (or stopping the program first) is the retry.
 function StopSelectedComponents()
     for _, key in ipairs({"FrontAPC.KeelDeck", "FrontAPC.Modeler", "FrontAPC.Tools"}) do
         if ComponentSelected(key) then
-            local path = Join(_dirInstall, _items[key].marker)
-            local stopped, code = installx.ProcessStopAtPath(path)
-            if not stopped then
-                return false, string.format(_strResource.PROCESS_NOT_STOPPED, path, code)
-            end
+            local stopped, stopError = StopPrograms(key)
+            if not stopped then return false, stopError end
         end
     end
+    if not ComponentSelected("FrontAPC.Server") then
+        return true
+    end
 
-    -- Stop the service and its workers, keeping the service configuration for the upgrade.
-    if ComponentSelected("FrontAPC.Server") and ServiceRunning(_serviceName) then
+    -- Stop the service and its workers, keeping the service configuration for the upgrade. Only
+    -- this install path's service gets here (CheckServiceOwner).
+    local state = installx.ServiceState(_serviceName)
+    if state ~= nil and state ~= "stopped" then
         local keelhostExe = Join(_dirHost, HOST_EXE)
         local legacyExe = Join(_dirHost, "HostVM.exe")
-        if installx.FilePathExists(keelhostExe) or not installx.FilePathExists(legacyExe) then
+        if state == "unknown" then
+            return false, string.format(_strResource.SERVICE_NOT_STOPPED, _serviceName, state)
+        elseif installx.FilePathExists(keelhostExe) or not installx.FilePathExists(legacyExe) then
             HostCommand("service stop " .. _serviceName, 120)
         else
             installx.LogPrint("HostVM.exe service stop " .. _serviceName)
             installx.ProcessExecute("\"" .. legacyExe .. "\" service stop " .. _serviceName, true, 120)
         end
+        local stopped, now = WaitServiceStopped(_serviceName)
+        if not stopped then
+            return false, string.format(_strResource.SERVICE_NOT_STOPPED, _serviceName, tostring(now))
+        end
+    end
+    return StopPrograms("FrontAPC.Server")
+end
+
+----------------------------------------------------------------------------------------------------
+-- Which install path is FrontAPC's
+--
+-- FrontAPC is a single-instance product: one install path, one service, one set of registry
+-- entries, shortcuts and uninstaller. The uninstaller removes the program directories of the
+-- recorded install path, so this setup only ever puts them into a directory that is provably
+-- FrontAPC's: the recorded one, or one that held nothing (or only the Data\ an earlier uninstall
+-- kept) and overlaps no other product's install path.
+
+local function RecordedInstallPath()
+    return NonEmpty(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, "InstallPath"))
+end
+
+local function RecordedServiceName()
+    return NonEmpty(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, "ServiceName")) or DEFAULT_SERVICE
+end
+
+-- The recorded installation is still there: its uninstaller or its service exists. A record whose
+-- installation was deleted by hand does not block a new one.
+function RecordedInstallationLive()
+    local path = RecordedInstallPath()
+    if path == nil then return false end
+    return installx.FilePathExists(Join(NormalizePath(path), UNINSTALL_EXE)) == true
+        or ServiceExists(RecordedServiceName())
+end
+
+-- Install paths other products record. FrontAPC's must neither be one of them, nor lie inside one
+-- (that product's uninstaller may remove its whole tree), nor contain one.
+local FOREIGN_INSTALL_PATHS = {
+    {"Software\\TaijiControl", "InstallPath"},            -- TaijiMPC 5/6 and the products below it
+    {"Software\\TaijiControl\\KeelBase", "InstallPath"},  -- KeelBaseSetup
+    {"Software\\ZJU", "InstallPath"},                     -- Rto
+}
+
+-- path equals dir or lies below it.
+local function PathWithin(path, dir)
+    local p, d = NormalizePath(path):lower(), NormalizePath(dir):lower()
+    if p == d then return true end
+    if d:sub(-1) ~= "\\" then d = d .. "\\" end
+    return p:sub(1, #d) == d
+end
+
+-- Returns true, or false and the message. Runs before anything is changed.
+function CheckInstallPathOwnership()
+    local recorded = RecordedInstallPath()
+    if recorded and RecordedInstallationLive() then
+        if not SamePath(recorded, _dirInstall) then
+            return false, string.format(_strResource.ALREADY_INSTALLED_PATH, recorded)
+        end
+        if _serviceName:lower() ~= RecordedServiceName():lower() then
+            return false, string.format(_strResource.ALREADY_INSTALLED_SERVICE, RecordedServiceName())
+        end
+        return true  -- upgrade or repair
+    end
+    if recorded and SamePath(recorded, _dirInstall) then
+        return true  -- an earlier run recorded this path before it was interrupted: repair
+    end
+    for _, key in ipairs(FOREIGN_INSTALL_PATHS) do
+        local other = NonEmpty(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key[1], key[2]))
+        -- A drive root recorded by another product would rule out the whole drive; the emptiness
+        -- check below already refuses installing into the root itself.
+        if other and IsLocalAbsolutePath(other) and not NormalizePath(other):match("^%a:\\$")
+           and (PathWithin(_dirInstall, other) or PathWithin(other, _dirInstall)) then
+            return false, string.format(_strResource.PATH_OVERLAPS, _dirInstall, NormalizePath(other))
+        end
+    end
+    if installx.FilePathExists(_dirInstall) then
+        local files, filesError = installx.FilePathListFiles(_dirInstall)
+        local dirs, dirsError = installx.FilePathListDirs(_dirInstall)
+        if files == nil or dirs == nil then
+            return false, string.format(_strResource.PATH_NOT_EMPTY, _dirInstall,
+                                        "error " .. tostring(filesError or dirsError))
+        end
+        local foreign = {}
+        for _, name in ipairs(files) do table.insert(foreign, name) end
+        for _, name in ipairs(dirs) do
+            if name:lower() ~= "data" then table.insert(foreign, name .. "\\") end
+        end
+        if #foreign > 0 then
+            table.sort(foreign)
+            return false, string.format(_strResource.PATH_NOT_EMPTY, _dirInstall,
+                                        table.concat(foreign, ", ", 1, math.min(#foreign, 5)))
+        end
     end
     return true
+end
+
+-- The install path, the service and the selected components, recorded before anything is
+-- extracted: a run that fails half-way leaves the path provably FrontAPC's, so running setup again
+-- repairs it and the uninstaller can remove it.
+function RecordInstallation()
+    local hklm = HRootKey.HKEY_LOCAL_MACHINE
+    installx.RegSetValue(hklm, PRODUCT_KEY, "InstallPath", _dirInstall)
+    installx.RegSetValue(hklm, PRODUCT_KEY, "ServiceName", _serviceName)
+    for _, item in ipairs(_order) do
+        if _selected[item.key] then
+            installx.RegSetValue(hklm, COMPONENTS_KEY, item.key, _VERSION)
+        end
+    end
 end
 
 function StartSetup()
@@ -945,6 +1106,11 @@ function StartSetup()
     end
     if optional == 0 then
         return fail(_strResource.NOTHING_SELECTED)
+    end
+
+    local pathOk, pathError = CheckInstallPathOwnership()
+    if not pathOk then
+        return fail(pathError)
     end
 
     local ownerOk, ownerError = CheckServiceOwner()
@@ -993,6 +1159,7 @@ function StartSetup()
 			installx.LogPrint("Skip component " .. item.key .. (_installed[item.key] and " (installed, kept as is)" or ""))
 		end
 	end
+	RecordInstallation()
 	installx.FilePathUnzip(resourceIDs, _dirInstall)
 end
 
@@ -1248,9 +1415,18 @@ function InstallVcRuntime()
     local bundled = VC_REDIST_VERSION:match("^(%d+%.%d+%.%d+)") or VC_REDIST_VERSION
     if installed ~= nil and not VersionOlderThan(installed, bundled) then
         installx.LogPrint("Skip VC++ runtime, " .. installed .. " installed")
-        return
+        return true
     end
-    installx.ProcessExecute("\"" .. Join(_dirInstall, "Redist\\vc_redist.x64.exe") .. "\" /install /quiet /norestart", true, 300)
+    local redist = Join(_dirInstall, "Redist\\vc_redist.x64.exe")
+    installx.ProcessExecute("\"" .. redist .. "\" /install /quiet /norestart", true, 300)
+    -- ProcessExecute does not report the exit code; the registry tells whether it worked (a
+    -- pending reboot, 3010, still updates it).
+    local after = InstalledVcRuntime()
+    if after == nil or VersionOlderThan(after, bundled) then
+        return false, string.format(_strResource.VC_FAILED, tostring(after), bundled, redist)
+    end
+    installx.LogPrint("VC++ runtime " .. after .. " installed")
+    return true
 end
 
 -- OPC core components come in two Graybox packages, one per bitness, and each carries what the
@@ -1309,18 +1485,27 @@ local function OpcEnumUsable()
     return ComServerFileExists(view, RegDefault(view .. "CLSID\\" .. OPC_CLSID_OPCSERVERLIST .. "\\LocalServer32"))
 end
 
+-- Returns true, or false and the message when a half is still unusable after its package ran.
 function InstallOpcCoreComponents()
     local opcDir = Join(_dirInstall, "Redist\\opc\\")
-    if OpcProxiesUsable("") then
-        installx.LogPrint("Skip OPC core components x64, already registered")
-    else
-        installx.ProcessExecute("\"" .. opcDir .. "GBDA_Install_Prereq_x64.msi\" /quiet /norestart", true, 300)
+    local halves = {
+        {"x64", function() return OpcProxiesUsable("") end},
+        {"x86", function() return OpcProxiesUsable("WOW6432Node\\") and OpcEnumUsable() end},
+    }
+    for _, half in ipairs(halves) do
+        local name, usable = half[1], half[2]
+        if usable() then
+            installx.LogPrint("Skip OPC core components " .. name .. ", already registered")
+        else
+            local msi = opcDir .. "GBDA_Install_Prereq_" .. name .. ".msi"
+            installx.ProcessExecute("\"" .. msi .. "\" /quiet /norestart", true, 300)
+            if not usable() then
+                return false, string.format(_strResource.OPC_FAILED, name, msi)
+            end
+            installx.LogPrint("OPC core components " .. name .. " installed")
+        end
     end
-    if OpcProxiesUsable("WOW6432Node\\") and OpcEnumUsable() then
-        installx.LogPrint("Skip OPC core components x86, already registered")
-    else
-        installx.ProcessExecute("\"" .. opcDir .. "GBDA_Install_Prereq_x86.msi\" /quiet /norestart", true, 300)
-    end
+    return true
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -1335,14 +1520,8 @@ function WriteRegistry()
     local function set(name, value)
         installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, name, value)
     end
-    set("InstallPath", _dirInstall)
+    RecordInstallation()
     set("Version", _VERSION)
-    set("ServiceName", _serviceName)
-    for _, item in ipairs(_order) do
-        if _selected[item.key] then
-            installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, COMPONENTS_KEY, item.key, _VERSION)
-        end
-    end
 
     local uninstaller = Join(_dirInstall, UNINSTALL_EXE)
     local function uninst(name, value)
@@ -1417,16 +1596,26 @@ function PostSetup()
         return false
     end
 
+    -- The files are in place: register them (uninstall entry included) before anything else can
+    -- fail, so a failure below leaves an installation that setup repairs and the uninstaller removes.
 	Progress(94)
-    InstallVcRuntime()
+    WriteRegistry()
 
 	Progress(95)
-    if ComponentSelected("Common.OpcCore") then
-        InstallOpcCoreComponents()
+    local vcOk, vcError = InstallVcRuntime()
+    if not vcOk then
+        ErrorHint(vcError)
+        return false
     end
 
 	Progress(97)
-    WriteRegistry()
+    if ComponentSelected("Common.OpcCore") then
+        local opcOk, opcError = InstallOpcCoreComponents()
+        if not opcOk then
+            ErrorHint(opcError)
+            return false
+        end
+    end
 
 	Progress(98)
     if server then
@@ -1473,12 +1662,35 @@ function PostSetup()
     return true
 end
 
+-- The system PATH has dir as one of its entries.
+local ENV_KEY = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+local PATH_RECORD = "ToolsPathAdded"  -- "1": this setup added <install>\Tools to PATH; the uninstaller removes only then
+function PathHasEntry(dir)
+    local value = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, ENV_KEY, "Path")
+    for entry in tostring(value or ""):gmatch("([^;]+)") do
+        if SamePath(entry, dir) then return true end
+    end
+    return false
+end
+
+-- Adds <install>\Tools to PATH when asked and records that this setup added it. An entry that was
+-- already there is someone else's (or an earlier run's, whose record stays) and is not recorded.
+function AddToolsToPath()
+    if PathHasEntry(_dirTools) then
+        installx.LogPrint(_dirTools .. " already in PATH")
+        return
+    end
+    local ok, errdesc = installx.SysPathAdd(_dirTools)
+    if ok and PathHasEntry(_dirTools) then
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, PATH_RECORD, "1")
+    else
+        installx.LogPrint("Could not add " .. _dirTools .. " to PATH: " .. tostring(errdesc))
+    end
+end
+
 function _FinishInstall()
     if installx.DuiOptionSelect("pathbtn") then
-        local ok, errdesc = installx.SysPathAdd(_dirTools)
-        if not ok then
-            installx.LogPrint(errdesc)
-        end
+        AddToolsToPath()
     end
     local deck = Join(_dirInstall, DECK_EXE)
     if not installx.SysGetArg("s") and installx.FilePathExists(deck) then

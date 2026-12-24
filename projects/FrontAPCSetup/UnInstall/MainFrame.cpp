@@ -267,7 +267,7 @@ void CUninstallMainFrame::UnInstall()
 
 	CDuiString hintString;
 	std::filesystem::path installDir = std::filesystem::path(wstrdir).parent_path();
-	hintString.Format(L"是否卸载 FrontAPC（%s）？FrontAPC 服务和程序文件将被删除，实例数据和工程（%s\\Data）保留。",
+	hintString.Format(L"是否卸载 FrontAPC（%s）？FrontAPC 服务和程序文件将被删除，包括 Host 下现场改过的 keelhost.xml 和 keelhost.d 配置（需要请先备份）；实例数据和工程（%s\\Data）保留。",
 		installDir.c_str(), installDir.c_str());
 	int ret = m_bSilent ? IDOK : MessageBox(GetHWND(), hintString, L"提示", MB_OKCANCEL);
 	if (ret == IDCANCEL)
@@ -302,7 +302,8 @@ void CUninstallMainFrame::UnInstall()
 		}
 	}
 
-	for (const wchar_t* executable : { L"Deck\\KeelDeck.exe", L"Modeler\\FrontSensor.exe", L"Tools\\frontsensorctrl.exe" })
+	for (const wchar_t* executable : { L"Deck\\KeelDeck.exe", L"Modeler\\FrontSensor.exe", L"Tools\\frontsensorctrl.exe",
+	                                   L"Tools\\frontsensor_paracmp.exe" })
 	{
 		std::wstring path = (installDir / executable).wstring();
 		DWORD error = stopProcessAtPath(path);
@@ -317,7 +318,18 @@ void CUninstallMainFrame::UnInstall()
     // Product-specific cleanup (services, COM, registry, shortcuts, sibling
     // directories) is implemented in UnInstall.lua PreSetup().
     if (m_luaPtr)
+    {
         m_luaPtr->PreSetup();
+        // A step PreSetup() could not finish leaves the registration, the uninstall entry and
+        // this uninstaller in place: report it (exit code 1) and keep them, so running the
+        // uninstaller again retries.
+        std::string failure = m_luaPtr->QueryByKey_String("UninstallError");
+        if (!failure.empty())
+        {
+            fail(CDuiString(Utf82Unicode(failure).c_str()));
+            return;
+        }
+    }
 
 	int nUnInstall = 0;  //要删除文件个数;
 	int ndelindex = 0;	 //已删除文件个数;
