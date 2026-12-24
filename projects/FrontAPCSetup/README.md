@@ -502,3 +502,28 @@ FrontSensor origin/main 432acb4（后端、插件、建模器）、Python 3.13.1
 
 结果和最终安装包的清单（打包提交号、各包 SHA-256）不写进本文件：安装包从提交后的干净工作树构建，复测结果
 写回本文件会让 HEAD 与打包提交不一致。
+
+### 自带 KeelBase 的实测（2026-12-24，同一台机器，HostVM、KeelBase、KeelRto 服务全程 Running、PID 不变）
+
+用受保护包（`keelbase_engine: protected`）测安装、升级、卸载；KeelBase 读写和 fs01 归档用同一提交的开发包
+（`-dev`，普通引擎）测，原因见下。
+
+- **从 #38 的 1.26.12.24 升级**（本机原有的安装，和另起的干净目录各一次）：退出码 0；生成 `030-kbase.xml` 和
+  `Data\kbase01\kbase_server.json`；fs01 的归档地址从空变成 `kbase://127.0.0.1:7840/kbase01`，待办标记清掉；
+  KeelHost 起在 7840/7841，kbase01 起在 7844；没有授权时守护程序停在激活等待（“cannot identify license directory”）。
+- **再跑一次同一个包（修复）**：保留已有的 030 片段；现场把归档地址清空后修复，仍是空的，不再改。
+- **全新安装**（空目录、`/path=`）：同上，030 片段 `vmport="7844"`，端口种子、默认归档都对。
+- **卸载**：退出码 0；服务、`HKLM\Software\FrontAPC`、`Host\`、`Deck\`、`Modeler\`、`Tools\` 都删掉，
+  `Data\`（含 `kbase01\`）保留，没有残留进程，PATH 没有 FrontAPC 的项。
+- **KeelDeck**：`--self-check-icons` 加载 2 个插件（KBase、SoftSensor），注册 FrontSensor 和 KeelBase 两种工程类型。
+  没有工程时，菜单、工具栏都没有 KeelCon 登录或授权入口；连上 127.0.0.1:7840 后看到 `fs01(已部署)` 和
+  `kbase01`，打开 kbase01 显示“待激活”，“设置 → 授权管理”里才有“登录 KeelCon 账号”和导出申请 / 导入授权。
+- **授权**：按 Owner 的安排，测试时把官方 kbase01 的授权文件复制到 FrontAPC 的 `Data\kbase01\license\`，测完立即删除，
+  官方文件的 SHA-256 前后一致。受保护引擎不认这份授权：当前 KeelBase Guard 要求软件授权带 CRL 锚点
+  （`kbase.crl.state`），只能经 keelcon.com 签发的 `.kbas` 回执重新激活后生成；官方实例跑的是更早的 Guard，没有这个文件。
+  所以 KeelBase 读写和 fs01 归档改用开发包测：普通引擎认这份授权（tier=Pro、source=software），REST 7842、数据 7843 起来。
+- **KeelBase 读写**：`kbasecli --zmis-host 127.0.0.1:7840 kbase01` 写 3 个点、flush、按时间段查询和 latest 都读回原值。
+- **fs01 经 kbase 读写**：fs01 加一个软测量（ANN 模型，3 个输入），数据源和归档都指向 kbase01，输入绑 kbase01 的位号；
+  运行后 `datasource : ok (kbase://kbase01 @ 127.0.0.1:7840)`、`archive : online (written 88, dropped 0)`，kbase01 的位号
+  目录里出现 `ss.fs01.t1.*`，`his export` 读回 40 个点。测完停掉运行、恢复 fs01 原配置。
+- **没测**：带有效授权的受保护引擎（需要在 keelcon.com 上重新激活）、离线激活的完整流程、干净机器上的实装。
