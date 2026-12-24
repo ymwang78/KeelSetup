@@ -1,0 +1,17 @@
+FrontAPC Software End User License Agreement
+
+[PLACEHOLDER] The publisher of FrontAPC provides the final license text, which replaces this file (projects/FrontAPCSetup/Install/res/UserLicense.txt).
+
+Please read this agreement carefully before installing the software.
+
+This agreement is between you and the publisher of the FrontAPC software (the "Publisher") concerning the FrontAPC software and its related documentation (the "Software"). By installing the Software you agree to be bound by this agreement. If you do not agree, close this setup program now and the Software will not be installed.
+
+1. License. The Publisher grants you a non-exclusive, non-transferable license to install and use the Software on computers you own or control, within the scope agreed in writing between you and the Publisher.
+
+2. Restrictions. Except as applicable law expressly permits, you may not rent, sublicense, reverse engineer, decompile or disassemble the Software.
+
+3. Third-party components. The Software includes third-party components distributed under their own licenses (including Qt, Qwt, OpenSSL and Python). Their license texts ship with the Software, and their terms take precedence for those components.
+
+4. Disclaimer. To the maximum extent permitted by applicable law, the Software is provided "as is", without warranty of merchantability or fitness for a particular purpose, express or implied, and the Publisher is not liable for any indirect damages arising from the use of or inability to use the Software.
+
+5. Termination. This license terminates automatically if you breach this agreement; you must then stop using the Software and delete all copies of it.
