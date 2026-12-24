@@ -597,9 +597,9 @@ tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest
 - KeelBasePlugin 的 QSettings 组织名写死为 `KeelCon`，用户设置在 `HKCU\Software\KeelCon\KeelBasePlugin`，与官方 KeelDeck
   共用；插件内嵌的翻译里还有 KeelCon 字样（“登录 KeelCon”等）。这两处都要改 KeelBase 插件的二进制，安装包没动。
 - KeelCon 登录对话框是 KeelDeck 的，带 KeelCon 字样，只有在 KBase 工程的授权页里点“登录 KeelCon 账号”才会弹出。
-  框架的账号菜单（登录后点工具栏账号按钮弹出的那个，含“退出登录”）挂在被 `AccountButton=false` 隐藏的按钮上，
-  FrontAPC 里没有；授权页只显示登录状态（已登录的账号或“未登录”），没有退出登录的控件，要退出得到官方 KeelDeck 或
-  Windows 凭据管理器里删 `KeelCon:client_token:v1:<地址>`。
+  框架的账号菜单（官方 KeelDeck 里点工具栏账号按钮弹出的那个）挂在被 `AccountButton=false` 隐藏的按钮上，
+  FrontAPC 里没有。登录状态和退出都在授权页的“在线申请软件授权”一栏：已登录时显示“KeelCon 账号 <邮箱>”和
+  “直接在线激活”“退出登录”两个按钮，未登录时是“登录 KeelCon 账号”。这里显示的账号读自本机凭据，打开页面不联网。
   联网的时机：启动、打开空工作区、打开 FrontSensor 工程都不连；打开 KBase 工程的授权页只读本机凭据、不联网；点登录、
   在线激活时才连。连的地址依次取：环境变量 `KEELCON_ORIGIN`、`KEELCON_AUTH_ORIGIN`、
   `HKCU\Software\KeelCon\KeelDeck` 的 `Auth/DefaultOrigin`、最后是 `https://keelcon.com:443`。账号令牌按地址
