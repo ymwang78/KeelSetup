@@ -93,7 +93,10 @@ local _strResourceCN = {
 	SERVICE_CONFIG_FAILED = "无法更新 FrontAPC 服务 %s 的可执行路径为 %s，请检查服务状态后重试",
 	SERVICE_NOT_STOPPED = "FrontAPC 服务 %s 没有停下来（状态 %s），没有改动任何文件。请停止该服务后重试",
 	ALREADY_INSTALLED_PATH = "FrontAPC 已安装在 %s，一台机器只能装一份。请装到该目录（升级或修复），或先卸载它",
-	RECORDED_SERVICE_UNSUPPORTED = "FrontAPC 登记的服务名是 %s，而本安装程序只管理名为 FrontAPC 的服务。请先用原来的安装程序卸载那一份，再安装",
+	SERVICE_OTHER_RECORDED = "FrontAPC 登记的服务名是 %s，而本安装程序只管理名为 FrontAPC 的服务，无法确定服务的归属，没有改动任何东西。请先用原来的安装程序卸载那一份，或删除 HKLM\\Software\\FrontAPC 后重试",
+	SERVICE_UNCERTAIN = "无法确定哪个 Windows 服务在用本安装目录（%s），没有改动任何东西。请以管理员身份重试",
+	SERVICE_OTHER = "Windows 服务 %s 指向 %s，而 FrontAPC 的服务只叫 FrontAPC，无法确定它的归属，没有改动任何东西。请先卸载或删除该服务后重试",
+	SERVICE_UNRECORDED = "FrontAPC 的登记里没有服务名，而服务 %s 指向 %s，无法确定它的归属，没有改动任何东西。请恢复 HKLM\\Software\\FrontAPC 的 ServiceName，或删除该服务后重试",
 	PATH_OVERLAPS = "安装目录 %s 与其他产品的安装目录 %s 重叠，请换一个目录",
 	PATH_NOT_EMPTY = "安装目录 %s 里已有不属于 FrontAPC 的内容（%s）。请选择一个空目录或新目录",
 	PATH_NOT_PROVEN = "安装目录 %s 有 FrontAPC 的安装登记，但目录里没有与之相符的安装标识 %s，也没有登记的服务在用它，无法确认里面的文件属于 FrontAPC。请检查该目录，清空后重试，或换一个目录",
@@ -137,7 +140,10 @@ local _strResourceEN = {
 	SERVICE_CONFIG_FAILED = "Could not configure the FrontAPC service %s to run %s; check the service state and try again",
 	SERVICE_NOT_STOPPED = "The FrontAPC service %s did not stop (state %s); no file was changed. Stop the service and try again",
 	ALREADY_INSTALLED_PATH = "FrontAPC is already installed in %s, and a machine has only one. Install into that directory (upgrade or repair), or uninstall it first",
-	RECORDED_SERVICE_UNSUPPORTED = "FrontAPC is recorded with the service name %s, but this setup only manages a service named FrontAPC. Uninstall that installation with its own setup first",
+	SERVICE_OTHER_RECORDED = "FrontAPC is recorded with the service name %s, but this setup only manages a service named FrontAPC, so the service cannot be told to be FrontAPC's; nothing was changed. Uninstall that installation with its own setup, or delete HKLM\\Software\\FrontAPC, and try again",
+	SERVICE_UNCERTAIN = "Cannot tell which Windows services use this install path (%s); nothing was changed. Try again as an administrator",
+	SERVICE_OTHER = "The Windows service %s refers to %s, but FrontAPC's service is only ever named FrontAPC, so it cannot be told to be FrontAPC's; nothing was changed. Uninstall or delete that service and try again",
+	SERVICE_UNRECORDED = "FrontAPC's record has no service name while the service %s refers to %s, so it cannot be told to be FrontAPC's; nothing was changed. Restore ServiceName under HKLM\\Software\\FrontAPC, or delete that service, and try again",
 	PATH_OVERLAPS = "The install path %s overlaps the install path %s of another product; choose another directory",
 	PATH_NOT_EMPTY = "The install path %s already holds files that are not FrontAPC's (%s). Choose an empty or new directory",
 	PATH_NOT_PROVEN = "FrontAPC is recorded in %s, but the directory has no matching install marker %s and the recorded service does not run from it, so its files cannot be proven FrontAPC's. Check the directory, empty it and try again, or choose another one",
@@ -1124,6 +1130,71 @@ local function CheckPathEmpty(dir)
     return true
 end
 
+-- Which services can be FrontAPC's
+--
+-- Setup and the uninstaller only touch Host\ when no service other than FrontAPC can be running it.
+-- Every service whose registry key (ImagePath or anything below it) names <install>\Host is found
+-- with System32's reg.exe (installx cannot list registry subkeys). FrontAPC's service ownership is
+-- certain only when the record's ServiceName reads as FrontAPC, or is absent with no service
+-- referring to Host\ at all, and no service other than FrontAPC refers to Host\. Anything else (the
+-- name cannot be read, the record names another service, another service refers to Host\, the
+-- record lacks the name while a service refers to Host\, the services cannot be listed) stops
+-- setup and the uninstaller before anything is changed.
+
+-- The names of the services whose key names dir, or nil and why they cannot be told.
+function ServicesReferencing(dir)
+    local systemDir = NonEmpty(installx.FilePathGetSpecialLocation(0x0025))  -- CSIDL_SYSTEM
+    if not systemDir then return nil, "no system directory" end
+    local reg = (systemDir:sub(-1) == "\\" and systemDir or systemDir .. "\\") .. "reg.exe"
+    local cmd = '"' .. reg .. '" query "HKLM\\SYSTEM\\CurrentControlSet\\Services" /s /d /f "'
+        .. tostring(dir):gsub("\\+$", "") .. '"'
+    local code, output, truncated, readError, timedOut = installx.ProcessCaptureOutput(cmd, 60)
+    if code == nil then return nil, "reg.exe could not run (error " .. tostring(output) .. ")" end
+    if truncated or (readError and readError ~= 0) or timedOut then return nil, "reg.exe output incomplete" end
+    local names, seen = {}, {}
+    for line in tostring(output):gmatch("[^\r\n]+") do
+        local name = line:match("^HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\([^\\]+)")
+        if name then
+            name = name:gsub("%s+$", "")
+            if not seen[name:lower()] then
+                seen[name:lower()] = true
+                table.insert(names, name)
+            end
+        end
+    end
+    if code == 0 and #names > 0 then return names end
+    -- No match: exit code 1 and "... 0 match(es) found" (localized, but with the 0); an error is
+    -- exit code 1 with a message and no number.
+    if code == 1 and #names == 0 and tostring(output):find("%f[%d]0%f[%D]") then return {} end
+    return nil, "reg.exe exit code " .. tostring(code)
+end
+
+-- nil when FrontAPC's service ownership of hostDir is certain; otherwise the message. strings holds
+-- SERVICE_UNCERTAIN, SERVICE_OTHER_RECORDED, SERVICE_OTHER and SERVICE_UNRECORDED.
+function ServiceOwnershipProblem(productKey, hostDir, strings)
+    local value, code = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, productKey, "ServiceName")
+    if value == nil and code ~= 2 then
+        return string.format(strings.SERVICE_UNCERTAIN, "ServiceName: error " .. tostring(code))
+    end
+    local recorded = NonEmpty(value)
+    if recorded and recorded:lower() ~= "frontapc" then
+        return string.format(strings.SERVICE_OTHER_RECORDED, recorded)
+    end
+    local names, why = ServicesReferencing(hostDir)
+    if names == nil then
+        return string.format(strings.SERVICE_UNCERTAIN, why)
+    end
+    for _, name in ipairs(names) do
+        if name:lower() ~= "frontapc" then
+            return string.format(strings.SERVICE_OTHER, name, hostDir)
+        end
+    end
+    if recorded == nil and #names > 0 then
+        return string.format(strings.SERVICE_UNRECORDED, names[1], hostDir)
+    end
+    return nil
+end
+
 -- "upgrade" or "fresh" (see above), or nil and the message. Runs before anything is changed.
 local _installMode = nil
 function CheckInstallPathOwnership()
@@ -1132,14 +1203,16 @@ function CheckInstallPathOwnership()
     if other then
         return nil, string.format(_strResource.PATH_OVERLAPS, _dirInstall, other)
     end
+    -- Whatever the record says, nothing goes on while a service other than FrontAPC may be FrontAPC's
+    -- (an early build's /service= name, recorded or lost) or that cannot be told.
+    local serviceProblem = ServiceOwnershipProblem(PRODUCT_KEY, _dirHost, _strResource)
+    if serviceProblem then
+        return nil, serviceProblem
+    end
     local recorded = RecordedInstallPath()
     if recorded and RecordedInstallationLive() then
         if not SamePath(recorded, _dirInstall) then
             return nil, string.format(_strResource.ALREADY_INSTALLED_PATH, recorded)
-        end
-        if RecordedServiceName():lower() ~= DEFAULT_SERVICE:lower() then
-            -- Recorded by an early build that allowed /service=: not this setup's to repair.
-            return nil, string.format(_strResource.RECORDED_SERVICE_UNSUPPORTED, RecordedServiceName())
         end
         -- The record says FrontAPC is here; the marker, or the recorded service running this
         -- path's KeelHost, says the directory is the one it describes.

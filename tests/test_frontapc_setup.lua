@@ -45,6 +45,8 @@ local regWriteFails    -- "path|name" (lowercased) RegSetValue refuses
 local regReadDenied    -- "path|name" (lowercased) RegQueryValue cannot read (access denied)
 local regDeleteFails   -- "path\\key" (lowercased) RegDeleteKey refuses
 local markerWriteFails
+local serviceList      -- nil: reg.exe lists the services; "fails": cannot run; "error": exits 1 with a message
+local serviceCase      -- lowercased service name -> its name
 local stuckServices    -- service name -> true: "service stop" / "service remove" have no effect
 local deleteFails      -- lowercased paths FilePathDelete cannot remove
 local vcRedistFails, opcFails
@@ -83,6 +85,7 @@ local function getReg(path, name)
 end
 
 local function service(name, state, exe)
+    serviceCase[name:lower()] = name
     setReg("SYSTEM\\CurrentControlSet\\Services\\" .. name, "ImagePath", "\"" .. exe .. "\" daemon " .. name)
     serviceStates[name] = state
 end
@@ -122,6 +125,28 @@ installx = {
         local value = values[name:lower()]
         if value == nil then return nil, 2, "value" end
         return value, type(value) == "number" and "dword" or "sz"
+    end,
+    -- System32 reg.exe query HKLM\...\Services /s /d /f "<dir>": the services whose key holds dir.
+    ProcessCaptureOutput = function(command)
+        table.insert(commands, "capture " .. command)
+        assert(command:find('^"' .. SYSTEM:gsub("%p", "%%%0") .. '\\reg%.exe" query "HKLM\\SYSTEM\\CurrentControlSet\\Services" /s /d /f "'),
+               "unexpected capture " .. command)
+        if serviceList == "fails" then return nil, 5 end
+        if serviceList == "error" then return 1, "ERROR: Access is denied.\r\n", false, 0, false end
+        local dir = command:match('/f "([^"]+)"$'):lower()
+        local lines = {}
+        for key, values in pairs(registry) do
+            local name = key:match("^system\\currentcontrolset\\services\\([^\\]+)$")
+            for _, value in pairs(name and values or {}) do
+                if type(value) == "string" and value:lower():find(dir, 1, true) then
+                    table.insert(lines, "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\" .. (serviceCase[name] or name))
+                    table.insert(lines, "    ImagePath    REG_EXPAND_SZ    " .. value)
+                    break
+                end
+            end
+        end
+        if #lines == 0 then return 1, "End of search: 0 match(es) found.\r\n", false, 0, false end
+        return 0, "\r\n" .. table.concat(lines, "\r\n") .. "\r\n\r\nEnd of search: " .. (#lines // 2) .. " match(es) found.\r\n", false, 0, false
     end,
     FileReadText = function(path)
         if not files[lower(path)] or contents[lower(path)] == nil then return nil, 2 end
@@ -340,6 +365,7 @@ local function reset(options)
     for _, key in ipairs(options.regReadDenied or {}) do regReadDenied[lower(key)] = true end
     for _, key in ipairs(options.regDeleteFails or {}) do regDeleteFails[lower(key)] = true end
     markerWriteFails = options.markerWriteFails == true
+    serviceList, serviceCase = options.serviceList, {}
     hostSeedAttributes = options.hostSeedAttributes or {projects_dir = "../Data", vmport = "7840"}
     unzipped, failed, errors, serviceStates, subvms, missing = nil, nil, {}, {}, {}, {}
     failServiceConfig = options.failServiceConfig == true
@@ -638,6 +664,7 @@ local function uninstall(options)
     if options.recorded then
         setReg(UNINSTALL_KEY, "UninstallString", "\"" .. INSTALL .. "\\Uninstall\\UnInstall.exe\"")
     end
+    if options.before then options.before() end
     assert(loadfile("projects/FrontAPCSetup/UnInstall/res/UnInstall.lua"))()
     OnInitialize()
     commands = {}
@@ -880,16 +907,14 @@ check(ui.text["pathedit"] == "D:\\Program Files\\FrontAPC (x64)" and unzipped ~=
 ----------------------------------------------------------------------------------------------------
 -- Review round 3
 
--- P1: the service name is FrontAPC whatever the record says, so repair and uninstall agree. A
--- full record without ServiceName: uninstall goes ahead and removes the FrontAPC service.
-uninstall({installed = ALL, recorded = ALL, serviceName = false, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
-check(QueryByKey("UninstallError") == "" and registry[lower("SYSTEM\\CurrentControlSet\\Services\\FrontAPC")] == nil
-      and not exists(HOST), "missing ServiceName: FrontAPC's service removed with Host\\")
--- The same state, repaired first (modeler only), then uninstalled: no service left behind.
-install({args = {s = true, components = "FrontAPC.Modeler"}, installed = ALL, recorded = ALL, serviceName = false,
+-- P1: the service name is FrontAPC whatever the record says; the record naming another service is
+-- refused by setup and uninstaller alike (round 4 tightens what counts as certain, below).
+-- A record with ServiceName=FrontAPC and no service referring to Host\ besides FrontAPC: repair
+-- (modeler only), then uninstall, removes the service with Host\.
+install({args = {s = true, components = "FrontAPC.Modeler"}, installed = ALL, recorded = ALL,
          services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
 addFile(HOST .. "\\KeelHost.exe")
-check(runSetup() == true and getReg(PRODUCT_KEY, "ServiceName") == "FrontAPC", "repair records FrontAPC")
+check(runSetup() == true and getReg(PRODUCT_KEY, "ServiceName") == "FrontAPC", "repair keeps FrontAPC")
 runUninstaller()
 check(QueryByKey("UninstallError") == "" and registry[lower("SYSTEM\\CurrentControlSet\\Services\\FrontAPC")] == nil
       and not exists(HOST), "uninstall after the repair removes the service")
@@ -936,5 +961,85 @@ install({args = {s = true, components = "FrontAPC.Modeler"}, regReadDenied = {"S
 check(RecordKeysExist() == true, "a product key that cannot be opened may hold a record")
 install({args = {s = true, components = "FrontAPC.Modeler"}})
 check(RecordKeysExist() == false, "no keys: no record")
+
+----------------------------------------------------------------------------------------------------
+-- Review round 4: service ownership must be certain before Host\ or the record is touched
+
+-- Nothing of these changes anything: no record write, no ACL, no process stopped, no deletion.
+local function untouched()
+    return unzipped == nil and commandAt("reg ") == nil and commandAt("secure ") == nil and commandAt("stop ") == nil
+        and commandAt("delete ") == nil and commandAt(SERVICE_COMMAND) == nil and commandAt("write ") == nil
+end
+local function uninstallerUntouched()
+    return exists(INSTALL .. "\\" .. MARKERS["FrontAPC.Server"]) and getReg(PRODUCT_KEY, "InstallPath") == INSTALL
+        and getReg(UNINSTALL_KEY, "UninstallString") ~= nil and commandAt("stop ") == nil and commandAt("delete ") == nil
+        and commandAt(SERVICE_COMMAND) == nil
+end
+
+-- The early build's FA2 service, its name lost from the record: repair and uninstall both refuse,
+-- before anything is changed, one after the other.
+local FA2 = {FA2 = {"running", HOST .. "\\KeelHost.exe"}}
+uninstall({installed = ALL, recorded = ALL, serviceName = false, services = FA2})
+check(QueryByKey("UninstallError"):find("FA2", 1, true) and uninstallerUntouched(), "lost FA2 name: uninstall refused")
+install({args = {s = true, components = "FrontAPC.Modeler"}, installed = ALL, recorded = ALL, serviceName = false, services = FA2})
+check(runSetup() == false and failed:find("FA2", 1, true) and untouched() and getReg(PRODUCT_KEY, "ServiceName") == nil,
+      "lost FA2 name: repair refused, no FrontAPC written: " .. tostring(failed))
+setReg(UNINSTALL_KEY, "UninstallString", "\"" .. INSTALL .. "\\Uninstall\\UnInstall.exe\"")
+runUninstaller()
+check(QueryByKey("UninstallError"):find("FA2", 1, true) and uninstallerUntouched() and serviceStates.FA2 == "running",
+      "and the uninstall after it still refuses; FA2 untouched")
+-- FA2 next to a recorded FrontAPC: Host\ is referred to by a service that is not FrontAPC.
+local BOTH = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}, FA2 = {"stopped", HOST .. "\\KeelHost.exe"}}
+uninstall({installed = ALL, recorded = ALL, services = BOTH})
+check(QueryByKey("UninstallError"):find("FA2", 1, true) and uninstallerUntouched(), "FrontAPC plus FA2: uninstall refused")
+install({args = {s = true}, installed = ALL, recorded = ALL, services = BOTH})
+check(runSetup() == false and failed:find("FA2", 1, true) and untouched(), "FrontAPC plus FA2: setup refused")
+-- A service referring to Host\ through its parameters (not ImagePath) counts too.
+uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}},
+           before = function()
+               setReg("SYSTEM\\CurrentControlSet\\Services\\Wrapper", "ImagePath", "C:\\Windows\\srvany.exe")
+               setReg("SYSTEM\\CurrentControlSet\\Services\\Wrapper", "Application", HOST .. "\\KeelHost.exe")
+           end})
+check(QueryByKey("UninstallError"):lower():find("wrapper", 1, true), "a wrapper service naming Host\\ refuses: " .. QueryByKey("UninstallError"))
+-- The service name cannot be read: refused, even though it may well be FrontAPC.
+uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}},
+           regReadDenied = {"Software\\FrontAPC|ServiceName"}})
+check(QueryByKey("UninstallError"):find("ServiceName", 1, true) and uninstallerUntouched()
+      and serviceStates.FrontAPC == "running", "unreadable ServiceName: uninstall refused")
+install({args = {s = true}, installed = ALL, recorded = ALL, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}},
+         regReadDenied = {"Software\\FrontAPC|ServiceName"}})
+check(runSetup() == false and failed:find("ServiceName", 1, true) and untouched(), "unreadable ServiceName: setup refused")
+-- Unreadable is not missing: refused even with no service referring to Host\ at all.
+uninstall({installed = ALL, recorded = ALL, regReadDenied = {"Software\\FrontAPC|ServiceName"}})
+check(QueryByKey("UninstallError"):find("ServiceName: error 5", 1, true) and uninstallerUntouched(), "unreadable ServiceName, no service: uninstall refused")
+install({args = {s = true}, installed = ALL, recorded = ALL, regReadDenied = {"Software\\FrontAPC|ServiceName"}})
+check(runSetup() == false and failed:find("ServiceName: error 5", 1, true) and untouched(), "unreadable ServiceName, no service: setup refused")
+-- The record lacks the name while FrontAPC refers to Host\: not certain either (the record has to be
+-- restored); with no service referring to Host\ at all, it is.
+uninstall({installed = ALL, recorded = ALL, serviceName = false, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
+check(QueryByKey("UninstallError"):find("ServiceName", 1, true) and uninstallerUntouched(), "missing name with FrontAPC: refused")
+install({args = {s = true}, installed = ALL, recorded = ALL, serviceName = false, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
+check(runSetup() == false and untouched(), "missing name with FrontAPC: setup refused")
+uninstall({installed = ALL, recorded = ALL, serviceName = false})
+check(QueryByKey("UninstallError") == "" and not exists(HOST), "missing name, no service anywhere near Host\\: uninstalled")
+-- The services cannot be listed (reg.exe does not run, or fails): refused.
+for _, mode in ipairs({"fails", "error"}) do
+    uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}, serviceList = mode})
+    check(QueryByKey("UninstallError") ~= "" and uninstallerUntouched(), "services not listed (" .. mode .. "): uninstall refused")
+    install({args = {s = true}, serviceList = mode})
+    check(runSetup() == false and untouched(), "services not listed (" .. mode .. "): setup refused")
+end
+-- Another service name in a stale record (P3 of round 4): refused too, the record left as it is.
+install({args = {s = true}, recorded = {"Common.Runtime"}, serviceName = "FA2", marker = false})
+check(runSetup() == false and failed:find("FA2", 1, true) and untouched() and getReg(PRODUCT_KEY, "ServiceName") == "FA2",
+      "stale record naming FA2: refused, record kept")
+-- A fresh install where a leftover service other than FrontAPC points at the empty target: refused.
+install({args = {s = true}, services = {FA2 = {"stopped", HOST .. "\\KeelHost.exe"}}})
+check(runSetup() == false and failed:find("FA2", 1, true) and untouched(), "fresh install under FA2's Host\\: refused")
+-- The ordinary cases still go: a fresh install, an upgrade, an uninstall.
+install({args = {s = true}})
+check(runSetup() == true and commandAt("capture ") ~= nil, "fresh install lists the services and goes on")
+install({args = {s = true}, installed = LIVE, recorded = LIVE, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
+check(runSetup() == true, "upgrade goes on")
 
 print("FrontAPCSetup: " .. count .. " cases passed")

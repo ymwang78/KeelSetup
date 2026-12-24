@@ -54,7 +54,10 @@ local _strResourceCN = {
     DELETE_FAILED = "无法删除 %s，可能有文件正被使用。请关闭相关程序后重新运行卸载",
     READ_FAILED  = "无法读取 FrontAPC 的安装登记 %s（错误 %s），卸载程序不删除任何东西。请以管理员身份重新运行卸载",
     INCOMPLETE   = "FrontAPC 的安装登记不完整或与安装目录不符（%s），卸载程序不删除任何东西。请重新运行 FrontAPC 安装程序修复后再卸载",
-    OTHER_SERVICE = "FrontAPC 登记的服务名是 %s，本卸载程序只管理名为 FrontAPC 的服务，不删除任何东西。请用安装它的那个版本的卸载程序卸载",
+    SERVICE_OTHER_RECORDED = "FrontAPC 登记的服务名是 %s，本卸载程序只管理名为 FrontAPC 的服务，无法确定服务的归属，不删除任何东西。请用安装它的那个版本的卸载程序卸载",
+    SERVICE_UNCERTAIN = "无法确定哪个 Windows 服务在用本安装目录（%s），卸载程序不删除任何东西。请以管理员身份重新运行卸载",
+    SERVICE_OTHER = "Windows 服务 %s 指向 %s，而 FrontAPC 的服务只叫 FrontAPC，无法确定它的归属，卸载程序不删除任何东西。请先卸载或删除该服务后重新运行卸载",
+    SERVICE_UNRECORDED = "FrontAPC 的登记里没有服务名，而服务 %s 指向 %s，无法确定它的归属，卸载程序不删除任何东西。请恢复 HKLM\\Software\\FrontAPC 的 ServiceName 后重新运行卸载",
     PATH_NOT_REMOVED = "无法从系统 PATH 中删除 %s。请检查权限后重新运行卸载",
     REGISTRY_NOT_REMOVED = "无法删除注册表 HKLM\\%s。请以管理员身份重新运行卸载",
 }
@@ -69,7 +72,10 @@ local _strResourceEN = {
     DELETE_FAILED = "Could not delete %s; files may be in use. Close the programs and run the uninstaller again",
     READ_FAILED  = "Could not read the FrontAPC installation record %s (error %s); the uninstaller deletes nothing. Run it again as an administrator",
     INCOMPLETE   = "The FrontAPC installation record is incomplete or does not match the install path (%s); the uninstaller deletes nothing. Run FrontAPC setup again to repair it, then uninstall",
-    OTHER_SERVICE = "FrontAPC is recorded with the service name %s, but this uninstaller only manages a service named FrontAPC and deletes nothing. Uninstall with the uninstaller of the version that installed it",
+    SERVICE_OTHER_RECORDED = "FrontAPC is recorded with the service name %s, but this uninstaller only manages a service named FrontAPC, so it deletes nothing. Uninstall with the uninstaller of the version that installed it",
+    SERVICE_UNCERTAIN = "Cannot tell which Windows services use this install path (%s); the uninstaller deletes nothing. Run it again as an administrator",
+    SERVICE_OTHER = "The Windows service %s refers to %s, but FrontAPC's service is only ever named FrontAPC, so it cannot be told to be FrontAPC's; the uninstaller deletes nothing. Uninstall or delete that service and run the uninstaller again",
+    SERVICE_UNRECORDED = "FrontAPC's record has no service name while the service %s refers to %s, so it cannot be told to be FrontAPC's; the uninstaller deletes nothing. Restore ServiceName under HKLM\\Software\\FrontAPC and run the uninstaller again",
     PATH_NOT_REMOVED = "Could not remove %s from the system PATH. Check the permissions and run the uninstaller again",
     REGISTRY_NOT_REMOVED = "Could not delete HKLM\\%s. Run the uninstaller again as an administrator",
 }
@@ -256,18 +262,83 @@ local function readRecord()
         return
     end
 
-    -- The service is always FrontAPC (Install.lua refuses /service=). A record naming another one
-    -- comes from an early build that allowed it: removing Host\ would leave that service behind, so
-    -- nothing is deleted. A missing or unreadable name is no problem: it can only be FrontAPC.
+    -- The service is always FrontAPC (Install.lua refuses /service=), but an early build allowed
+    -- other names: removing Host\ while such a service may run it would leave the service behind.
+    -- See ServiceOwnershipProblem: any doubt deletes nothing.
     _serviceName = DEFAULT_SERVICE
-    local name = regQuery(PRODUCT_KEY, "ServiceName")
-    if name ~= nil and name:lower() ~= DEFAULT_SERVICE:lower() then
-        _recordError = string.format(_strResource.OTHER_SERVICE, name)
+    local serviceProblem = ServiceOwnershipProblem(PRODUCT_KEY, _dirHost, _strResource)
+    if serviceProblem then
+        _recordError = serviceProblem
         return
     end
     if ServiceIsOurs() and not _components["FrontAPC.Server"] then
         _recordError = string.format(_strResource.INCOMPLETE, "Components\\FrontAPC.Server")
     end
+end
+
+-- Which services can be FrontAPC's
+--
+-- Setup and the uninstaller only touch Host\ when no service other than FrontAPC can be running it.
+-- Every service whose registry key (ImagePath or anything below it) names <install>\Host is found
+-- with System32's reg.exe (installx cannot list registry subkeys). FrontAPC's service ownership is
+-- certain only when the record's ServiceName reads as FrontAPC, or is absent with no service
+-- referring to Host\ at all, and no service other than FrontAPC refers to Host\. Anything else (the
+-- name cannot be read, the record names another service, another service refers to Host\, the
+-- record lacks the name while a service refers to Host\, the services cannot be listed) stops
+-- setup and the uninstaller before anything is changed.
+
+-- The names of the services whose key names dir, or nil and why they cannot be told.
+function ServicesReferencing(dir)
+    local systemDir = NonEmpty(installx.FilePathGetSpecialLocation(0x0025))  -- CSIDL_SYSTEM
+    if not systemDir then return nil, "no system directory" end
+    local reg = (systemDir:sub(-1) == "\\" and systemDir or systemDir .. "\\") .. "reg.exe"
+    local cmd = '"' .. reg .. '" query "HKLM\\SYSTEM\\CurrentControlSet\\Services" /s /d /f "'
+        .. tostring(dir):gsub("\\+$", "") .. '"'
+    local code, output, truncated, readError, timedOut = installx.ProcessCaptureOutput(cmd, 60)
+    if code == nil then return nil, "reg.exe could not run (error " .. tostring(output) .. ")" end
+    if truncated or (readError and readError ~= 0) or timedOut then return nil, "reg.exe output incomplete" end
+    local names, seen = {}, {}
+    for line in tostring(output):gmatch("[^\r\n]+") do
+        local name = line:match("^HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\([^\\]+)")
+        if name then
+            name = name:gsub("%s+$", "")
+            if not seen[name:lower()] then
+                seen[name:lower()] = true
+                table.insert(names, name)
+            end
+        end
+    end
+    if code == 0 and #names > 0 then return names end
+    -- No match: exit code 1 and "... 0 match(es) found" (localized, but with the 0); an error is
+    -- exit code 1 with a message and no number.
+    if code == 1 and #names == 0 and tostring(output):find("%f[%d]0%f[%D]") then return {} end
+    return nil, "reg.exe exit code " .. tostring(code)
+end
+
+-- nil when FrontAPC's service ownership of hostDir is certain; otherwise the message. strings holds
+-- SERVICE_UNCERTAIN, SERVICE_OTHER_RECORDED, SERVICE_OTHER and SERVICE_UNRECORDED.
+function ServiceOwnershipProblem(productKey, hostDir, strings)
+    local value, code = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, productKey, "ServiceName")
+    if value == nil and code ~= 2 then
+        return string.format(strings.SERVICE_UNCERTAIN, "ServiceName: error " .. tostring(code))
+    end
+    local recorded = NonEmpty(value)
+    if recorded and recorded:lower() ~= "frontapc" then
+        return string.format(strings.SERVICE_OTHER_RECORDED, recorded)
+    end
+    local names, why = ServicesReferencing(hostDir)
+    if names == nil then
+        return string.format(strings.SERVICE_UNCERTAIN, why)
+    end
+    for _, name in ipairs(names) do
+        if name:lower() ~= "frontapc" then
+            return string.format(strings.SERVICE_OTHER, name, hostDir)
+        end
+    end
+    if recorded == nil and #names > 0 then
+        return string.format(strings.SERVICE_UNRECORDED, names[1], hostDir)
+    end
+    return nil
 end
 
 function OnInitialize()
