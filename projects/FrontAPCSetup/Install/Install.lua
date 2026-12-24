@@ -103,7 +103,9 @@ local _strResourceCN = {
 	FRAGMENT_CONFLICT = "FrontSensor 实例配置与现有 KeelHost 配置重名（部分重名或实例类型不同），请先处理: ",
 	KB_FRAGMENT_FAILED = "无法生成 KeelBase 实例配置: ",
 	KB_FRAGMENT_CONFLICT = "KeelBase 实例配置与现有 KeelHost 配置重名（部分重名或实例类型不同），请先处理: ",
-	MIGRATION_UNREADABLE = "无法读取注册表 HKLM\\%s 的 %s（%s），不知道 KeelBase 迁移做到了哪一步，服务没有启动。请以管理员身份重新运行安装程序；值不是 0 或 1 时请先删掉它",
+	MIGRATION_UNREADABLE = "KeelBase 迁移记录 HKLM\\%s 的 %s 读不出来或不合要求（%s）：它应当是 REG_SZ 类型的 0 或 1。",
+	MIGRATION_BEFORE_START = "服务没有启动。请以管理员身份重新运行安装程序；记录的类型或取值不对时，请先确认迁移做到了哪一步，再改成 REG_SZ 的 0（已做完）或 1（未做完）",
+	MIGRATION_AFTER_START = "服务已经启动，但 FrontSensor 实例 fs01 的默认归档没有处理。请以管理员身份重新运行安装程序",
 	ARCHIVE_DEFAULT_FAILED = "服务已启动，但没能把 FrontSensor 实例 %s 的归档指向本机的 KeelBase 实例（%s）：%s。重新运行安装程序会再试一次，也可以手动执行 %s",
 	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s）。FrontAPC 的服务名固定为 FrontAPC，请先卸载那一处，或安装到那个目录",
 	SERVICE_FIXED = "FrontAPC 的服务名固定为 FrontAPC，不支持 /service=: ",
@@ -155,7 +157,9 @@ local _strResourceEN = {
 	FRAGMENT_CONFLICT = "The FrontSensor instance config clashes with the KeelHost config (some names declared, or with another vmtype); resolve it first: ",
 	KB_FRAGMENT_FAILED = "Failed to create the KeelBase instance config: ",
 	KB_FRAGMENT_CONFLICT = "The KeelBase instance config clashes with the KeelHost config (some names declared, or with another vmtype); resolve it first: ",
-	MIGRATION_UNREADABLE = "Could not read HKLM\\%s value %s (%s), so where the KeelBase migration stands is unknown; the service was not started. Run setup again as an administrator; if the value is neither 0 nor 1, delete it first",
+	MIGRATION_UNREADABLE = "The KeelBase migration record HKLM\\%s value %s cannot be read or is not valid (%s): it must be a REG_SZ 0 or 1. ",
+	MIGRATION_BEFORE_START = "The service was not started. Run setup again as an administrator; if the record has the wrong type or value, find out how far the migration got, then set it to a REG_SZ 0 (done) or 1 (not done)",
+	MIGRATION_AFTER_START = "The service started, but the default archive of the FrontSensor instance fs01 was not dealt with. Run setup again as an administrator",
 	ARCHIVE_DEFAULT_FAILED = "The service started, but the FrontSensor instance %s could not be pointed at this machine's KeelBase instance (%s): %s. Running setup again tries once more, or run %s by hand",
 	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). FrontAPC's service is always named FrontAPC: uninstall that installation, or install into its directory",
 	SERVICE_FIXED = "FrontAPC's service is always named FrontAPC; /service= is not supported: ",
@@ -2156,8 +2160,9 @@ end
 --         finishes the same steps;
 --       - open ("1"): the same, the record already there;
 --       - done ("0"): a repair (030 deleted, or Host\ lost while the record and Data\ stayed): the
---         fragment and, when missing, the database ports are restored, the migration stays done and
---         fs01's archive is not touched. A site that wants no kbase01 keeps a 030-kbase.xml that
+--         database ports, when missing, and then the fragment are restored (in that order: an
+--         existing fragment is the site's, so the ports must be there before it is), the migration
+--         stays done and fs01's archive is not touched. A site that wants no kbase01 keeps a 030-kbase.xml that
 --         declares none, which is kept like any existing fragment;
 --   * the fragment there and the migration open (an earlier run failed after creating it): the
 --     database ports again, if the fragment still declares kbase01 as KeelBase;
@@ -2170,7 +2175,7 @@ end
 function InstallKeelBase()
     local state, stateError = MigrationState()
     if state == nil then
-        ErrorHint(stateError)
+        ErrorHint(stateError .. _strResource.MIGRATION_BEFORE_START)
         return false
     end
     local pending = state == "1"
@@ -2207,7 +2212,12 @@ function InstallKeelBase()
         return close("projects_dir is " .. tostring(projectsDir) .. ", not adding " .. KB_INSTANCE)
     end
     if state == "0" then
+        -- A repair: the ports first, the fragment last. Once the fragment is there a later run takes
+        -- the instance for the site's and seeds nothing, so a run that stops in between must leave
+        -- the fragment missing (and is then repeated in full).
         installx.LogPrint("KeelBase migration done earlier: restoring " .. fragment .. ", fs01 left as it is")
+        return InstallKeelBaseDatabasePorts()
+               and CreateFragment(KB_FRAGMENT, KB_FRAGMENT_TEMPLATE, "KeelBase", _strResource.KB_FRAGMENT_FAILED)
     elseif not pending then
         local marked, markError = SetChecked(PRODUCT_KEY, ARCHIVE_PENDING, "1")
         if not marked then
@@ -2297,7 +2307,7 @@ end
 -- the migration stays unfinished then, so running setup again is the retry.
 function DefaultArchiveToKeelBase()
     local state, stateError = MigrationState()
-    if state == nil then return false, stateError end
+    if state == nil then return false, stateError .. _strResource.MIGRATION_AFTER_START end
     if state ~= "1" then return true end
     local ctl = Join(_dirTools, FS_CTL)
     if not installx.FilePathExists(ctl) then

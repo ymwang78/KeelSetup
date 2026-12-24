@@ -948,6 +948,15 @@ check(runSetup() == true and exists(KB_FRAGMENT) and exists(HOST .. "\\keelhost.
       "Host\\ lost, record and Data\\ kept: instances restored, fs01 not touched: " .. table.concat(errors, ";"))
 -- Review round 2 (P2): a migration state that cannot be read, or is not 0/1, stops setup before
 -- the service starts; nothing is seeded or redirected on a guess.
+-- Whether text has one of the phrases (the messages in either language).
+local BEFORE_START = {"The service was not started", "服务没有启动"}
+local AFTER_START = {"The service started, but the default archive", "服务已经启动，但"}
+local function says(text, phrases)
+    for _, phrase in ipairs(phrases) do
+        if text and text:find(phrase, 1, true) then return true end
+    end
+    return false
+end
 for _, case in ipairs({{"denied", nil}, {"garbage", "2"}, {"dword", 1}}) do
     upgradeFromV1(case[1] == "denied" and {regReadDenied = {PRODUCT_KEY .. "|" .. PENDING}} or nil)
     addFile(KB_FRAGMENT)
@@ -956,7 +965,49 @@ for _, case in ipairs({{"denied", nil}, {"garbage", "2"}, {"dword", 1}}) do
     check(runSetup() == false and errors[#errors]:find(PENDING, 1, true) and commandAt("service start") == nil
           and not exists(KB_CONFIG) and commandAt(FS_CTL_CAPTURE) == nil,
           "migration state " .. case[1] .. ": setup stops before the service: " .. tostring(errors[#errors]))
+    -- Review round 3 (P3): the message says what the value must be and that the service did not
+    -- start; it does not tell the site to delete the record.
+    check(errors[#errors]:find("REG_SZ", 1, true) and says(errors[#errors], BEFORE_START)
+          and not says(errors[#errors], AFTER_START),
+          "migration state " .. case[1] .. ": the message says the service was not started")
 end
+-- The state unreadable only by the time the service runs (DefaultArchiveToKeelBase): the message
+-- says the service started and fs01's archive was not dealt with.
+upgradeFromV1()
+do
+    local read, original = 0, installx.RegQueryValue
+    installx.RegQueryValue = function(root, path, name)
+        if name == PENDING then
+            read = read + 1
+            if read >= 2 then return nil, 5, "value" end
+        end
+        return original(root, path, name)
+    end
+    local ok = runSetup()
+    installx.RegQueryValue = original
+    check(ok == false and commandAt("service start") ~= nil and fsArchive == "" and pending() == "1"
+          and says(errors[#errors], AFTER_START)
+          and not says(errors[#errors], BEFORE_START),
+          "state unreadable after the start: reported as such: " .. tostring(errors[#errors]))
+end
+-- Review round 3 (P2): a repair after the migration (done) writes the ports before the fragment,
+-- so a run that fails or stops in between leaves the fragment missing and the next run does it all.
+upgradeMigrated({copyFails = {KB_CONFIG}})
+forget(KB_FRAGMENT)
+check(runSetup() == false and not exists(KB_FRAGMENT) and not exists(KB_CONFIG) and pending() == "0"
+      and commandAt("service start") == nil, "done, ports failing: no fragment published, setup fails before the service")
+copyFails = {}
+check(runSetup() == true and exists(KB_FRAGMENT) and exists(KB_CONFIG) and pending() == "0"
+      and fsArchive == "" and commandAt(FS_CTL_CAPTURE) == nil,
+      "running setup again: ports and fragment restored, fs01 not touched: " .. table.concat(errors, ";"))
+-- Stopped after the ports, before the fragment: the next run keeps the ports and adds the fragment.
+upgradeMigrated({copyFails = {KB_FRAGMENT}})
+forget(KB_FRAGMENT)
+check(runSetup() == false and not exists(KB_FRAGMENT) and exists(KB_CONFIG) and pending() == "0",
+      "done, fragment failing after the ports: setup fails, ports in place")
+copyFails = {}
+check(runSetup() == true and exists(KB_FRAGMENT) and commandAt("kbase_server.json.template") == nil
+      and commandAt(FS_CTL_CAPTURE) == nil and pending() == "0", "running setup again adds the fragment, ports kept")
 -- Review round 2 (P2): an interrupted run leaves only <file>.new, never a half-written fragment or
 -- port config; the next run overwrites it and publishes the file.
 upgradeFromV1()

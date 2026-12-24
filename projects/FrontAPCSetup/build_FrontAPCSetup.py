@@ -919,7 +919,7 @@ def check_secret_input_location(secret, places):
         except ValueError:  # another drive
             inside = False
         if inside:
-            raise SystemExit(f"The KeelBase root key lies inside {what} ({directory}): keep it outside the "
+            raise SystemExit(f"The KeelBase root key lies inside {what}: keep it outside the "
                              "repository, the workspace and every build input and output directory")
 
 
@@ -953,10 +953,25 @@ def check_secret_file_inputs(secret, inputs):
     for option, path in inputs.items():
         if path is None:
             continue
-        if Path(path).suffix.lower() in SENSITIVE_SUFFIXES:
-            raise SystemExit(f"{option} {path} looks like a key, certificate or license")
+        # The option only: the path may be the key's.
         if identity is not None and identity.matches(path):
             raise SystemExit(f"{option} names the KeelBase root key")
+        if Path(path).suffix.lower() in SENSITIVE_SUFFIXES:
+            raise SystemExit(f"{option} names a file with a key, certificate or license suffix "
+                             f"({Path(path).suffix.lower()}); it is not a build input")
+
+
+def shown_path(path, secret):
+    """path for an error message, or a placeholder when it is the KeelBase root key (the same path,
+    or another name of the same file)."""
+    if secret is not None and path is not None:
+        try:
+            if os.path.normcase(str(Path(path).resolve())) == os.path.normcase(str(secret)) or (
+                    Path(path).is_file() and os.path.samefile(path, secret)):
+                return "(the KeelBase root key)"
+        except (OSError, ValueError):
+            return "(a path that cannot be resolved)"
+    return str(path)
 
 
 def check_no_secret_inputs(components, secret=None):
@@ -1255,10 +1270,10 @@ def parse_args(argv=None):
         parser.error("cannot find vc_redist.x64.exe in Visual Studio; pass --vc-redist")
     for name in ("host_dir", "module_dir", "keelbase_module_dir", "fs_bin", "deck_dir", "opc_dir", "qt_dir", "python_dir"):
         if not getattr(args, name).is_dir():
-            parser.error(f"--{name.replace('_', '-')} {getattr(args, name)} is not a directory")
+            parser.error(f"--{name.replace('_', '-')} {shown_path(getattr(args, name), args.guard_root_der)} is not a directory")
     for name in ("modeler_exe", "modeler_ts", "qwt_dll", "vc_redist", "host_config"):
         if not getattr(args, name).is_file():
-            parser.error(f"--{name.replace('_', '-')} {getattr(args, name)} does not exist")
+            parser.error(f"--{name.replace('_', '-')} {shown_path(getattr(args, name), args.guard_root_der)} does not exist")
     check_secret_file_inputs(args.guard_root_der, secret_file_inputs(args))
     if args.guard_root_der is not None:
         check_secret_input_location(args.guard_root_der, secret_key_excluded_dirs(args))

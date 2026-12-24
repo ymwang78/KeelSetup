@@ -157,6 +157,47 @@ class SecretInputTest(unittest.TestCase):
         qwt.write_bytes(b"MZ not the key")
         builder.check_secret_file_inputs(self.key, {"--qwt-dll": qwt})
 
+    def test_key_given_as_a_single_file_input_is_refused_without_naming_it(self):
+        # Review round 3 (P2): the key itself as --host-config: the message names the option, not
+        # the path, whichever check catches it (identity, or the suffix without a key to compare).
+        cases = [("FAKE_REVIEW_INPUT.der", True), ("FAKE_REVIEW_INPUT.der", False),
+                 ("FAKE_REVIEW_INPUT.key", True), ("FAKE_REVIEW_INPUT.key", False),
+                 ("FAKE_REVIEW_INPUT.xml", True)]
+        for name, with_secret in cases:
+            key = self.root / name
+            key.write_text("placeholder, not a key")
+            with self.assertRaises(SystemExit, msg=name) as raised:
+                builder.check_secret_file_inputs(key if with_secret else None, {"--host-config": key})
+            message = str(raised.exception.code)
+            self.assertIn("--host-config", message)
+            self.assertNotIn("FAKE_REVIEW_INPUT", message)
+            self.assertNotIn(str(self.root), message)
+
+    def test_location_error_does_not_name_the_directory(self):
+        with self.assertRaises(SystemExit) as raised:
+            builder.check_secret_input_location(self.key, {"--deck-dir": self.key_dir})
+        self.assertIn("--deck-dir", str(raised.exception.code))
+        self.assertNotIn(str(self.key_dir), str(raised.exception.code))
+
+    def test_shown_path_hides_the_key(self):
+        link = self.root / "other-name.bin"
+        os.link(self.key, link)
+        resolved = self.key.resolve()
+        self.assertEqual(builder.shown_path(self.key, resolved), "(the KeelBase root key)")
+        self.assertEqual(builder.shown_path(link, resolved), "(the KeelBase root key)")
+        self.assertEqual(builder.shown_path(self.root / "deck", resolved), str(self.root / "deck"))
+        self.assertEqual(builder.shown_path(self.root / "deck", None), str(self.root / "deck"))
+
+    def test_directory_option_naming_the_key_is_refused_without_naming_it(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            builder.parse_args(["--workspace", self.tmp.name, "--guard-root-der", str(self.key),
+                                "--host-dir", str(self.key), "--modeler-exe", str(self.root / "m.exe"),
+                                "--vc-redist", str(self.root / "vc.exe")])
+        self.assertIn("is not a directory", stderr.getvalue())
+        self.assertNotIn(str(self.key), stderr.getvalue())
+        self.assertNotIn(self.key.name, stderr.getvalue())
+
     def test_excluded_dirs_cover_single_file_inputs_and_vcpkg_from_the_environment(self):
         args = types.SimpleNamespace(
             workspace=self.root / "ws", output_dir=self.root / "out", guard_verify_dir=None,
