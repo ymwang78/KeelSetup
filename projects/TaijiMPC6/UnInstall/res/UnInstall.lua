@@ -202,6 +202,15 @@ function PreSetup()
         or installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
             "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaiJiMPC5", "UninstallString") ~= nil
         or installx.FilePathExists(_dirCompany .. "\\TaiJiMPC5\\TaiJiMPC.exe")
+    if not keepShared then
+        local state = DataCollectorState(_dirCompany)
+        if state == "conflict" or (state ~= "absent" and
+            (not installx.FilePathSecure(_dirCompany .. "\\TaiJiDataClient", true)
+             or not RunDataCollectorBatch(_dirCompany, true))) then
+            installx.LogPrint("TaiJiDataCollector: removal or ownership verification failed")
+            return false
+        end
+    end
     removeOwnedHostService("TaijiHost6")
     local host = _dirCompany .. "\\TaijiHost6\\TaijiHost.exe"
     stopProcessAtPath(host)
@@ -227,7 +236,7 @@ function PreSetup()
         deleteIfExists(installx.FilePathGetSpecialLocation(CSIDL.COMMON_DESKTOPDIRECTORY) .. "\\TaiJiMPC6.lnk")
         deleteIfExists(installx.FilePathGetSpecialLocation(CSIDL.COMMON_STARTMENU) .. "\\Programs\\TaijiControl\\TaiJiMPC6.lnk")
         deleteIfExists(_dirCompany .. "\\TaiJiMPC6")
-        return
+        return true
     end
     stopProcessAtPath(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe")
 
@@ -243,7 +252,6 @@ function PreSetup()
 
     -- 5. Run uninstall counterparts of the install_*.bat scripts, when present.
     runUninstallBatch(_dirCompany .. "\\TaiJiDataSvc\\uninstall_TaiJiDataSvc.bat", 30)
-    runUninstallBatch(_dirCompany .. "\\TaiJiDataClient\\uninstall_TaijiDataCollector.bat", 30)
     runUninstallBatch(_dirCompany .. "\\TaijiPYSim\\uninstall_taijiopcsim.bat", 30)
 
     -- 6. Remove TaiJiOPCSim's COM class (32-bit view) and its DCOM identity (AppID keys, shared by
@@ -299,6 +307,7 @@ function PreSetup()
     deleteIfExists(_dirCompany .. "\\Common")
 
     installx.LogPrint("UnInstall PreSetup done, exe home left for native cleanup: " .. _dirExeHome)
+    return true
 end
 
 function PostSetup()

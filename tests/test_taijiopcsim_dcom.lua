@@ -88,6 +88,7 @@ for _, project in ipairs(projects) do
     for _, uninstProject in ipairs({"TaijiMPC", "TaijiMPC6"}) do
         reset(true)
         RegisterTaiJiOPCSim()
+        DataCollectorState = function() return "absent" end
         assert(loadfile("projects/" .. uninstProject .. "/UnInstall/res/UnInstall.lua"))()
         PreSetup()
         local left = next(registry)

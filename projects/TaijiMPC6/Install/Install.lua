@@ -1069,6 +1069,9 @@ end
 -- the ImagePath cannot be read, which is never owned).
 local function ComponentServiceOwned(service)
     local exe = ServiceExecutable(service.name)
+    if service.name == "TaiJiDataCollector" then
+        return DataCollectorRegistration(_dirCompany) == "owned", exe
+    end
     return exe ~= nil and IsUnderDir(exe, _dirCompany .. "\\" .. service.dir), exe
 end
 
@@ -1083,6 +1086,12 @@ end
 -- (registered to another directory, or its ImagePath unreadable); nil when there is no such service
 -- or it is ours. A conflicting service is never stopped, started or recorded by this setup.
 local function ComponentServiceConflict(service)
+    if service.name == "TaiJiDataCollector" then
+        if DataCollectorRegistration(_dirCompany) == "conflict" then
+            return ServiceConflictMessage(service.name, ServiceExecutable(service.name))
+        end
+        return nil
+    end
     if not ServiceExists(service.name) then
         return nil
     end
@@ -1169,6 +1178,9 @@ end
 -- otherwise false and the message, the entry staying recorded, unconfirmed, for
 -- RestorePausedServices to read again and start once the stop has completed.
 local function PauseService(entry, stop)
+    if entry.name == "TaiJiDataCollector" and not ComponentServiceOwned(SERVICES["DataService.Client"]) then
+        return false, ServiceConflictMessage(entry.name, ServiceExecutable(entry.name))
+    end
     entry.stopConfirmed = false
     table.insert(_pausedServices, entry)
     stop()
@@ -1184,6 +1196,9 @@ end
 
 local function VerifyPausedServiceIdentity(entry)
     local curExe = ServiceExecutable(entry.name)
+    if entry.name == "TaiJiDataCollector" and not ComponentServiceOwned(SERVICES["DataService.Client"]) then
+        return false, curExe
+    end
     if entry.exe == nil or curExe == nil or not SamePath(curExe, entry.exe) or not IsUnderAnyDir(curExe, entry.expectedDirs) then
         return false, curExe
     end
@@ -1458,6 +1473,11 @@ function StopSelectedComponents()
             local serviceDir = _dirCompany .. "\\" .. service.dir
             local owned, svcExe = ComponentServiceOwned(service)
             local exists = ServiceExists(service.name)
+            if (selected or (paused and svcExe and IsUnderDir(svcExe, serviceDir))) and service.name == "TaiJiDataCollector" then
+                local state = DataCollectorRegistration(_dirCompany)
+                if state == "conflict" then return false, ServiceConflictMessage(service.name, svcExe) end
+                exists = state ~= "absent"
+            end
             if selected and exists and not owned then
                 -- StartSetup and PrepareInstall refused this (CheckComponentServiceOwners): the
                 -- service changed while the ones before it were stopping. Nothing of it is stopped,
@@ -1490,7 +1510,7 @@ function StopSelectedComponents()
                     if not stopped then
                         return false, stopErr
                     end
-                else
+                elseif service.name ~= "TaiJiDataCollector" then
                     stop()
                 end
             elseif paused and service.servicePython and exists then
@@ -1653,7 +1673,23 @@ local function SetupComponentService(key, waitSec)
         return true
     end
     local commandOk
-    if ServiceExists(service.name) then
+    if service.name == "TaiJiDataCollector" then
+        local state = DataCollectorState(_dirCompany)
+        if state == "absent" then
+            commandOk = RunDataCollectorBatch(_dirCompany, false)
+        elseif state == "stopped" then
+            local exit, _, _, _, timeout = installx.ProcessCaptureOutput("net.exe start TaiJiDataCollector", waitSec)
+            commandOk = exit == 0 and not timeout
+        elseif state == "running" then
+            commandOk = true
+        else
+            return false, ServiceConflictMessage(service.name, ServiceExecutable(service.name))
+        end
+        if not commandOk or PollServiceState(service.name, STARTING) ~= "running"
+            or DataCollectorState(_dirCompany) ~= "running" then
+            return false, string.format(_strResource.SERVICE_RESTART_FAILED, service.name)
+        end
+    elseif ServiceExists(service.name) then
         local conflict = ComponentServiceConflict(service)
         if conflict then
             installx.LogPrint("ERROR: not starting " .. service.name .. ": " .. conflict)
@@ -1978,6 +2014,9 @@ function PrepareInstall()
     end
 
     local secured, problem, code = SecureInstallDirectories()
+    if secured and ComponentSelected("DataService.Client") then
+        secured, problem, code = installx.PrepareDataClientLogs(_dirCompany)
+    end
     if not secured then
         FailSetup(string.format(_strResource.UNSAFE_PATH, tostring(problem), tostring(code)))
         return false
@@ -2010,7 +2049,9 @@ function PrepareInstall()
     if #resourceIDs == 0 then
         return FailPrepare(_strResource.EXTRACT_START_FAILED)
     end
-    local unzipOk = installx.FilePathUnzip(resourceIDs, _dirCompany)
+    local config = "TaiJiDataClient\\config.ini"
+    local preserve = ComponentSelected("DataService.Client") and installx.FilePathExists(_dirCompany .. "\\" .. config)
+    local unzipOk = installx.FilePathUnzip(resourceIDs, _dirCompany, preserve and {config} or nil)
     if not unzipOk then
         return FailPrepare(_strResource.EXTRACT_START_FAILED)
     end

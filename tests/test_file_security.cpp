@@ -36,6 +36,7 @@ AceSummary summarize(const std::wstring& path)
         ACCESS_ALLOWED_ACE* ace = nullptr;
         if (!GetAce(dacl, i, reinterpret_cast<void**>(&ace)) || ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE)
             continue;
+        if (ace->Header.AceFlags & INHERIT_ONLY_ACE) continue;
         ++summary.total;
         if (!(ace->Header.AceFlags & INHERITED_ACE) && !summary.isProtected)
             ++summary.explicitAces;
@@ -337,6 +338,59 @@ TEST_F(SecureDirectoryFixture, SystemOwnedRootBypassesFastPathAndNormalizesOwner
     ASSERT_TRUE(secureDirectory(dir, true).ok);
     EXPECT_TRUE(summarize(dir).ownerIsAdministrators);
     EXPECT_TRUE(file_security::isDirectoryAlreadySecured(dir, true, {}));
+}
+
+TEST_F(SecureDirectoryFixture, CollectorCanRotateFilesButCannotReplaceDirectoriesOrCode) {
+    const auto client = base + L"\\TaiJiDataClient";
+    const auto log = client + L"\\log";
+    const auto sink = log + L"\\datacollector";
+    writeFile(client + L"\\config.ini");
+    writeFile(sink + L"\\existing.log");
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto result = prepareDataClientLogs(base);
+        ASSERT_TRUE(result.ok) << result.error;
+        EXPECT_TRUE(file_security::isPathAlreadySecured(client, true));
+        EXPECT_TRUE(file_security::isPathAlreadySecured(log, true));
+        for (const auto& dir : {sink, log + L"\\dataviewer"}) {
+            const auto mask = summarize(dir).users;
+            EXPECT_TRUE(mask & FILE_ADD_FILE);
+            EXPECT_EQ(mask & (FILE_ADD_SUBDIRECTORY | DELETE | WRITE_DAC | WRITE_OWNER), 0u);
+        }
+        writeFile(sink + L"\\new.log");
+        for (const auto* name : {L"\\existing.log", L"\\new.log"}) {
+            auto mask = summarize(sink + name).users;
+            EXPECT_TRUE(mask & FILE_WRITE_DATA);
+            EXPECT_TRUE(mask & DELETE);
+        }
+    }
+}
+
+TEST_F(SecureDirectoryFixture, RestrictedUserCanWriteLogsOnlyAndSetupCanRunAgain) {
+    const auto client = base + L"\\TaiJiDataClient";
+    ASSERT_TRUE(prepareDataClientLogs(base).ok);
+    HANDLE original = nullptr, restricted = nullptr;
+    ASSERT_TRUE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &original));
+    BYTE buffer[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(buffer);
+    ASSERT_TRUE(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, buffer, &size));
+    SID_AND_ATTRIBUTES disable{buffer, 0};
+    BOOL created = CreateRestrictedToken(original, DISABLE_MAX_PRIVILEGE, 1, &disable, 0, nullptr,
+                                         0, nullptr, &restricted);
+    CloseHandle(original);
+    ASSERT_TRUE(created);
+    BOOL impersonated = ImpersonateLoggedOnUser(restricted);
+    CloseHandle(restricted);
+    ASSERT_TRUE(impersonated);
+    for (const auto* name : {L"datacollector", L"dataviewer"}) {
+        const auto file = client + L"\\log\\" + name + L"\\ordinary.log";
+        std::ofstream output(file);
+        EXPECT_TRUE(output.good()) << GetLastError();
+        output << "test";
+    }
+    EXPECT_FALSE(std::ofstream(client + L"\\code.dll").good());
+    EXPECT_FALSE(CreateDirectoryW((client + L"\\log\\datacollector\\other").c_str(), nullptr));
+    ASSERT_TRUE(RevertToSelf());
+    ASSERT_TRUE(prepareDataClientLogs(base).ok);
 }
 
 #ifndef USE_GTEST_MAIN

@@ -200,6 +200,8 @@ local function makeState(opts)
         COMMON_DESKTOPDIRECTORY = 25,
         COMMON_STARTMENU = 22,
     }
+    env.DataCollectorState = function() return state.services.taijidatacollector or "absent" end
+    env.RunDataCollectorBatch = function() return true end
     env.RunBatchFile = function(path, wait)
         table.insert(state.batches, {path = path, wait = wait})
         return true
@@ -312,6 +314,7 @@ local function makeState(opts)
             end
             return regGet(root, path, name)
         end,
+        PrepareDataClientLogs = function() return true end,
         FilePathSecure = function() return true end,
         RegGetDefaultValue = function() return nil end,
         RegSetValue = regSet,

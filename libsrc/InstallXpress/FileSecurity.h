@@ -487,3 +487,61 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
     result.ok = true;
     return result;
 }
+
+// Keep all executable and configuration directories read-only. Only the two fixed
+// sinks may create files. No create-directory, delete-directory or ACL rights.
+// Repeated installs must not walk user-created files once this DACL is in place.
+inline SecureDirectoryResult prepareDataClientLogs(const std::wstring& root)
+{
+    using namespace file_security;
+    const std::wstring client = root + L"\\TaiJiDataClient";
+    const std::wstring logs = client + L"\\log";
+    for (const auto& path : {client, logs}) {
+        auto secured = secureDirectory(path, true);
+        if (!secured.ok)
+            return secured;
+    }
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OIIO;0x1301bf;;;BU)",
+            SDDL_REVISION_1, &sd, nullptr))
+        return fail(logs, GetLastError());
+    struct FreeDescriptor {
+        PSECURITY_DESCRIPTOR value;
+        ~FreeDescriptor() { LocalFree(value); }
+    } release{sd};
+    PACL wanted = nullptr;
+    BOOL present = FALSE, defaulted = FALSE;
+    GetSecurityDescriptorDacl(sd, &present, &wanted, &defaulted);
+    for (const auto* name : {L"datacollector", L"dataviewer"}) {
+        const std::wstring path = logs + L"\\" + name;
+        DWORD flags = GetFileAttributesW(path.c_str());
+        if (flags != INVALID_FILE_ATTRIBUTES) {
+            if (!(flags & FILE_ATTRIBUTE_DIRECTORY) || (flags & FILE_ATTRIBUTE_REPARSE_POINT))
+                return fail(path, ERROR_INVALID_DATA);
+            PSECURITY_DESCRIPTOR current = nullptr;
+            PACL acl = nullptr;
+            PSID owner = nullptr;
+            DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl, nullptr, &current);
+            if (status != ERROR_SUCCESS)
+                return fail(path, status);
+            FreeDescriptor freeCurrent{current};
+            SECURITY_DESCRIPTOR_CONTROL control = 0;
+            DWORD revision = 0;
+            if (owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) && acl &&
+                GetSecurityDescriptorControl(current, &control, &revision) && (control & SE_DACL_PROTECTED) &&
+                acl->AclSize == wanted->AclSize && memcmp(acl, wanted, wanted->AclSize) == 0)
+                continue;
+        }
+        auto secured = secureDirectory(path, true);
+        if (!secured.ok)
+            return secured;
+        // Update pre-existing, trusted log files on first migration as well.
+        DWORD status = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, wanted, nullptr);
+        if (status != ERROR_SUCCESS)
+            return fail(path, status);
+    }
+    return {true, {}, ERROR_SUCCESS};
+}

@@ -191,6 +191,15 @@ function PreSetup()
     installx.LogPrint("UnInstall PreSetup begin")
 
     local keepShared = HasTaijiMPC6()
+    if not keepShared then
+        local state = DataCollectorState(_dirCompany)
+        if state == "conflict" or (state ~= "absent" and
+            (not installx.FilePathSecure(_dirCompany .. "\\TaiJiDataClient", true)
+             or not RunDataCollectorBatch(_dirCompany, true))) then
+            installx.LogPrint("TaiJiDataCollector: removal or ownership verification failed")
+            return false
+        end
+    end
     if keepShared then
         installx.LogPrint("TaijiMPC6 or KeelHost/HostVM service detected under " .. _dirCompany .. "; keeping shared directories and registry")
     end
@@ -260,7 +269,6 @@ function PreSetup()
     -- 5. Run uninstall counterparts of the install_*.bat scripts, when present.
     if not keepShared then
         runUninstallBatch(_dirCompany .. "\\TaiJiDataSvc\\uninstall_TaiJiDataSvc.bat", 30)
-        runUninstallBatch(_dirCompany .. "\\TaiJiDataClient\\uninstall_TaiJiDataClient.bat", 30)
         runUninstallBatch(_dirCompany .. "\\TaijiPYSim\\uninstall_taijiopcsim.bat", 30)
     end
 
@@ -338,6 +346,7 @@ function PreSetup()
     end
 
     installx.LogPrint("UnInstall PreSetup done, exe home left for native cleanup: " .. _dirExeHome)
+    return true
 end
 
 function PostSetup()

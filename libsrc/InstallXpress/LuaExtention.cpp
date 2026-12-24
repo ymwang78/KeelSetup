@@ -858,6 +858,15 @@ static int l_FilePathSecure(lua_State* L)
     return 3;
 }
 
+static int l_PrepareDataClientLogs(lua_State* L)
+{
+    auto result = prepareDataClientLogs(Utf82Unicode(luaL_checkstring(L, 1)));
+    lua_pushboolean(L, result.ok);
+    lua_pushstring(L, UnicodeToUtf8(result.problem).c_str());
+    lua_pushinteger(L, result.error);
+    return 3;
+}
+
 // Unlike recursive FilePathMkdir, this fails if another initialization already owns the marker.
 static int l_FilePathCreateDirectory(lua_State* L)
 {
@@ -2041,6 +2050,48 @@ CSIDL = {
     COMMON_STARTMENU=22, COMMON_PROGRAMS=23, COMMON_STARTUP=24,
     COMMON_DESKTOPDIRECTORY=25, APPDATA=26, PRINTHOOD=27, PROGRAM_FILES=38,
 }
+-- An NSSM registration belongs here only when both the wrapper and the wrapped
+-- application match. Distinguish access failures and pending removal from absence.
+function DataCollectorRegistration(root)
+    local key = "SYSTEM\\CurrentControlSet\\Services\\TaiJiDataCollector"
+    local image, kind, stage = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, key, "ImagePath")
+    if image == nil and kind == 2 and stage == "key" then return "absent" end
+    local app = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, key .. "\\Parameters", "Application")
+    local function matches(value, relative)
+        if type(value) ~= "string" then return false end
+        value = value:match('^%s*"([^"]+)"%s*$') or value:match("^%s*(.-)%s*$")
+        return value:gsub("/", "\\"):lower() == (root .. "\\TaiJiDataClient\\" .. relative):lower()
+    end
+    if not matches(image, "bin\\nssm.exe") or not matches(app, "DataCollector.exe") then return "conflict" end
+    return "owned"
+end
+
+function DataCollectorState(root)
+    local state = installx.ServiceState("TaiJiDataCollector")
+    local registration = DataCollectorRegistration(root)
+    if state == nil and registration == "absent" then return "absent" end
+    if registration == "owned" and (state == "running" or state == "stopped") then return state end
+    return "conflict"
+end
+
+-- Keep the vendor scripts unmodified. Redirect stdin so their final PAUSE
+-- cannot hang setup. PAUSE can mask a failed NSSM command, so verify SCM too.
+function RunDataCollectorBatch(root, remove)
+    local dir = root .. "\\TaiJiDataClient\\"
+    local path = dir .. (remove and "uninstall_TaijiDataCollector.bat" or "install_TaijiDataCollector.bat")
+    if path:find('[%%"\r\n]') or not installx.FilePathExists(path) then return false end
+    local state = DataCollectorState(root)
+    if remove and state == "absent" then return true end
+    if state == "conflict" or (not remove and state ~= "absent") then return false end
+    local exit, _, _, _, timeout = installx.ProcessCaptureOutput('cmd.exe /d /v:off /s /c ""' .. path .. '" <nul"', 60)
+    if exit ~= 0 or timeout then return false end
+    for i = 1, 30 do
+        if DataCollectorState(root) == (remove and "absent" or "running") then return true end
+        installx.Sleep(200)
+    end
+    return false
+end
+
 function RunBatchFile(batchPath, waitSeconds)
     if not installx.FilePathExists(batchPath) then
         installx.LogPrint("Skip missing batch file: " .. batchPath)
@@ -2088,6 +2139,7 @@ static const luaL_Reg reglib[] = {
     {"HostVMInfoAttribute", l_HostVMInfoAttribute},
     {"FilePathCreateDirectory", l_FilePathCreateDirectory},
     {"FilePathSecure", l_FilePathSecure},
+    {"PrepareDataClientLogs", l_PrepareDataClientLogs},
     {"FilePathGetSpecialLocation", l_FilePathGetSpecialLocation},
     {"FilePathMkdir", l_FilePathMakeDir},
     {"FilePathSaveResource", l_FilePathSaveResource},
