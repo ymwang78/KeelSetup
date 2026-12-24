@@ -45,7 +45,12 @@ local regWriteFails    -- "path|name" (lowercased) RegSetValue refuses
 local regReadDenied    -- "path|name" (lowercased) RegQueryValue cannot read (access denied)
 local regDeleteFails   -- "path\\key" (lowercased) RegDeleteKey refuses
 local markerWriteFails
-local serviceList      -- nil: reg.exe lists the services; "fails": cannot run; "error": exits 1 with a message
+local serviceList      -- nil: the scan lists the services; "fails": cannot run; "error": exits 1 with a
+                       -- message; "garbage", "count", "noend", "afterend", "truncated", "timedout", "exit":
+                       -- output that does not parse, has the wrong count, no end record, a record after it,
+                       -- is cut off, timed out, or comes with exit code 1
+local shortNames       -- lowercased existing directory -> its 8.3 short name (default: its name uppercased)
+local environment      -- lowercased variable -> value, for %VARIABLE% in service settings
 local serviceCase      -- lowercased service name -> its name
 local stuckServices    -- service name -> true: "service stop" / "service remove" have no effect
 local deleteFails      -- lowercased paths FilePathDelete cannot remove
@@ -90,6 +95,37 @@ local function service(name, state, exe)
     serviceStates[name] = state
 end
 
+-- -EncodedCommand's base64 of UTF-16LE back to UTF-8 (the scan's text).
+local function decodeCommand(encoded)
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    assert(#encoded % 4 == 0 and encoded:match("^[%w+/]*=?=?$"), "not base64")
+    local bytes = {}
+    for i = 1, #encoded, 4 do
+        local v, pad = 0, 0
+        for k = 0, 3 do
+            local ch = encoded:sub(i + k, i + k)
+            if ch == "=" then pad = pad + 1 v = v << 6 else v = (v << 6) | (alphabet:find(ch, 1, true) - 1) end
+        end
+        table.insert(bytes, string.char((v >> 16) & 0xFF))
+        if pad < 2 then table.insert(bytes, string.char((v >> 8) & 0xFF)) end
+        if pad < 1 then table.insert(bytes, string.char(v & 0xFF)) end
+    end
+    local data, out, i = table.concat(bytes), {}, 1
+    assert(#data % 2 == 0, "odd UTF-16")
+    while i <= #data do
+        local u = data:byte(i) | (data:byte(i + 1) << 8)
+        i = i + 2
+        if u >= 0xD800 and u <= 0xDBFF then
+            local lo = data:byte(i) | (data:byte(i + 1) << 8)
+            i = i + 2
+            assert(lo >= 0xDC00 and lo <= 0xDFFF, "bad surrogate")
+            u = 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+        end
+        table.insert(out, utf8.char(u))
+    end
+    return table.concat(out)
+end
+
 HRootKey = {HKEY_CLASSES_ROOT = 0, HKEY_LOCAL_MACHINE = 2}
 CSIDL = {COMMON_DESKTOPDIRECTORY = 25, COMMON_STARTMENU = 22}
 RunBatchFile = function(path) table.insert(commands, "bat " .. path) return true end
@@ -126,27 +162,76 @@ installx = {
         if value == nil then return nil, 2, "value" end
         return value, type(value) == "number" and "dword" or "sz"
     end,
-    -- System32 reg.exe query HKLM\...\Services /s /d /f "<dir>": the services whose key holds dir.
+    -- System32 Windows PowerShell -EncodedCommand <the service scan>: the scan's records for the
+    -- install path in the script, from the services in registry (a stand-in for its PowerShell).
     ProcessCaptureOutput = function(command)
         table.insert(commands, "capture " .. command)
-        assert(command:find('^"' .. SYSTEM:gsub("%p", "%%%0") .. '\\reg%.exe" query "HKLM\\SYSTEM\\CurrentControlSet\\Services" /s /d /f "'),
-               "unexpected capture " .. command)
+        local prefix = '"' .. SYSTEM .. '\\WindowsPowerShell\\v1.0\\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand '
+        assert(command:sub(1, #prefix) == prefix, "unexpected capture " .. command)
+        local script = decodeCommand(command:sub(#prefix + 1))
         if serviceList == "fails" then return nil, 5 end
-        if serviceList == "error" then return 1, "ERROR: Access is denied.\r\n", false, 0, false end
-        local dir = command:match('/f "([^"]+)"$'):lower()
-        local lines = {}
-        for key, values in pairs(registry) do
-            local name = key:match("^system\\currentcontrolset\\services\\([^\\]+)$")
-            for _, value in pairs(name and values or {}) do
-                if type(value) == "string" and value:lower():find(dir, 1, true) then
-                    table.insert(lines, "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\" .. (serviceCase[name] or name))
-                    table.insert(lines, "    ImagePath    REG_EXPAND_SZ    " .. value)
-                    break
+        if serviceList == "error" then return 1, "Exception calling \"OpenSubKey\": Requested registry access is not allowed.\r\n", false, 0, false end
+        local literal = assert(script:match("\n%$dir = '(.-)'\n"), "no $dir in the scan")
+        assert(not literal:gsub("''", ""):find("'"), "a quote ends $dir early: " .. literal)
+        local dir = literal:gsub("''", "'")
+        local lines, keys, segs = {}, {}, {}
+        local esc = function(s) return (s:gsub("[%%\t\r\n]", function(c) return string.format("%%%02X", c:byte()) end)) end
+        for part in dir:sub(4):gmatch("[^\\]+") do table.insert(segs, part) end
+        local p = dir:sub(1, 3)
+        for i, seg in ipairs(segs) do
+            p = (p:sub(-1) == "\\" and p or p .. "\\") .. seg
+            local short = exists(p) and (shortNames[lower(p)] or seg:upper()) or nil
+            if short then table.insert(lines, "A\t" .. i .. "\t" .. esc(short)) end
+            if i == math.max(1, #segs - 1) then
+                table.insert(keys, seg:lower())
+                if short then table.insert(keys, short:lower()) end
+            end
+        end
+        local names, seen, values, unknown = {}, {}, 0, 0
+        for key in pairs(registry) do
+            local name = key:match("^system\\currentcontrolset\\services\\([^\\]+)")
+            if name and not seen[name] then seen[name] = true table.insert(names, name) end
+        end
+        table.sort(names)
+        for _, name in ipairs(names) do
+            local shown = serviceCase[name] or name
+            local held = {}
+            for key, entries in pairs(registry) do
+                local own = "system\\currentcontrolset\\services\\" .. name
+                if key == own or key:sub(1, #own + 1) == own .. "\\" then
+                    for valueName, value in pairs(entries) do
+                        for _, text in ipairs(type(value) == "table" and value or {value}) do
+                            if type(text) == "string" then table.insert(held, {valueName, text}) end
+                        end
+                    end
+                end
+            end
+            table.sort(held, function(a, b) return a[1] .. a[2] < b[1] .. b[2] end)
+            for _, entry in ipairs(held) do
+                local x = entry[2]:gsub("%%([^%%]+)%%", function(var) return environment[var:lower()] end)
+                local lx = x:lower()
+                if x:find("%%[^%%%s]+%%[\\/]") then
+                    table.insert(lines, "U\t" .. esc(shown) .. "\t" .. esc(entry[1]) .. "\t" .. esc(x)) unknown = unknown + 1
+                else
+                    for _, k in ipairs(keys) do
+                        if lx:find(k, 1, true) then
+                            table.insert(lines, "V\t" .. esc(shown) .. "\t" .. esc(entry[1]) .. "\t" .. esc(x)) values = values + 1
+                            break
+                        end
+                    end
                 end
             end
         end
-        if #lines == 0 then return 1, "End of search: 0 match(es) found.\r\n", false, 0, false end
-        return 0, "\r\n" .. table.concat(lines, "\r\n") .. "\r\n\r\nEnd of search: " .. (#lines // 2) .. " match(es) found.\r\n", false, 0, false
+        local total = #names + 200   -- the system's own services
+        if serviceList == "garbage" then table.insert(lines, 1, "WARNING: something else") end
+        if serviceList == "count" then values = values + 1 end
+        if serviceList ~= "noend" then table.insert(lines, "E\t" .. total .. "\t" .. values .. "\t" .. unknown) end
+        if serviceList == "afterend" then table.insert(lines, "A\t1\tLATE") end
+        local output = table.concat(lines, "\n") .. "\n"
+        if serviceList == "truncated" then return 0, output, true, 0, false end   -- complete-looking, but flagged
+        if serviceList == "timedout" then return 0, output, false, 0, true end
+        if serviceList == "exit" then return 1, output, false, 0, false end
+        return 0, output, false, 0, false
     end,
     FileReadText = function(path)
         if not files[lower(path)] or contents[lower(path)] == nil then return nil, 2 end
@@ -366,6 +451,9 @@ local function reset(options)
     for _, key in ipairs(options.regDeleteFails or {}) do regDeleteFails[lower(key)] = true end
     markerWriteFails = options.markerWriteFails == true
     serviceList, serviceCase = options.serviceList, {}
+    shortNames = {}
+    for path, short in pairs(options.shortNames or {}) do shortNames[lower(path)] = short end
+    environment = {systemdrive = "C:", systemroot = "C:\\Windows", programfiles = "C:\\Program Files"}
     hostSeedAttributes = options.hostSeedAttributes or {projects_dir = "../Data", vmport = "7840"}
     unzipped, failed, errors, serviceStates, subvms, missing = nil, nil, {}, {}, {}, {}
     failServiceConfig = options.failServiceConfig == true
@@ -1041,5 +1129,104 @@ install({args = {s = true}})
 check(runSetup() == true and commandAt("capture ") ~= nil, "fresh install lists the services and goes on")
 install({args = {s = true}, installed = LIVE, recorded = LIVE, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
 check(runSetup() == true, "upgrade goes on")
+
+----------------------------------------------------------------------------------------------------
+-- Review round 5: every spelling of Host\'s path counts, whole components only, and an incomplete
+-- service list is no list
+
+local SERVICES_KEY = "SYSTEM\\CurrentControlSet\\Services\\"
+local FRONTAPC = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}
+-- Uninstalls (then repairs) FrontAPC with one more service whose value name holds text, and checks
+-- whether both refuse, naming the service, before anything is changed, or both go on.
+local function withService(label, name, valueName, text, refused, options)
+    options = options or {}
+    local function add()
+        serviceCase[name:lower()] = name
+        setReg(SERVICES_KEY .. name .. (options.subkey or ""), valueName, text)
+    end
+    uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = add, shortNames = options.shortNames})
+    local message = QueryByKey("UninstallError")
+    if refused then
+        check(message:find(name, 1, true) and (options.expect == nil or message:find(options.expect, 1, true))
+              and uninstallerUntouched() and serviceStates.FrontAPC == "running",
+              label .. ": uninstall refused: " .. message)
+    else
+        check(message == "" and not exists(HOST) and getReg(SERVICES_KEY .. name .. (options.subkey or ""), valueName) == text,
+              label .. ": uninstalled, the other service kept: " .. message)
+    end
+    install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, shortNames = options.shortNames})
+    add()
+    local ok = runSetup()
+    if refused then
+        check(ok == false and failed:find(name, 1, true) and untouched(), label .. ": setup refused: " .. tostring(failed))
+    else
+        check(ok == true, label .. ": setup goes on: " .. tostring(failed))
+    end
+end
+
+-- P1: the spellings of Host\ a service may use, expanded and compared as paths.
+local UNVERIFIED = "无法核实"
+withService("REG_EXPAND_SZ %SystemDrive%", "FA2", "ImagePath", "%SystemDrive%\\FrontAPC\\Host\\KeelHost.exe daemon FA2", true)
+withService("variable in lower case", "FA2", "ImagePath", "\"%systemdrive%\\frontapc\\host\\KeelHost.exe\" daemon FA2", true)
+withService("quoted, with arguments", "FA2", "ImagePath", "\"C:\\FrontAPC\\Host\\KeelHost.exe\" daemon FA2 -x", true)
+withService("unquoted, with arguments", "FA2", "ImagePath", "C:\\FrontAPC\\Host\\KeelHost.exe daemon FA2", true)
+withService("Host\\ only as an argument", "FA2", "ImagePath", "C:\\Tools\\runner.exe --home=C:\\FrontAPC\\Host", true)
+withService("Host\\ itself, quoted", "FA2", "AppDirectory", "\"C:\\FrontAPC\\Host\"", true, {subkey = "\\Parameters"})
+withService("forward slashes, other case", "FA2", "ImagePath", "c:/FRONTAPC/host/KeelHost.exe", true)
+withService("8.3 short name", "FA2", "ImagePath", "C:\\FRONTA~1\\Host\\KeelHost.exe", true, {shortNames = {[INSTALL] = "FRONTA~1"}})
+withService("8.3 short name of Host\\", "FA2", "ImagePath", "C:\\FrontAPC\\HOST~1\\KeelHost.exe", true, {shortNames = {[HOST] = "HOST~1"}})
+withService("trailing dot", "FA2", "ImagePath", "C:\\FrontAPC.\\Host\\KeelHost.exe", true)
+withService("\\\\?\\ prefix", "FA2", "ImagePath", "\\\\?\\C:\\FrontAPC\\Host\\KeelHost.exe", true)
+withService("\\??\\ prefix", "FA2", "ImagePath", "\\??\\C:\\FrontAPC\\Host\\KeelHost.exe", true)
+withService("admin share", "FA2", "ImagePath", "\\\\localhost\\C$\\FrontAPC\\Host\\KeelHost.exe", true)
+withService("REG_MULTI_SZ entry", "FA2", "Paths", {"C:\\Windows", "C:\\FrontAPC\\Host\\modules"}, true, {subkey = "\\Parameters"})
+withService("non-ASCII service name", "前端服务", "ImagePath", "C:\\FrontAPC\\Host\\KeelHost.exe", true)
+-- A value that cannot be checked: an unknown variable leading a path, a . or .. component.
+withService("unexpanded variable", "FA2", "ImagePath", "%FRONTAPC_HOME%\\Host\\KeelHost.exe", true, {expect = UNVERIFIED})
+withService(".. component", "FA2", "ImagePath", "C:\\FrontAPC\\Data\\..\\Host\\KeelHost.exe", true, {expect = UNVERIFIED})
+withService(". component", "FA2", "ImagePath", "C:\\FrontAPC\\.\\Host\\KeelHost.exe", true, {expect = UNVERIFIED})
+
+-- P2: a directory next to Host\ whose name starts the same is not Host\; nor is a file named so.
+withService("sibling HostBackup\\", "Backup", "ImagePath", "\"C:\\FrontAPC\\HostBackup\\KeelHost.exe\" daemon Backup", false)
+withService("sibling Host.old\\", "Backup", "ImagePath", "C:\\FrontAPC\\Host.old\\KeelHost.exe", false)
+withService("sibling Host-2\\", "Backup", "ImagePath", "C:\\FrontAPC\\Host-2\\KeelHost.exe", false)
+withService("file Host.exe", "Backup", "ImagePath", "C:\\FrontAPC\\Host.exe", false)
+withService("another install's Host\\", "Backup", "ImagePath", "C:\\FrontAPC2\\Host\\KeelHost.exe", false)
+withService("Host\\ below another directory", "Backup", "ImagePath", "C:\\Old\\FrontAPC\\Host\\KeelHost.exe", false)
+withService("other drive", "Backup", "ImagePath", "D:\\FrontAPC\\Host\\KeelHost.exe", false)
+withService("display text with a variable", "Backup", "DisplayName", "@frontapc.inf,%FrontAPC.SvcDesc%;FrontAPC helper", false)
+
+-- P1/P3: a scan that did not finish, or whose output does not parse, leaves the services unknown.
+for _, mode in ipairs({"garbage", "count", "noend", "afterend", "truncated", "timedout", "exit"}) do
+    uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, serviceList = mode})
+    check(QueryByKey("UninstallError") ~= "" and uninstallerUntouched() and serviceStates.FrontAPC == "running",
+          "scan output " .. mode .. ": uninstall refused: " .. QueryByKey("UninstallError"))
+    install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, serviceList = mode})
+    check(runSetup() == false and untouched(), "scan output " .. mode .. ": setup refused")
+end
+
+-- The scan is handed the install path whatever characters it has (the script's quoting, UTF-8 to
+-- UTF-16), and finds Host\ there.
+local ODD = "D:\\Front'APC 工具𝔽"
+install({args = {s = true, path = ODD}})
+StartSetup()
+check(unzipped ~= nil and failed == nil and commandAt("capture ") ~= nil, "fresh install into " .. ODD .. ": " .. tostring(failed))
+install({args = {s = true, path = ODD}})
+serviceCase.fa2 = "FA2"
+setReg(SERVICES_KEY .. "FA2", "ImagePath", "\"" .. ODD .. "\\Host\\KeelHost.exe\" daemon FA2")
+StartSetup()
+check(unzipped == nil and failed:find("FA2", 1, true) and untouched(), "a service under " .. ODD .. "\\Host refuses: " .. tostring(failed))
+
+-- Both scripts' copies of the scan, called directly.
+for _, load in ipairs({function() install({args = {s = true}}) end,
+                       function() uninstall({installed = ALL, recorded = ALL}) end}) do
+    load()
+    serviceCase.fa2 = "FA2"
+    setReg(SERVICES_KEY .. "FA2", "ImagePath", "\"" .. ODD .. "\\Host\\KeelHost.exe\" daemon FA2")
+    setReg(SERVICES_KEY .. "Backup", "ImagePath", ODD .. "\\HostBackup\\KeelHost.exe")
+    local names, maybe = ServicesReferencing(ODD .. "\\Host")
+    check(names ~= nil and table.concat(names, ",") == "FA2" and #maybe == 0,
+          "ServicesReferencing(" .. ODD .. "\\Host) = " .. tostring(names and table.concat(names, ",") or maybe))
+end
 
 print("FrontAPCSetup: " .. count .. " cases passed")

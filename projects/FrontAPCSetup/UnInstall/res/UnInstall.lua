@@ -56,7 +56,8 @@ local _strResourceCN = {
     INCOMPLETE   = "FrontAPC 的安装登记不完整或与安装目录不符（%s），卸载程序不删除任何东西。请重新运行 FrontAPC 安装程序修复后再卸载",
     SERVICE_OTHER_RECORDED = "FrontAPC 登记的服务名是 %s，本卸载程序只管理名为 FrontAPC 的服务，无法确定服务的归属，不删除任何东西。请用安装它的那个版本的卸载程序卸载",
     SERVICE_UNCERTAIN = "无法确定哪个 Windows 服务在用本安装目录（%s），卸载程序不删除任何东西。请以管理员身份重新运行卸载",
-    SERVICE_OTHER = "Windows 服务 %s 指向 %s，而 FrontAPC 的服务只叫 FrontAPC，无法确定它的归属，卸载程序不删除任何东西。请先卸载或删除该服务后重新运行卸载",
+    SERVICE_OTHER = "Windows 服务 %s 指向 %s，而 FrontAPC 的服务只叫 FrontAPC，无法确定它的归属，卸载程序不删除任何东西。请检查该服务：它若是 FrontAPC 早期安装留下的，先用原来的程序卸载它，再重新运行卸载",
+    SERVICE_UNVERIFIED = "Windows 服务 %s 的配置里有无法核实的路径（未展开的环境变量或 . / .. 路径段），可能指向 %s，卸载程序不删除任何东西。请检查该服务的配置后重新运行卸载",
     SERVICE_UNRECORDED = "FrontAPC 的登记里没有服务名，而服务 %s 指向 %s，无法确定它的归属，卸载程序不删除任何东西。请恢复 HKLM\\Software\\FrontAPC 的 ServiceName 后重新运行卸载",
     PATH_NOT_REMOVED = "无法从系统 PATH 中删除 %s。请检查权限后重新运行卸载",
     REGISTRY_NOT_REMOVED = "无法删除注册表 HKLM\\%s。请以管理员身份重新运行卸载",
@@ -74,7 +75,8 @@ local _strResourceEN = {
     INCOMPLETE   = "The FrontAPC installation record is incomplete or does not match the install path (%s); the uninstaller deletes nothing. Run FrontAPC setup again to repair it, then uninstall",
     SERVICE_OTHER_RECORDED = "FrontAPC is recorded with the service name %s, but this uninstaller only manages a service named FrontAPC, so it deletes nothing. Uninstall with the uninstaller of the version that installed it",
     SERVICE_UNCERTAIN = "Cannot tell which Windows services use this install path (%s); the uninstaller deletes nothing. Run it again as an administrator",
-    SERVICE_OTHER = "The Windows service %s refers to %s, but FrontAPC's service is only ever named FrontAPC, so it cannot be told to be FrontAPC's; the uninstaller deletes nothing. Uninstall or delete that service and run the uninstaller again",
+    SERVICE_OTHER = "The Windows service %s refers to %s, but FrontAPC's service is only ever named FrontAPC, so it cannot be told to be FrontAPC's; the uninstaller deletes nothing. Check that service: if an early FrontAPC installation left it, uninstall that with its own setup, then run this uninstaller again",
+    SERVICE_UNVERIFIED = "The configuration of the Windows service %s holds a path that cannot be checked (an unexpanded environment variable, or a . or .. component) and may refer to %s; the uninstaller deletes nothing. Check that service's configuration and run the uninstaller again",
     SERVICE_UNRECORDED = "FrontAPC's record has no service name while the service %s refers to %s, so it cannot be told to be FrontAPC's; the uninstaller deletes nothing. Restore ServiceName under HKLM\\Software\\FrontAPC and run the uninstaller again",
     PATH_NOT_REMOVED = "Could not remove %s from the system PATH. Check the permissions and run the uninstaller again",
     REGISTRY_NOT_REMOVED = "Could not delete HKLM\\%s. Run the uninstaller again as an administrator",
@@ -279,44 +281,249 @@ end
 -- Which services can be FrontAPC's
 --
 -- Setup and the uninstaller only touch Host\ when no service other than FrontAPC can be running it.
--- Every service whose registry key (ImagePath or anything below it) names <install>\Host is found
--- with System32's reg.exe (installx cannot list registry subkeys). FrontAPC's service ownership is
--- certain only when the record's ServiceName reads as FrontAPC, or is absent with no service
--- referring to Host\ at all, and no service other than FrontAPC refers to Host\. Anything else (the
--- name cannot be read, the record names another service, another service refers to Host\, the
--- record lacks the name while a service refers to Host\, the services cannot be listed) stops
--- setup and the uninstaller before anything is changed.
+-- FrontAPC's service ownership is certain only when the record's ServiceName reads as FrontAPC, or
+-- is absent with no service referring to Host\ at all, and no service other than FrontAPC refers to
+-- Host\ or may do so. Anything else (the name cannot be read, the record names another service,
+-- another service refers or may refer to Host\, the record lacks the name while a service refers to
+-- Host\, the services cannot be listed completely) stops setup and the uninstaller before anything
+-- is changed.
+--
+-- The services are listed by one run of System32's Windows PowerShell reading the registry under
+-- HKLM\SYSTEM\CurrentControlSet\Services (installx cannot list registry subkeys; reg.exe's text is
+-- localized, does not expand variables and is too long for ProcessCaptureOutput's 64 KiB, and
+-- sc.exe qc would mean one localized run per service and only shows ImagePath). It reads every
+-- string value of every service key and its subkeys, expands %VARIABLES% whatever the value's type
+-- (REG_EXPAND_SZ or not: matching too much only stops setup), and prints those that hold the name of
+-- Host\'s parent (or its 8.3 short name), with the short names of the existing parts of Host\'s path.
+-- Lua then looks in each for Host\'s path itself, whole path components only, in any spelling that
+-- names the same directory: either slash, any case (ASCII), 8.3 short names, trailing dots and
+-- spaces, \\?\ and \??\ prefixes, the C$ admin share. A value whose path still starts with an
+-- unexpanded %VARIABLE%, or holds a . or .. component, cannot be checked and counts as maybe
+-- referring to Host\. The output is UTF-8, one tab-separated record per line ending with a count; a
+-- line that does not parse, a missing or wrong count or incomplete output leaves the services
+-- unknown. Not handled: junctions, symbolic links and SUBST drives leading into Host\.
 
--- The names of the services whose key names dir, or nil and why they cannot be told.
-function ServicesReferencing(dir)
-    local systemDir = NonEmpty(installx.FilePathGetSpecialLocation(0x0025))  -- CSIDL_SYSTEM
-    if not systemDir then return nil, "no system directory" end
-    local reg = (systemDir:sub(-1) == "\\" and systemDir or systemDir .. "\\") .. "reg.exe"
-    local cmd = '"' .. reg .. '" query "HKLM\\SYSTEM\\CurrentControlSet\\Services" /s /d /f "'
-        .. tostring(dir):gsub("\\+$", "") .. '"'
-    local code, output, truncated, readError, timedOut = installx.ProcessCaptureOutput(cmd, 60)
-    if code == nil then return nil, "reg.exe could not run (error " .. tostring(output) .. ")" end
-    if truncated or (readError and readError ~= 0) or timedOut then return nil, "reg.exe output incomplete" end
-    local names, seen = {}, {}
-    for line in tostring(output):gmatch("[^\r\n]+") do
-        local name = line:match("^HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Services\\([^\\]+)")
-        if name then
-            name = name:gsub("%s+$", "")
-            if not seen[name:lower()] then
-                seen[name:lower()] = true
-                table.insert(names, name)
+local SERVICE_SCAN = [[
+$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
+$out = New-Object Text.StringBuilder
+function Esc([string]$s) { $s.Replace('%', '%25').Replace("`t", '%09').Replace("`r", '%0D').Replace("`n", '%0A') }
+function Put([string]$s) { [void]$out.Append($s).Append("`n") }
+$dir = '@DIR@'
+$segs = @($dir.Substring(3).Split([char]'\') | Where-Object { $_ -ne '' })
+$fso = New-Object -ComObject Scripting.FileSystemObject
+$keys = New-Object 'Collections.Generic.List[string]'
+$pick = [Math]::Max(0, $segs.Count - 2)
+$p = $dir.Substring(0, 3)
+for ($i = 0; $i -lt $segs.Count; $i++) {
+  $p = [IO.Path]::Combine($p, $segs[$i]); $short = $null
+  if ([IO.Directory]::Exists($p)) { $short = [string]$fso.GetFolder($p).ShortName; Put ("A`t" + ($i + 1) + "`t" + (Esc $short)) }
+  if ($i -eq $pick) { $keys.Add($segs[$i]); if ($short) { $keys.Add($short) } }
+}
+$script:values = 0; $script:unknown = 0
+function Hit([string]$t) { foreach ($k in $keys) { if ($t.IndexOf($k, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }; return $false }
+function Walk($key, [string]$svc, [int]$depth) {
+  foreach ($v in $key.GetValueNames()) {
+    $kind = $key.GetValueKind($v)
+    if ($kind -ne 'String' -and $kind -ne 'ExpandString' -and $kind -ne 'MultiString') { continue }
+    foreach ($t in @($key.GetValue($v, $null, 'DoNotExpandEnvironmentNames'))) {
+      $x = [Environment]::ExpandEnvironmentVariables([string]$t)
+      if ($x -match '%[^%\s]+%[\\/]') { Put ("U`t" + (Esc $svc) + "`t" + (Esc $v) + "`t" + (Esc $x)); $script:unknown++ }
+      elseif (Hit $x) { Put ("V`t" + (Esc $svc) + "`t" + (Esc $v) + "`t" + (Esc $x)); $script:values++ }
+    }
+  }
+  foreach ($s in $key.GetSubKeyNames()) {
+    $c = $null
+    # Below Parameters, keys Windows locks even against administrators hold no program paths.
+    try { $c = $key.OpenSubKey($s) } catch { if ($depth -eq 0 -and $s -eq 'Parameters') { throw }; continue }
+    if ($c) { Walk $c $svc ($depth + 1); $c.Close() }
+  }
+}
+$root = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services')
+$names = $root.GetSubKeyNames()
+foreach ($name in $names) { $k = $root.OpenSubKey($name); if (-not $k) { throw "cannot open $name" }; Walk $k $name 0; $k.Close() }
+Put ("E`t" + $names.Count + "`t" + $script:values + "`t" + $script:unknown)
+$o = [Console]::OpenStandardOutput(); $b = (New-Object Text.UTF8Encoding $false).GetBytes($out.ToString()); $o.Write($b, 0, $b.Length); $o.Flush()
+]]
+
+-- text (UTF-8) as UTF-16LE in base64, for -EncodedCommand; nil when text is not valid UTF-8.
+local function EncodeCommand(text)
+    local units, i = {}, 1
+    while i <= #text do
+        local c = text:byte(i)
+        local n, code = 0, c
+        if c >= 0xF0 and c <= 0xF4 then n, code = 3, c & 0x07
+        elseif c >= 0xE0 then n, code = 2, c & 0x0F
+        elseif c >= 0xC2 and c < 0xE0 then n, code = 1, c & 0x1F
+        elseif c >= 0x80 then return nil end
+        for k = 1, n do
+            local b = text:byte(i + k)
+            if b == nil or b < 0x80 or b > 0xBF then return nil end
+            code = (code << 6) | (b & 0x3F)
+        end
+        if (n == 2 and code < 0x800) or (n == 3 and (code < 0x10000 or code > 0x10FFFF))
+           or (code >= 0xD800 and code <= 0xDFFF) then return nil end
+        if code >= 0x10000 then
+            code = code - 0x10000
+            table.insert(units, 0xD800 | (code >> 10))
+            table.insert(units, 0xDC00 | (code & 0x3FF))
+        else
+            table.insert(units, code)
+        end
+        i = i + n + 1
+    end
+    local bytes = {}
+    for _, u in ipairs(units) do bytes[#bytes + 1] = string.char(u & 0xFF, u >> 8) end
+    local data = table.concat(bytes)
+    local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    local out = {}
+    for j = 1, #data, 3 do
+        local a, b, c = data:byte(j, j + 2)
+        local v = (a << 16) | ((b or 0) << 8) | (c or 0)
+        local s = {}
+        for k = 0, 3 do
+            local idx = (v >> (18 - 6 * k)) & 0x3F
+            s[k + 1] = alphabet:sub(idx + 1, idx + 1)
+        end
+        if c == nil then s[4] = "=" end
+        if b == nil then s[3] = "=" end
+        out[#out + 1] = table.concat(s)
+    end
+    return table.concat(out)
+end
+
+local function Unescape(s)
+    return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+end
+
+-- A character that ends a path component in a service's command line or setting.
+local function EndsComponent(text, at)
+    local ch = text:sub(at, at)
+    return ch == "" or ch:find("^[\\\"'%s,;|<>=]") ~= nil
+end
+
+-- Where the component name (or one of alts) starts text at pos ends, allowing trailing dots and
+-- spaces, which Windows drops; nil when it does not end a component there.
+local function MatchComponent(text, pos, names)
+    for _, name in ipairs(names) do
+        if name ~= "" and text:sub(pos, pos + #name - 1) == name then
+            local after = pos + #name
+            local stop = after
+            while text:sub(stop, stop):find("^[%. ]") do stop = stop + 1 end
+            if stop > after and (text:sub(stop, stop) == "\\" or text:sub(stop, stop) == "") then return stop end
+            if EndsComponent(text, after) then return after end
+        end
+    end
+    return nil
+end
+
+-- text (lowercased, backslashes) names dir (lowercased segments, each a list of spellings) or
+-- something below it, starting at a drive root: "c:\", or "c$\" of a share.
+local function NamesDir(text, drive, segments)
+    local roots = {drive .. ":\\", drive .. "$\\"}
+    for _, root in ipairs(roots) do
+        local from = 1
+        while true do
+            local s = text:find(root, from, true)
+            if s == nil then break end
+            from = s + 1
+            local before = text:sub(s - 1, s - 1)
+            if s == 1 or not before:find("^[%w]") then
+                local pos = s + #root
+                local ok = true
+                for i, names in ipairs(segments) do
+                    local stop = MatchComponent(text, pos, names)
+                    if stop == nil then ok = false break end
+                    if i < #segments then
+                        if text:sub(stop, stop) ~= "\\" then ok = false break end
+                        pos = stop + 1
+                    end
+                end
+                if ok then return true end
             end
         end
     end
-    if code == 0 and #names > 0 then return names end
-    -- No match: exit code 1 and "... 0 match(es) found" (localized, but with the 0); an error is
-    -- exit code 1 with a message and no number.
-    if code == 1 and #names == 0 and tostring(output):find("%f[%d]0%f[%D]") then return {} end
-    return nil, "reg.exe exit code " .. tostring(code)
+    return false
+end
+
+-- Parses the scan's output for dir. Returns the names of the services referring to dir and those of
+-- the services that may (a value that cannot be checked), or nil and why the services are unknown.
+local function ParseServiceScan(output, dir)
+    local drive, rest = tostring(dir):match("^(%a):\\(.*)$")
+    if drive == nil then return nil, "not a drive path: " .. tostring(dir) end
+    local segments = {}
+    for part in rest:gmatch("[^\\]+") do table.insert(segments, {part:lower()}) end
+    if #segments == 0 then return nil, "no directory below the drive" end
+    drive = drive:lower()
+    local values, unknownValues, total = {}, {}, nil
+    for line in tostring(output):gmatch("[^\r\n]+") do
+        if total ~= nil then return nil, "output after the end record" end
+        local fields = {}
+        for field in (line .. "\t"):gmatch("([^\t]*)\t") do table.insert(fields, field) end
+        local kind = fields[1]
+        if kind == "A" and #fields == 3 and fields[2]:match("^%d+$") then
+            local entry = segments[tonumber(fields[2])]
+            if entry == nil then return nil, "unexpected record: " .. line end
+            local short = Unescape(fields[3]):lower()
+            if short ~= "" and short ~= entry[1] then table.insert(entry, short) end
+        elseif (kind == "V" or kind == "U") and #fields == 4 and fields[2] ~= "" then
+            table.insert(kind == "V" and values or unknownValues, {Unescape(fields[2]), Unescape(fields[4])})
+        elseif kind == "E" and #fields == 4 and fields[2]:match("^%d+$") and fields[3]:match("^%d+$")
+               and fields[4]:match("^%d+$") then
+            total = {tonumber(fields[2]), tonumber(fields[3]), tonumber(fields[4])}
+        else
+            return nil, "unexpected output: " .. line:sub(1, 80)
+        end
+    end
+    if total == nil then return nil, "output ends early" end
+    if total[1] == 0 or total[2] ~= #values or total[3] ~= #unknownValues then
+        return nil, "output incomplete"
+    end
+    local referring, maybe, seen = {}, {}, {}
+    local function add(list, name)
+        if not seen[name:lower()] then
+            seen[name:lower()] = true
+            table.insert(list, name)
+        end
+    end
+    for _, entry in ipairs(values) do
+        local text = entry[2]:gsub("/", "\\"):lower()
+        if NamesDir(text, drive, segments) then
+            add(referring, entry[1])
+        end
+    end
+    for _, entry in ipairs(values) do
+        local text = entry[2]:gsub("/", "\\"):lower()
+        -- A . or .. component may lead back into dir.
+        if text:find("\\%.%.?\\") or text:find("\\%.%.?[\"'%s]") or text:find("\\%.%.?$") then
+            add(maybe, entry[1])
+        end
+    end
+    for _, entry in ipairs(unknownValues) do add(maybe, entry[1]) end
+    return referring, maybe
+end
+
+-- The services whose key names dir and those whose key may name it, or nil and why they cannot be
+-- told.
+function ServicesReferencing(dir)
+    local systemDir = NonEmpty(installx.FilePathGetSpecialLocation(0x0025))  -- CSIDL_SYSTEM
+    if not systemDir then return nil, "no system directory" end
+    dir = tostring(dir):gsub("/", "\\"):gsub("\\+$", "")
+    local script = SERVICE_SCAN:gsub("@DIR@", function() return (dir:gsub("'", "''")) end)
+    local encoded = EncodeCommand(script)
+    if encoded == nil then return nil, "the install path is not valid UTF-8" end
+    local powershell = (systemDir:sub(-1) == "\\" and systemDir or systemDir .. "\\")
+        .. "WindowsPowerShell\\v1.0\\powershell.exe"
+    local cmd = '"' .. powershell .. '" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ' .. encoded
+    local code, output, truncated, readError, timedOut = installx.ProcessCaptureOutput(cmd, 300)
+    if code == nil then return nil, "PowerShell could not run (error " .. tostring(output) .. ")" end
+    if truncated or (readError and readError ~= 0) or timedOut then return nil, "PowerShell output incomplete" end
+    if code ~= 0 then return nil, "PowerShell exit code " .. tostring(code) end
+    return ParseServiceScan(output, dir)
 end
 
 -- nil when FrontAPC's service ownership of hostDir is certain; otherwise the message. strings holds
--- SERVICE_UNCERTAIN, SERVICE_OTHER_RECORDED, SERVICE_OTHER and SERVICE_UNRECORDED.
+-- SERVICE_UNCERTAIN, SERVICE_OTHER_RECORDED, SERVICE_OTHER, SERVICE_UNVERIFIED and
+-- SERVICE_UNRECORDED.
 function ServiceOwnershipProblem(productKey, hostDir, strings)
     local value, code = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, productKey, "ServiceName")
     if value == nil and code ~= 2 then
@@ -326,13 +533,18 @@ function ServiceOwnershipProblem(productKey, hostDir, strings)
     if recorded and recorded:lower() ~= "frontapc" then
         return string.format(strings.SERVICE_OTHER_RECORDED, recorded)
     end
-    local names, why = ServicesReferencing(hostDir)
+    local names, maybe = ServicesReferencing(hostDir)
     if names == nil then
-        return string.format(strings.SERVICE_UNCERTAIN, why)
+        return string.format(strings.SERVICE_UNCERTAIN, maybe)
     end
     for _, name in ipairs(names) do
         if name:lower() ~= "frontapc" then
             return string.format(strings.SERVICE_OTHER, name, hostDir)
+        end
+    end
+    for _, name in ipairs(maybe) do
+        if name:lower() ~= "frontapc" then
+            return string.format(strings.SERVICE_UNVERIFIED, name, hostDir)
         end
     end
     if recorded == nil and #names > 0 then
