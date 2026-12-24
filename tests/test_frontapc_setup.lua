@@ -200,7 +200,10 @@ installx = {
         local script = decodeCommand(command:sub(#prefix + 1))
         local removed = false
         for _, c in ipairs(commands) do if c:find("service remove", 1, true) then removed = true end end
-        if serviceList == "fails" or (serviceList == "failafterremove" and removed) then return nil, 5 end
+        local serviceInstalled = false
+        for _, c in ipairs(commands) do if c:find("service install", 1, true) then serviceInstalled = true end end
+        if serviceList == "fails" or (serviceList == "failafterremove" and removed)
+           or (serviceList == "failafterinstall" and serviceInstalled) then return nil, 5 end
         if serviceList == "error" then return 1, "Exception calling \"OpenSubKey\": Requested registry access is not allowed.\r\n", false, 0, false end
         local literal = assert(script:match("\n%$dir = '(.-)'\n"), "no $dir in the scan")
         assert(not literal:gsub("''", ""):find("'"), "a quote ends $dir early: " .. literal)
@@ -1578,8 +1581,14 @@ local function withService(label, name, valueName, text, refused, options)
         serviceCase[name:lower()] = name
         setReg(SERVICES_KEY .. name .. (options.subkey or ""), valueName, text)
     end
+    local function logged()
+        if options.logged == nil then return true end
+        for _, line in ipairs(logs) do if line:lower():find(options.logged:lower(), 1, true) then return true end end
+        return false
+    end
     uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = add, shortNames = options.shortNames})
     local message = QueryByKey("UninstallError")
+    check(logged(), label .. ": uninstall logs " .. tostring(options.logged))
     if refused then
         check(message:find(name, 1, true) and (options.expect == nil or message:find(options.expect, 1, true))
               and uninstallerUntouched() and serviceStates.FrontAPC == "running",
@@ -1591,6 +1600,7 @@ local function withService(label, name, valueName, text, refused, options)
     install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, shortNames = options.shortNames})
     add()
     local ok = runSetup()
+    check(logged(), label .. ": setup logs " .. tostring(options.logged))
     if refused then
         check(ok == false and failed:find(name, 1, true) and untouched(), label .. ": setup refused: " .. tostring(failed))
     else
@@ -1615,10 +1625,21 @@ withService("\\??\\ prefix", "FA2", "ImagePath", "\\??\\C:\\FrontAPC\\Host\\Keel
 withService("admin share", "FA2", "ImagePath", "\\\\localhost\\C$\\FrontAPC\\Host\\KeelHost.exe", true)
 withService("REG_MULTI_SZ entry", "FA2", "Paths", {"C:\\Windows", "C:\\FrontAPC\\Host\\modules"}, true, {subkey = "\\Parameters"})
 withService("non-ASCII service name", "前端服务", "ImagePath", "C:\\FrontAPC\\Host\\KeelHost.exe", true)
--- A value that cannot be checked: an unknown variable leading a path, a . or .. component.
-withService("unexpanded variable", "FA2", "ImagePath", "%FRONTAPC_HOME%\\Host\\KeelHost.exe", true, {expect = UNVERIFIED})
-withService(".. component", "FA2", "ImagePath", "C:\\FrontAPC\\Data\\..\\Host\\KeelHost.exe", true, {expect = UNVERIFIED})
-withService(". component", "FA2", "ImagePath", "C:\\FrontAPC\\.\\Host\\KeelHost.exe", true, {expect = UNVERIFIED})
+-- . and .. components are resolved by the text, as Windows does: into Host\ refuses, out of it does not.
+withService(".. component", "FA2", "ImagePath", "C:\\FrontAPC\\Data\\..\\Host\\KeelHost.exe", true)
+withService(". component", "FA2", "ImagePath", "C:\\FrontAPC\\.\\Host\\KeelHost.exe", true)
+withService(".. after the drive root", "FA2", "ImagePath", "C:\\..\\FrontAPC\\Host\\KeelHost.exe", true)
+withService("two .. components", "FA2", "ImagePath", "\"C:\\FrontAPC\\Data\\a\\..\\..\\Host\\KeelHost.exe\" daemon FA2", true)
+withService(".. out of Host\\", "Backup", "ImagePath", "C:\\FrontAPC\\Host\\..\\Tools\\runner.exe", false)
+-- Review #41 round 1: another service's value that cannot be checked (an unexpanded variable left
+-- before a path) does not stop anything; it is logged. A path in it that does name Host\ still counts.
+withService("unexpanded variable", "FA2", "ImagePath", "%FRONTAPC_HOME%\\Host\\KeelHost.exe", false,
+            {logged = "Service scan: not checked HKLM\\SYSTEM\\CurrentControlSet\\Services\\FA2\\ImagePath = %FRONTAPC_HOME%\\Host\\KeelHost.exe (an unexpanded variable)"})
+withService("an unrelated service's log path on another drive", "VendorAgent", "LogPath", "D:\\Vendor\\%VENDOR_INSTANCE%\\Logs", false,
+            {subkey = "\\Parameters", logged = "VendorAgent\\Parameters\\LogPath = D:\\Vendor\\%VENDOR_INSTANCE%\\Logs (an unexpanded variable)"})
+withService("unexpanded variable beside Host\\", "FA2", "ImagePath", "%TOOLS%\\runner.exe --home=C:\\FrontAPC\\Host", true)
+withService("unexpanded variable beside Host\\, in Parameters", "FA2", "Args", "C:\\FrontAPC\\Host\\KeelHost.exe -log %LOGROOT%\\fa2", true,
+            {subkey = "\\Parameters"})
 
 -- P2: a directory next to Host\ whose name starts the same is not Host\; nor is a file named so.
 withService("sibling HostBackup\\", "Backup", "ImagePath", "\"C:\\FrontAPC\\HostBackup\\KeelHost.exe\" daemon Backup", false)
@@ -1739,6 +1760,31 @@ for _, mode in ipairs({"failafterremove", "referafterremove"}) do
           and getReg(UNINSTALL_KEY, "UninstallString") ~= nil and commandAt("service remove FrontAPC") ~= nil,
           "rescan before deleting Host (" .. mode .. "): nothing deleted: " .. QueryByKey("UninstallError"))
 end
+-- The rescan that fails says what was done (the service is gone) and what was not, the cause in the log.
+uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, serviceList = "failafterremove"})
+local rescanMessage = QueryByKey("UninstallError")
+local rescanLogged = false
+for _, line in ipairs(logs) do if line:find("Service scan failed: PowerShell could not run (error 5)", 1, true) then rescanLogged = true end end
+check((rescanMessage:find("FrontAPC 服务已删除", 1, true) or rescanMessage:find("The FrontAPC service was removed", 1, true))
+      and not rescanMessage:find("不删除任何东西", 1, true) and not rescanMessage:find("deletes nothing", 1, true) and rescanLogged,
+      "failed rescan: the message says the service was removed: " .. rescanMessage)
+-- A scan that fails only after setup installed the service (the last check) still logs why.
+install({args = {s = true}, serviceList = "failafterinstall"})
+local installedOk = runSetup()
+local lastScanLogged, failedScans = false, 0
+for _, line in ipairs(logs) do
+    if line:find("Service scan failed: ", 1, true) then failedScans = failedScans + 1 end
+    if line:find("Service scan failed: PowerShell could not run (error 5)", 1, true) then lastScanLogged = true end
+end
+check(installedOk == false and commandAt("service install FrontAPC") ~= nil and lastScanLogged and failedScans == 1
+      and (errors[#errors] or ""):find("KeelHost.exe", 1, true),
+      "scan failing after the service was installed: setup fails, cause logged once: " .. tostring(errors[#errors]))
+-- A scan that fails before anything is logged once, not once per caller.
+install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, serviceList = "fails"})
+check(runSetup() == false, "failing scan: setup refused")
+failedScans = 0
+for _, line in ipairs(logs) do if line:find("Service scan failed: ", 1, true) then failedScans = failedScans + 1 end end
+check(failedScans == 1, "failing scan logged once (" .. failedScans .. ")")
 -- Without Server no Host\ is deleted, so no rescan either.
 uninstall({installed = {"Common.Runtime", "FrontAPC.Modeler"}, recorded = {"Common.Runtime", "FrontAPC.Modeler"}, serviceList = "failafterremove"})
 check(QueryByKey("UninstallError") == "", "no Host\\ to delete: no rescan needed")
@@ -1828,12 +1874,20 @@ check(QueryByKey("UninstallError") == "" and not exists(HOST) and skippedLogged 
 install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC, lockedKeys = WINDOWS_LOCKED})
 check(runSetup() == true, "and setup goes on: " .. tostring(failed))
 
--- P3: the messages name where the value is.
+-- P3: the messages name where the value is; the log names where a value not checked is.
 uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = function()
     serviceCase.fa2 = "FA2"
     setReg(SERVICES_KEY .. "FA2\\Parameters", "Application", "%TOOLS%\\x.exe")
 end})
-check(QueryByKey("UninstallError"):find("parameters\\application = %TOOLS%\\x.exe", 1, true), "where the unverifiable value is: " .. QueryByKey("UninstallError"))
+local notChecked = false
+for _, line in ipairs(logs) do
+    if line:lower():find("service scan: not checked hklm\\system\\currentcontrolset\\services\\fa2\\parameters\\application = %tools%\\x.exe", 1, true) then
+        notChecked = true
+    end
+end
+check(QueryByKey("UninstallError") == "" and notChecked, "where the value not checked is: logged: " .. QueryByKey("UninstallError"))
+uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = frontapcImage("%TOOLS%\\x.exe daemon FrontAPC")})
+check(QueryByKey("UninstallError"):find("ImagePath = %TOOLS%\\x.exe", 1, true), "where FrontAPC's unverifiable value is: " .. QueryByKey("UninstallError"))
 
 -- The service as configured is checked by the same judgement: KeelHost not registering it, or sc.exe
 -- not changing a legacy HostVM.exe service, fails setup.
@@ -1847,11 +1901,12 @@ check(runSetup() == false and commandAt("sc.exe config FrontAPC") ~= nil and (er
 -- Both scripts' copies of the shared judgements, called directly (setup's second gate,
 -- CheckServiceOwner, would hide a fault in its copy of ServiceOwnershipProblem).
 local STRINGS = {SERVICE_UNCERTAIN = "uncertain %s", SERVICE_OTHER_RECORDED = "recorded %s", SERVICE_OTHER = "other %s %s %s",
-                 SERVICE_UNVERIFIED = "unverified %s %s %s", SERVICE_UNRECORDED = "unrecorded %s %s", SERVICE_STILL_REFERS = "still %s %s %s"}
+                 SERVICE_UNVERIFIED = "unverified %s %s %s", SERVICE_UNRECORDED = "unrecorded %s %s", SERVICE_STILL_REFERS = "still %s %s %s",
+                 SERVICE_RESCAN_UNCERTAIN = "rescan uncertain"}
 for _, load in ipairs({function(o) install(o) end, function(o) uninstall(o) end}) do
     load({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC, serviceList = "fails"})
     check((ServiceOwnershipProblem(PRODUCT_KEY, HOST, STRINGS) or ""):find("^uncertain"), "scan failure: uncertain")
-    check((HostStillServed(HOST, STRINGS) or ""):find("^uncertain"), "rescan failure: uncertain")
+    check(HostStillServed(HOST, STRINGS) == "rescan uncertain", "rescan failure: rescan uncertain")
     load({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC})
     setReg(PRODUCT_KEY, "ServiceName", "FrontAPC") service("FrontAPC", "running", HOST .. "\\KeelHost.exe")
     frontapcImage("C:\\FrontAPC\\Host\\tools\\other.exe daemon FrontAPC")()

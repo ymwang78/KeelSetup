@@ -885,9 +885,9 @@ end
 -- (ServiceRunsHost, on the scan CheckInstallPathOwnership just made). Anything else belongs to
 -- another installation, which this setup must neither stop nor replace, or cannot be told.
 function CheckServiceOwner()
-    local scan, why, kind = ServiceScan(_dirHost)
+    local scan, _, kind = ServiceScan(_dirHost)
     if scan == nil then
-        return false, ServiceScanProblem(_strResource, why, kind)
+        return false, ServiceScanProblem(_strResource, kind)
     end
     local run = ServiceRunsHost(scan)
     if run == "absent" or run == "keelhost" or run == "hostvm" then
@@ -1188,8 +1188,12 @@ end
 -- of the existing parts of Host\'s path, and every key it could not open. Lua then looks in each
 -- value for Host\'s path itself, whole path components only, in any spelling that names the same
 -- directory: either slash, any case (ASCII), 8.3 short names, trailing dots and spaces, \\?\ and
--- \??\ prefixes, the C$ admin share. A value whose path still starts with an unexpanded %VARIABLE%,
--- or holds a . or .. component, cannot be checked and counts as maybe referring to Host\.
+-- \??\ prefixes, the C$ admin share, . and .. components (resolved as Windows does, by the text).
+-- Only a value that names Host\ that way counts: another service whose value cannot be checked (an
+-- unexpanded %VARIABLE% left before a path, a .. that cannot be resolved) is written to the log and
+-- otherwise left out, so that a stray variable in some unrelated service's settings stops nothing.
+-- The FrontAPC service stays strict: such a value of its own counts as maybe referring to Host\, and
+-- ServiceRunsHost then cannot tell what it runs.
 --
 -- A key (or value) the scan cannot read, whatever the reason (access denied, a read error, deleted
 -- meanwhile), is written to the log with its full name and otherwise left out: only what can be
@@ -1388,6 +1392,23 @@ local function HasDotComponent(text)
     return text:find("\\%.%.?\\") or text:find("\\%.%.?[\"'%s]") or text:find("\\%.%.?$")
 end
 
+-- text (ScanText) with its . and .. components resolved by the text, as Windows resolves them: "\."
+-- dropped, "\<name>\.." dropped with the name, a .. right after a drive root dropped. Anything else
+-- (a relative path's leading ..) stays.
+local function ResolveDots(text)
+    local t = text .. " "
+    repeat
+        local before = t
+        t = t:gsub("\\%.([\\\"'%s])", "%1")
+        t = t:gsub("([%a][:%$])\\%.%.([\\\"'%s])", "%1%2")   -- C:\.. is C:\
+        t = t:gsub("\\([^\\\"']+)\\%.%.([\\\"'%s])", function(name, after)
+            if name == "." or name == ".." then return nil end
+            return after
+        end)
+    until t == before
+    return t:sub(1, -2)
+end
+
 -- Parses the scan's output for dir. Returns the scan (see ServiceScan), or nil and why the services
 -- are unknown.
 local function ParseServiceScan(output, dir)
@@ -1429,7 +1450,7 @@ local function ParseServiceScan(output, dir)
     if total[1] == 0 or total[2] ~= #values or total[3] ~= #unknownValues or total[4] ~= #locked or own == nil then
         return nil, "output incomplete"
     end
-    local scan = {drive = drive, segments = segments, own = own, referring = {}, maybe = {}, skipped = {}}
+    local scan = {drive = drive, segments = segments, own = own, referring = {}, maybe = {}, skipped = {}, unverified = {}}
     for _, entry in ipairs(locked) do
         local where = "HKLM\\SYSTEM\\CurrentControlSet\\Services\\" .. entry.name .. (entry.at ~= "" and "\\" .. entry.at or "")
         table.insert(scan.skipped, {key = where, why = entry.why})
@@ -1446,22 +1467,32 @@ local function ParseServiceScan(output, dir)
             table.insert(scan[list], entry)
         end
     end
-    for _, entry in ipairs(values) do
-        local text = ScanText(entry.text)
-        if NamesDir(text, drive, segments) then add("referring", entry) end
-        if HasDotComponent(text) then add("maybe", entry) end
+    local ownName = DEFAULT_SERVICE:lower()
+    local function judge(entry, unexpanded)
+        local text = ResolveDots(ScanText(entry.text))
+        if NamesDir(text, drive, segments) then add("referring", entry) return end
+        local why = unexpanded and "an unexpanded variable" or (HasDotComponent(text) and "a .. that cannot be resolved")
+        if not why then return end
+        if entry.name:lower() == ownName then
+            add("maybe", entry)
+        else
+            table.insert(scan.unverified, {name = entry.name, at = entry.at, text = entry.text, why = why})
+        end
     end
-    for _, entry in ipairs(unknownValues) do add("maybe", entry) end
+    for _, entry in ipairs(values) do judge(entry, false) end
+    for _, entry in ipairs(unknownValues) do judge(entry, true) end
     return scan
 end
 
 local _serviceScans = {}   -- lowercased Host\ path -> its last scan
 
 -- The services' view of dir (Host\ of an install path), for the service named DEFAULT_SERVICE:
--- {referring = {{name, at, text}}, maybe = {...}, own = {exists, kind, image}, skipped = {keys},
--- drive, segments}, or nil and why the services cannot be told. The last scan of dir is reused
--- unless fresh is set.
-function ServiceScan(dir, fresh)
+-- {referring = {{name, at, text}}, maybe = {...} (the FrontAPC service's own values that cannot be
+-- checked), own = {exists, kind, image}, skipped = {{key, why}}, unverified = {{name, at, text, why}},
+-- drive, segments}, or nil, why the services cannot be told and "own" when it is FrontAPC's own key
+-- that cannot be read. The last scan of dir is reused unless fresh is set. Every scan that fails
+-- writes why to the log, whoever asked for it.
+local function ScanServices(dir, fresh)
     dir = tostring(dir):gsub("/", "\\"):gsub("\\+$", "")
     local cached = _serviceScans[dir:lower()]
     if cached and not fresh then return cached end
@@ -1488,14 +1519,24 @@ function ServiceScan(dir, fresh)
     for _, entry in ipairs(scan and scan.skipped or skipped or {}) do
         installx.LogPrint("Service scan: skipped " .. entry.key .. " (" .. entry.why .. "): cannot be read, not checked")
     end
+    for _, entry in ipairs(scan and scan.unverified or {}) do
+        local text = #entry.text > 200 and entry.text:sub(1, 197) .. "..." or entry.text
+        installx.LogPrint("Service scan: not checked HKLM\\SYSTEM\\CurrentControlSet\\Services\\" .. entry.name .. "\\"
+                          .. entry.at .. " = " .. text .. " (" .. entry.why .. "): not counted as referring to " .. dir)
+    end
     if scan == nil then return nil, why, kind end
     _serviceScans[dir:lower()] = scan
     return scan
 end
 
--- The message for a scan that failed (why, kind from ServiceScan): short, the cause in the log.
-function ServiceScanProblem(strings, why, kind)
-    installx.LogPrint("Service scan failed: " .. tostring(why))
+function ServiceScan(dir, fresh)
+    local scan, why, kind = ScanServices(dir, fresh)
+    if scan == nil then installx.LogPrint("Service scan failed: " .. tostring(why)) end
+    return scan, why, kind
+end
+
+-- The message for a scan that failed (kind from ServiceScan, which logged why): short.
+function ServiceScanProblem(strings, kind)
     if kind == "own" then return string.format(strings.SERVICE_OWN_UNREADABLE, DEFAULT_SERVICE) end
     return strings.SERVICE_UNCERTAIN
 end
@@ -1562,25 +1603,21 @@ end
 function ServiceOwnershipProblem(productKey, hostDir, strings)
     local value, code = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, productKey, "ServiceName")
     if value == nil and code ~= 2 then
-        return ServiceScanProblem(strings, "ServiceName: error " .. tostring(code))
+        installx.LogPrint("Service scan failed: ServiceName: error " .. tostring(code))
+        return ServiceScanProblem(strings)
     end
     local recorded = NonEmpty(value)
     if recorded and recorded:lower() ~= DEFAULT_SERVICE:lower() then
         return string.format(strings.SERVICE_OTHER_RECORDED, recorded)
     end
-    local scan, why, kind = ServiceScan(hostDir, true)
+    local scan, _, kind = ServiceScan(hostDir, true)
     if scan == nil then
-        return ServiceScanProblem(strings, why, kind)
+        return ServiceScanProblem(strings, kind)
     end
     local own = DEFAULT_SERVICE:lower()
     for _, entry in ipairs(scan.referring) do
         if entry.name:lower() ~= own then
             return string.format(strings.SERVICE_OTHER, entry.name, Where(entry), hostDir), scan
-        end
-    end
-    for _, entry in ipairs(scan.maybe) do
-        if entry.name:lower() ~= own then
-            return string.format(strings.SERVICE_UNVERIFIED, entry.name, Where(entry), hostDir), scan
         end
     end
     local run = ServiceRunsHost(scan)
@@ -1595,10 +1632,11 @@ function ServiceOwnershipProblem(productKey, hostDir, strings)
 end
 
 -- Just before the uninstaller deletes Host\: nil when a fresh scan finds no service referring, or
--- maybe referring, to hostDir any more; otherwise the message (and nothing may be deleted).
+-- maybe referring, to hostDir any more; otherwise the message (and Host\ and the record stay). The
+-- FrontAPC service has been removed by then, so a scan that fails says so (SERVICE_RESCAN_UNCERTAIN).
 function HostStillServed(hostDir, strings)
-    local scan, why, kind = ServiceScan(hostDir, true)
-    if scan == nil then return ServiceScanProblem(strings, why, kind) end
+    local scan = ServiceScan(hostDir, true)
+    if scan == nil then return strings.SERVICE_RESCAN_UNCERTAIN or strings.SERVICE_UNCERTAIN end
     local entry = scan.referring[1] or scan.maybe[1]
     if entry then
         return string.format(strings.SERVICE_STILL_REFERS, entry.name, Where(entry), hostDir)
