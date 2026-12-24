@@ -179,14 +179,26 @@ class SecretInputTest(unittest.TestCase):
         self.assertIn("--deck-dir", str(raised.exception.code))
         self.assertNotIn(str(self.key_dir), str(raised.exception.code))
 
-    def test_shown_path_hides_the_key(self):
-        link = self.root / "other-name.bin"
-        os.link(self.key, link)
-        resolved = self.key.resolve()
-        self.assertEqual(builder.shown_path(self.key, resolved), "(the KeelBase root key)")
-        self.assertEqual(builder.shown_path(link, resolved), "(the KeelBase root key)")
-        self.assertEqual(builder.shown_path(self.root / "deck", resolved), str(self.root / "deck"))
-        self.assertEqual(builder.shown_path(self.root / "deck", None), str(self.root / "deck"))
+    def test_workspace_naming_the_key_is_refused_without_naming_it(self):
+        # Review round 4 (P2): --workspace naming the key: the directories derived from it
+        # (--host-dir and the rest) contain the key's path, and their errors must not show it.
+        fake = self.root / "FAKE_REVIEW_INPUT.der"
+        fake.write_text("placeholder, not a key")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            builder.parse_args(["--workspace", str(fake), "--guard-root-der", str(fake),
+                                "--modeler-exe", str(self.root / "m.exe"), "--vc-redist", str(self.root / "vc.exe")])
+        self.assertIn("--host-dir is not a directory", stderr.getvalue())
+        self.assertNotIn("FAKE_REVIEW_INPUT", stderr.getvalue())
+        self.assertNotIn(str(self.root), stderr.getvalue())
+
+    def test_path_errors_name_the_path_in_a_development_build(self):
+        stderr = io.StringIO()
+        missing = self.root / "no-host"
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            builder.parse_args(["--workspace", self.tmp.name, "--development-no-guard", "--host-dir", str(missing),
+                                "--modeler-exe", str(self.root / "m.exe"), "--vc-redist", str(self.root / "vc.exe")])
+        self.assertIn(str(missing), stderr.getvalue())
 
     def test_directory_option_naming_the_key_is_refused_without_naming_it(self):
         stderr = io.StringIO()

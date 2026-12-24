@@ -961,19 +961,6 @@ def check_secret_file_inputs(secret, inputs):
                              f"({Path(path).suffix.lower()}); it is not a build input")
 
 
-def shown_path(path, secret):
-    """path for an error message, or a placeholder when it is the KeelBase root key (the same path,
-    or another name of the same file)."""
-    if secret is not None and path is not None:
-        try:
-            if os.path.normcase(str(Path(path).resolve())) == os.path.normcase(str(secret)) or (
-                    Path(path).is_file() and os.path.samefile(path, secret)):
-                return "(the KeelBase root key)"
-        except (OSError, ValueError):
-            return "(a path that cannot be resolved)"
-    return str(path)
-
-
 def check_no_secret_inputs(components, secret=None):
     """No packed file is a key, certificate or license (by suffix), and none is the root key itself
     (same file, whatever its name or path: a hard link, a copy under another name is caught by
@@ -1230,6 +1217,16 @@ def parse_args(argv=None):
     parser.add_argument("--platform-toolset", help="override the Visual C++ toolset when building setup")
     parser.add_argument("--stage-only", action="store_true", help="stop after staging, checking and packing the archives")
     args = parser.parse_args(argv)
+
+    def path_error(option, path, reason):
+        # A protected build names the option only: a path given, or derived from one (the defaults
+        # under --workspace), may be or contain the root key's path when an option names it by
+        # mistake. Once parse_args returns, every input directory exists as a directory and the key
+        # lies in none of them (check_secret_input_location), so later messages cannot name it.
+        if args.guard_root_der is not None:
+            parser.error(f"{option} {reason} (paths are not shown in a protected build)")
+        parser.error(f"{option} {path} {reason}")
+
     if args.workspace is None:
         parser.error("cannot find the cxxproj workspace; pass --workspace")
     ws = args.workspace
@@ -1270,10 +1267,10 @@ def parse_args(argv=None):
         parser.error("cannot find vc_redist.x64.exe in Visual Studio; pass --vc-redist")
     for name in ("host_dir", "module_dir", "keelbase_module_dir", "fs_bin", "deck_dir", "opc_dir", "qt_dir", "python_dir"):
         if not getattr(args, name).is_dir():
-            parser.error(f"--{name.replace('_', '-')} {shown_path(getattr(args, name), args.guard_root_der)} is not a directory")
+            path_error(f"--{name.replace('_', '-')}", getattr(args, name), "is not a directory")
     for name in ("modeler_exe", "modeler_ts", "qwt_dll", "vc_redist", "host_config"):
         if not getattr(args, name).is_file():
-            parser.error(f"--{name.replace('_', '-')} {shown_path(getattr(args, name), args.guard_root_der)} does not exist")
+            path_error(f"--{name.replace('_', '-')}", getattr(args, name), "does not exist")
     check_secret_file_inputs(args.guard_root_der, secret_file_inputs(args))
     if args.guard_root_der is not None:
         check_secret_input_location(args.guard_root_der, secret_key_excluded_dirs(args))

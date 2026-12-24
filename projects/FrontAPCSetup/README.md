@@ -354,7 +354,8 @@ python build_FrontAPCSetup.py --version 1.26.12.25 --module-dir <...> --fs-bin <
   `--modeler-ts`、`--vc-redist`、`--host-config` 所在的目录等）里面时，在清理或复制任何东西之前就拒绝出包；
 - 单个文件的输入（`--modeler-exe`、`--qwt-dll`、`--modeler-ts`、`--vc-redist`、`--host-config`）在复制之前就核对：
   不能是根密钥（同一文件或内容相同），也不能带下面的敏感后缀；拒绝时只说是哪个参数、什么原因，不写路径（它可能就是根密钥）。
-  目录参数指向根密钥、位置检查命中时也一样，不写根密钥或所在目录的路径；
+  位置检查命中时也只说是哪个参数或目录；受保护构建里参数检查的报错（某个目录不是目录、某个文件不存在）一律只写参数名
+  和原因、不写路径：参数本身或由 `--workspace` 推出的默认目录都可能含有根密钥的路径。开发构建照常写路径；
 - 收集的文件：任何一个与根密钥是同一个文件（硬链接）或内容相同（换了名字的副本）就拒绝；后缀是
   `.key .der .pem .pfx .p12 .dek .dongle .lic .kbas .crt .cer` 的文件一律不打包；`Deck\license\` 只收第三方声明
   （`.txt .md .html .json`，以及 `sources\` 下 Qwt 源码包的 `.zip` 和 `.sha256`），有别的文件就拒绝；
@@ -433,8 +434,8 @@ lua tests/test_frontapc_setup.lua
 ```
 python tests/test_build_frontapc_setup.py     构建脚本：根密钥的位置、同一文件 / 同内容、敏感后缀、license 白名单、
                                               日志脱敏（假路径、假公钥、读不了的假密钥）、单个文件输入、
-                                              VCPKG_ROOT、单个文件 / 目录参数就是根密钥时的报错、LINK 环境变量、
-                                              验证目录（21 个用例）
+                                              VCPKG_ROOT、单个文件 / 目录 / 工作区参数就是根密钥时的报错、LINK 环境变量、
+                                              验证目录（22 个用例）
 tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest，与其他 C++ 用例一样单独编）
 ```
 
