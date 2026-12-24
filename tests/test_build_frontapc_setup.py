@@ -481,5 +481,36 @@ class RedactionTest(unittest.TestCase):
         self.assert_clean(stderr.getvalue())
 
 
+class PortPlanTest(unittest.TestCase):
+    """The shipped seeds give FrontAPC 7840-7845, fs01 on 7845 (not KeelHost's automatic range)."""
+
+    def test_shipped_seeds_follow_the_plan(self):
+        plan = builder.port_plan(builder.HOST_CONFIG_SEED)
+        self.assertEqual(plan, builder.PORT_PLAN)
+        self.assertEqual(plan["fs01 RPC"], 7845)
+        builder.check_port_plan(plan)
+
+    def test_fs01_on_the_automatic_range_fails_the_build(self):
+        with tempfile.TemporaryDirectory() as work:
+            fragment = Path(work) / "020-frontsensor.xml.template"
+            text = builder.FRAGMENT_TEMPLATE.read_text(encoding="utf-8")
+            fragment.write_text(text.replace('vmport="7845" />', 'vmport="0" />'), encoding="utf-8")
+            plan = builder.port_plan(builder.HOST_CONFIG_SEED, fs_fragment=fragment)
+            self.assertEqual(plan["fs01 RPC"], 0)
+            with self.assertRaises(SystemExit) as raised:
+                builder.check_port_plan(plan)
+            self.assertIn("fs01 RPC: 0 (expected 7845)", str(raised.exception))
+
+    def test_missing_or_repeated_instance_reads_as_none(self):
+        with tempfile.TemporaryDirectory() as work:
+            fragment = Path(work) / "f.xml"
+            fragment.write_text('<hostvm_fragment><subvm_info vmname="fs01" vmport="7845"/>'
+                                '<subvm_info vmname="fs01" vmport="7845"/></hostvm_fragment>', encoding="utf-8")
+            self.assertIsNone(builder.port_plan(builder.HOST_CONFIG_SEED, fs_fragment=fragment)["fs01 RPC"])
+            fragment.write_text('<hostvm_fragment><subvm_info vmname="fs02" vmport="7845"/></hostvm_fragment>',
+                                encoding="utf-8")
+            self.assertIsNone(builder.port_plan(builder.HOST_CONFIG_SEED, fs_fragment=fragment)["fs01 RPC"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -80,12 +80,17 @@ FrontAPC 以独立 OEM 厂家的产品发布，不挂在 KeelCon 名下。安装
 | 7842/TCP | kbase01 的 REST（`Data\kbase01\kbase_server.json` 的 `rest_port`） |
 | 7843/TCP | kbase01 的数据端口（`data_port`） |
 | 7844/TCP | kbase01 的实例 RPC（030 片段的 `vmport`；KeelDeck 的“控制通道”） |
-| 7845–7849/TCP | 预留给现场需要固定端口的实例 |
+| 7845/TCP | fs01 的实例 RPC（020 片段的 `vmport`；KeelDeck、frontsensorctrl 经控制面 7840 找到它） |
+| 7846–7849/TCP | 预留给现场需要固定端口的实例 |
 
 避开了 TaijiMPC6 的 22500/22501、KeelBaseSetup 的 7820–7829、KeelDeck/KeelCon 默认的 7830/7831，以及
-Clash 默认代理端口 7890/7891。kbase01 的实例 RPC 端口固定为 7844。fs01 的片段（#38 起）写的是 `vmport="0"`，由 KeelHost
-从它的自动范围里挑，这个范围紧挨着 22500，和 HostVM/TaijiMPC6 的实例在同一段（实测本机分到 22509/22510 附近，被占用时
-顺延）；见“已知限制”。
+Clash 默认代理端口 7890/7891。实例 RPC 端口都是固定的：kbase01 7844、fs01 7845。不用 `vmport="0"`：那样 KeelHost
+从它的自动范围里挑，这个范围紧挨着 22500，和 HostVM/TaijiMPC6 的实例在同一段（实测本机分到 22509/22510 附近），
+FrontAPC 先启动时可能占掉 HostVM 那边实例要用的端口。1.26.12.30 及以前的安装包给 fs01 写的是 `vmport="0"`，
+升级时改成 7845（见“fs01 的实例端口”）。
+安装程序不在安装前探测这些端口有没有被占用：被占时 KeelHost 起不来（或实例起不来），安装程序按服务没有起来报错，
+提示和安装日志里会列出 7840–7845，请检查有没有别的程序占着。构建脚本核对随包的种子文件确实给出这组端口
+（`PORT_PLAN`），并把它记进构建清单的 `ports`。
 kbase01 的 OPC UA（默认 4840）、OPC DA、OPC HDA 都关着，`opcda_register_on_start` 也关着：官方 KeelBase 用的是
 同一个 OPC DA ProgID，两份都开会抢注册。
 命令行工具连这份 KeelHost 要带 `--host 127.0.0.1:7840`（frontsensorctrl 默认连 22500）。
@@ -203,7 +208,8 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
    任何一步失败都会报错退出，这时还没有解压，文件都没动；关掉相关程序或停掉服务后重新运行即可。
 2. 实例片段是 `keelhost.d\020-frontsensor.xml`（`vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm"`）。
    `vmpath` 必须有，现在的 KeelHost 不接受缺 `vmpath` 的 `subvm_info`。片段已存在，或者现场在主配置或别的
-   片段里已经声明了 fs01，就不生成。KeelBase 的实例 kbase01 同样处理，见下一节。
+   片段里已经声明了 fs01，就不生成。KeelBase 的实例 kbase01 同样处理，见下一节。新生成的片段里 fs01 是
+   `vmport="7845"`；已有片段里 fs01 还是早先安装包写的 `vmport="0"` 时改成 7845，见下面“fs01 的实例端口”。
 3. 解压完先写版本和卸载项（读回核对，写不进去就失败，服务不启动），再装运行库：
    - VC++ 运行库：注册表里的版本低于随包版本才装，装完重读注册表，版本还不够就报失败。
    - OPC 核心组件：64 位、32 位两半分别检查，缺哪半装哪半，装完重新检查 COM 注册和文件，仍不可用就报失败。
@@ -221,6 +227,23 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
 
 失败与修复：上面任何一步失败，安装程序都如实报错，静默安装的退出码非 0。安装程序不会把文件回滚到旧版本，
 修复方法是排除原因后重新运行同一个安装包（同一目录），它按升级流程重装并启动服务。
+
+## fs01 的实例端口
+
+1.26.12.30 及以前的安装包给 fs01 写的是 `vmport="0"`（自动端口，落在 HostVM 的 225xx 段）。`020-frontsensor.xml`
+归现场，但这个 `0` 是安装包的默认值、不是现场的选择，所以升级和修复时：
+
+- `keelhost.d\020-frontsensor.xml` 里恰好声明了一次 `vmname="fs01"`、`vmtype="FrontSensor"`，`vmport` 是 `"0"`：
+  只把这个值改成 `7845`，并在它前面加一行注释说明是安装程序改的，其余文字（包括原注释里的 `vmport="0"`）一字不动，
+  换行符照旧；安装日志记一条 `fs01 port: changed vmport="0" (automatic) to vmport="7845" in ...`。在启动服务之前做，
+  服务起来时就在 7845 上。
+- `vmport` 是别的值（现场改过，比如 7846 或 22600）、没有 `vmport`、fs01 声明了不止一次、类型不是 FrontSensor、
+  片段里没有 fs01（现场在别的片段里声明了它），或片段读不懂：一律不动，日志记一条 `fs01 port: ... kept, <原因>`。
+  现场要让 fs01 用自动端口，把它声明在别的片段里（不是 `020-frontsensor.xml`）。
+- 片段是整份改写的（同目录临时文件刷盘后改名覆盖），中断只会留下旧片段或新片段；重跑时旧的照样改、新的已是 7845
+  不再动，所以不用另记迁移状态。
+- 这一步不会让安装失败：片段读不出来或写不进去时只记日志，fs01 暂时还是自动端口，下次运行安装包再改。
+- 从 `hostvm.d\` 迁过来的旧片段先照常迁到 `keelhost.d\`，再按上面处理。
 
 ## FrontAPC 自带的 KeelBase
 
@@ -508,6 +531,10 @@ tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest
 - PATH 只登记本安装程序新加的那一项；
 - 路径写法：短文件名、`..`、`.`、结尾点或空格、`\\`、UNC 都拒绝；
 - 服务归属检查、fs01 片段、服务显示名和描述、注册表只写 `Software\FrontAPC`、快捷方式及其记录；
+- fs01 的固定端口：新装和修复生成的片段是 7845（随包模板）；升级时早先的 `vmport="0"` 改成 7845、记日志、在服务启动前、
+  其余文字不变（CRLF / LF、单引号写法都认）；现场改过的值（7846、22600 等）、没有 fs01、fs01 重复、类型不对、片段读不懂、
+  fs01 在现场别的片段里都不动；重跑不再改写；写不进去、读不出来只记日志、安装照常，重跑补上；`hostvm.d\` 迁来的旧片段同样改；
+  端口被占（服务起来后又停下）时报错，提示和日志列出 7840–7845，安装程序不自己探测端口；
 - 自带的 KeelBase：首次安装和从 #38 升级都生成 kbase01 片段和端口种子、把 fs01 的归档设成 kbase01，迁移记录先于片段写入；
   现场已有归档地址、已有 `kbase_server.json`、已声明 KeelBase 类型的 kbase01 时不动、也不写端口；没有迁移记录的 030 片段不碰；
   迁移做完后现场清空归档地址、删掉端口配置都不会被改回来；kbase01 或 fs01 被声明成别的类型、片段部分冲突都在启动服务前
@@ -540,9 +567,6 @@ tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest
   共用；插件内嵌的翻译里还有 KeelCon 字样（“登录 KeelCon”等）。这两处都要改 KeelBase 插件的二进制，安装包没动。
 - 关掉 KeelCon 登录的 `keeldeck_core.dll` 下，KeelBasePlugin 的“登录 KeelCon / 在线激活”用不了，只能离线激活。
 - kbase01 的 OPC DA 要是现场打开，会与官方 KeelBase 抢同一个 ProgID；默认关着。
-- fs01 的实例 RPC 端口（`vmport="0"`，#38 起）从 KeelHost 的自动范围里分，和 HostVM 的实例同一段。端口被占时 KeelHost
-  会顺延，所以不会起不来，但 FrontAPC 先启动时可能占掉 HostVM 那边固定端口的实例要用的端口。要彻底分开，得把
-  fs01 也固定在 7845 之类的端口；已装的机器上 `020-frontsensor.xml` 归现场，升级不改，需要现场或 Owner 决定。
 - Python 只有标准库：脚本沙箱只允许标准库模块，所以不带 TaijiMPC6 那份 WinPy313 的第三方包。
 - 不签名，也不接 KeelLock，与 TaijiMPC6 相同。FrontSensor 没有授权检查。
 - 建模器主线上的 `FrontSensor_zh_CN.ts` 还没有译文，界面是英文。

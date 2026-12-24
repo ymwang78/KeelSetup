@@ -6,8 +6,9 @@
          ports other KeelHost-based services on the same machine use by default (22500/22501,
          7820-7829, 7830/7831) and from 7890/7891, the default proxy ports of Clash. Instance homes (the FrontSensor projects) and their data go to
          ..\Data, which the uninstaller keeps. The instances are declared in keelhost.d\:
-         020-frontsensor.xml (fs01) and 030-kbase.xml (kbase01, FrontAPC's own KeelBase, whose REST
-         and data ports 7842/7843 are in ..\Data\kbase01\kbase_server.json). This KeelHost carries
+         020-frontsensor.xml (fs01, instance port 7845) and 030-kbase.xml (kbase01, FrontAPC's own
+         KeelBase, instance port 7844, whose REST and data ports 7842/7843 are in
+         ..\Data\kbase01\kbase_server.json). This KeelHost carries
          the FrontSensor and KeelBase modules only. -->
     <hostvm_info threadnum="2" loglevel="0" keepdays="7" metadb_path="../Data/subvm.db" projects_dir="../Data"
                  vmname="zmis" vmpath="_.zmis" vmaddr="" vmport="7840" stormport="7841" />

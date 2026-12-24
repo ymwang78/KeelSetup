@@ -324,6 +324,14 @@ installx = {
         contents[lower(path)] = text
         local origin = text:match("^file:(.*)$")
         subvms[lower(path)] = origin and subvms[origin] or nil
+        if origin == nil and text:find("<subvm_info", 1, true) then
+            -- A fragment's own text: the {vmname, vmtype} it declares outside its comments.
+            local declared = {}
+            for element in text:gsub("<!%-%-.-%-%->", ""):gmatch("<subvm_info[^>]*>") do
+                table.insert(declared, {element:match('vmname="([^"]*)"'), element:match('vmtype="([^"]*)"') or ""})
+            end
+            subvms[lower(path)] = declared
+        end
         return true, 0
     end,
     RegDeleteValue = function(root, path, name)
@@ -448,6 +456,7 @@ installx = {
         if copyFails[lower(destination)] then return false, 5 end
         addFile(destination)
         subvms[lower(destination)] = subvms[lower(source)]
+        contents[lower(destination)] = contents[lower(source)]
         return true, 0
     end,
     FilePathMove = function(source, destination)
@@ -1054,6 +1063,182 @@ check(runSetup() == false and exists(KB_FRAGMENT) and not exists(KB_CONFIG) and 
 install({args = {s = true}, installed = V1, recorded = V1, serviceName = "FrontAPC",
          stopErrors = {[HOST .. "\\modules\\KeelBase\\guarded\\release\\keelbaseguard.exe"] = 5}})
 check(runSetup() == false and failed:find("keelbaseguard.exe", 1, true) and unzipped == nil, "KeelBase guard worker that stays: no extraction")
+
+----------------------------------------------------------------------------------------------------
+-- fs01's fixed RPC port 7845 (FrontAPC's range 7840-7849, apart from HostVM's 225xx)
+
+local FS_FRAGMENT = HOST .. "\\keelhost.d\\020-frontsensor.xml"
+-- 020-frontsensor.xml as FrontAPCSetup up to 1.26.12.30 created it (its template, unchanged since
+-- the first FrontAPC): the comment mentions vmport="0" too, which is not the element's.
+local OLD_FS_FRAGMENT = table.concat({
+    '<hostvm_fragment>',
+    '    <!-- The FrontSensor instance of FrontAPCSetup. Install.lua copies this template to',
+    '         020-frontsensor.xml on the first install; from then on 020-frontsensor.xml belongs to the',
+    '         site and upgrades keep it.',
+    '         vmtype="FrontSensor": the only vmtype FrontAPC\'s KeelHost provides (modules\\FrontSensor).',
+    '         vmname="fs01": the instance and its project directory, <projects_dir of keelhost.xml>\\fs01.',
+    '         vmpath="_config.zssm": the project file in that directory, FrontSensor\'s default name (KeelHost',
+    '         requires the attribute); an empty default project is created on the first start.',
+    '         vmaddr="": listen on the host interfaces so clients can reach the advertised RPC port.',
+    '         vmport="0": KeelHost picks the instance port; KeelDeck and frontsensorctrl find it through',
+    '         the control port 7840. A site that needs a fixed port uses 7842-7849. -->',
+    '    <subvm_info vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm" vmaddr="" vmport="0" />',
+    '</hostvm_fragment>', ''}, "\r\n")
+local OLD_ELEMENT = '<subvm_info vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm" vmaddr="" vmport="0" />'
+local NEW_ELEMENT = '<subvm_info vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm" vmaddr="" vmport="7845" />'
+local function fsFragment() return contents[lower(FS_FRAGMENT)] end
+local function loggedWith(text)
+    for _, line in ipairs(logs) do if line:find(text, 1, true) then return true end end
+    return false
+end
+local function writesOf(path)
+    local n = 0
+    for _, command in ipairs(commands) do if command == "write " .. path then n = n + 1 end end
+    return n
+end
+
+-- New install (and repair of a lost fragment): the template itself declares fs01 on 7845, so the
+-- created fragment carries it and nothing is rewritten.
+local templateFile = assert(io.open("projects/FrontAPCSetup/dist/020-frontsensor.xml.template", "rb"))
+local templateText = templateFile:read("a")
+templateFile:close()
+install({args = {s = true}})
+local kept, keptWhy = FrontSensorPortFixed(templateText)
+check(kept == nil and keptWhy == 'fs01 has vmport="7845"' and templateText:find(NEW_ELEMENT, 1, true)
+      and not templateText:find('vmport="0" />', 1, true), "the shipped template declares fs01 on 7845: " .. tostring(keptWhy))
+local kbTemplateFile = assert(io.open("projects/FrontAPCSetup/dist/030-kbase.xml.template", "rb"))
+check(kbTemplateFile:read("a"):find('vmname="kbase01" vmpath="kbase" vmaddr="" vmport="7844"', 1, true), "kbase01 stays on 7844")
+kbTemplateFile:close()
+check(runSetup() == true and exists(FS_FRAGMENT) and commandAt("move " .. FS_FRAGMENT .. ".new -> " .. FS_FRAGMENT)
+      and commandAt("read " .. FS_FRAGMENT .. ".template") and writesOf(FS_FRAGMENT) == 0
+      and not loggedWith("fs01 port:"), "new install: fs01's fragment from the template, not rewritten")
+-- A repair after 020 was deleted: created again from the template, the same way.
+upgradeMigrated()
+addFile(KB_CONFIG)
+files[lower(FS_FRAGMENT)], subvms[lower(FS_FRAGMENT)] = nil, nil
+check(runSetup() == true and exists(FS_FRAGMENT) and commandAt("read " .. FS_FRAGMENT .. ".template")
+      and writesOf(FS_FRAGMENT) == 0, "repair: a lost 020 comes back from the template (7845)")
+
+-- Upgrade: the vmport="0" an earlier FrontAPCSetup wrote becomes 7845, before the service starts,
+-- with a log line; nothing else in the fragment changes, its comment's vmport="0" included.
+local function upgradeWithFragment(text, options)
+    upgradeMigrated(options)
+    addFile(KB_CONFIG)
+    contents[lower(FS_FRAGMENT)] = text
+    subvms[lower(FS_FRAGMENT)] = {"fs01"}
+end
+upgradeWithFragment(OLD_FS_FRAGMENT)
+check(runSetup() == true, "upgrade with the old fragment: " .. table.concat(errors, ";"))
+local fixed = fsFragment()
+local fixAt, startAt2 = commandAt("write " .. FS_FRAGMENT), commandAt("service start FrontAPC")
+check(fixAt and startAt2 and fixAt < startAt2 and writesOf(FS_FRAGMENT) == 1, "the fragment rewritten once, before the service starts")
+check(fixed:find("\r\n    " .. NEW_ELEMENT .. "\r\n", 1, true) and not fixed:find(OLD_ELEMENT, 1, true),
+      "upgrade: fs01's vmport 0 -> 7845: " .. fixed)
+check(fixed:find('vmport="0": KeelHost picks the instance port', 1, true)
+      and fixed:gsub("    <!%-%- FrontAPCSetup changed vmport[^\r\n]*%-%->\r\n", "", 1):gsub(NEW_ELEMENT:gsub("%p", "%%%0"), OLD_ELEMENT, 1)
+          == OLD_FS_FRAGMENT,
+      "only the element's vmport changed, one comment line added before it (same indent, CRLF)")
+check(loggedWith('fs01 port: changed vmport="0" (automatic) to vmport="7845" in ' .. FS_FRAGMENT), "the change is logged")
+check(DeclaresSubvmOf(FS_FRAGMENT, "fs01") and FrontSensorPortFixed(fixed) == nil, "the result still declares fs01, on 7845")
+-- Running setup again (the next upgrade or a repair): found on 7845, left as it is.
+logs = {}
+check(runSetup() == true and fsFragment() == fixed and writesOf(FS_FRAGMENT) == 0
+      and loggedWith('fs01 has vmport="7845"'), "running setup again: nothing to change, nothing written")
+-- From the first FrontAPC (no KeelBase yet): fs01 gets 7845 and kbase01 arrives in the same run.
+upgradeFromV1()
+contents[lower(FS_FRAGMENT)] = OLD_FS_FRAGMENT
+check(runSetup() == true and fsFragment():find(NEW_ELEMENT, 1, true) and exists(KB_FRAGMENT) and fsArchive == KB_URI
+      and pending() == "0", "upgrade from v1: fs01 on 7845 and kbase01 added: " .. table.concat(errors, ";"))
+
+-- A value the site set is kept: another port, a port of the auto range, or one in single quotes.
+for _, port in ipairs({"7846", "22600", "7845 "}) do
+    local text = OLD_FS_FRAGMENT:gsub('vmport="0" />', 'vmport="' .. port .. '" />')
+    upgradeWithFragment(text)
+    check(runSetup() == true and fsFragment() == text and writesOf(FS_FRAGMENT) == 0
+          and loggedWith('fs01 has vmport="' .. port .. '", the site\'s'), "the site's vmport " .. port .. " kept")
+end
+-- Single quotes and other attribute orders are still read: a vmport='0' of this setup's fs01 is fixed.
+upgradeWithFragment("<hostvm_fragment>\n  <subvm_info vmport='0' vmname='fs01' vmtype='frontsensor' vmpath='_config.zssm'/>\n</hostvm_fragment>\n")
+check(runSetup() == true and fsFragment() == "<hostvm_fragment>\n  <!-- FrontAPCSetup changed vmport from \"0\" (KeelHost's automatic range, beside the HostVM instances' 225xx) to 7845, fs01's fixed port in FrontAPC's range 7840-7849. -->\n  <subvm_info vmport='7845' vmname='fs01' vmtype='frontsensor' vmpath='_config.zssm'/>\n</hostvm_fragment>\n",
+      "single-quoted vmport='0' fixed, LF kept: " .. tostring(fsFragment()))
+-- Edited fragments this setup does not recognise as its own fs01 are left whole.
+local LEFT_ALONE = {
+    {"<hostvm_fragment><!-- <subvm_info vmname=\"fs01\" vmtype=\"FrontSensor\" vmport=\"0\"/> -->"
+     .. "<subvm_info vmtype=\"FrontSensor\" vmname=\"fs02\" vmpath=\"a.zssm\" vmport=\"0\"/></hostvm_fragment>",
+     "it does not declare fs01", "fs01 only in a comment (fs02 has 0: not this setup's)"},
+    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmpath=\"a.zssm\" vmport=\"0\"/>"
+     .. "<subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmpath=\"b.zssm\" vmport=\"0\"/></hostvm_fragment>",
+     "fs01 is declared more than once", "fs01 twice"},
+    {"<hostvm_fragment><subvm_info vmtype=\"PyVM\" vmname=\"fs01\" vmpath=\"a.py\" vmport=\"0\"/></hostvm_fragment>",
+     "fs01 is not of vmtype FrontSensor there", "fs01 of another vmtype"},
+    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmpath=\"_config.zssm\"/></hostvm_fragment>",
+     'fs01 has vmport="nil", the site\'s', "no vmport attribute"},
+    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmport=0 /></hostvm_fragment>",
+     "it has a <subvm_info> it cannot read", "unquoted value"},
+    {"<hostvm_fragment><subvm_info vmtype=\"FrontSensor\" vmname=\"fs01\" vmport=\"0", "it has an unterminated <subvm_info>", "cut off"},
+    {"<hostvm_fragment><!-- <subvm_info vmname=\"fs01\" vmport=\"0\"/>", "it has an unterminated comment", "unterminated comment"},
+}
+for _, case in ipairs(LEFT_ALONE) do
+    upgradeWithFragment(case[1])
+    check(runSetup() == true and fsFragment() == case[1] and writesOf(FS_FRAGMENT) == 0
+          and loggedWith("fs01 port: " .. FS_FRAGMENT .. " kept, " .. case[2]), "left alone, " .. case[3])
+end
+-- fs01 declared by the site elsewhere (no 020): no fragment is created or rewritten.
+upgradeMigrated()
+addFile(KB_CONFIG)
+files[lower(FS_FRAGMENT)], subvms[lower(FS_FRAGMENT)] = nil, nil
+addFile(HOST .. "\\keelhost.d\\025-site.xml")
+contents[lower(HOST .. "\\keelhost.d\\025-site.xml")] = OLD_FS_FRAGMENT
+subvms[lower(HOST .. "\\keelhost.d\\025-site.xml")] = {"fs01"}
+check(runSetup() == true and not exists(FS_FRAGMENT) and contents[lower(HOST .. "\\keelhost.d\\025-site.xml")] == OLD_FS_FRAGMENT
+      and commandAt("write " .. HOST .. "\\keelhost.d\\025-site.xml") == nil, "fs01 in the site's own fragment: not touched")
+
+-- Interrupted or failing: the change never fails setup and is finished by running setup again.
+-- Rewriting fails (FileWriteText leaves the old file whole): logged, fs01 still on 0, setup goes on.
+upgradeWithFragment(OLD_FS_FRAGMENT, {copyFails = {FS_FRAGMENT}})
+check(runSetup() == true and fsFragment() == OLD_FS_FRAGMENT and commandAt("service start FrontAPC")
+      and loggedWith("fs01 port: could not rewrite " .. FS_FRAGMENT .. " (Win32 error 5)"), "rewrite fails: logged, setup goes on")
+copyFails, logs = {}, {}
+check(runSetup() == true and fsFragment():find(NEW_ELEMENT, 1, true) and loggedWith('fs01 port: changed vmport="0"'),
+      "running setup again fixes it")
+-- The fragment cannot be read: logged and kept; the next run that can read it fixes it.
+upgradeWithFragment(OLD_FS_FRAGMENT, {readFails = {FS_FRAGMENT}})
+check(runSetup() == true and fsFragment() == OLD_FS_FRAGMENT and writesOf(FS_FRAGMENT) == 0
+      and loggedWith("fs01 port: cannot read " .. FS_FRAGMENT .. " (Win32 error 5)"), "unreadable fragment: logged, kept")
+readFails = {}
+check(runSetup() == true and fsFragment():find(NEW_ELEMENT, 1, true), "readable again: fixed")
+-- Stopped after the rewrite, before anything else (power lost): the next run finds 7845 and
+-- carries on with the rest of the upgrade.
+upgradeWithFragment(fixed)
+check(runSetup() == true and fsFragment() == fixed and writesOf(FS_FRAGMENT) == 0 and commandAt("service start FrontAPC"),
+      "after an interrupted run: 7845 already there, the rest done")
+-- The legacy hostvm.d\020-frontsensor.xml moved into keelhost.d\ gets the port the same way.
+upgradeMigrated()
+addFile(KB_CONFIG)
+files[lower(FS_FRAGMENT)], subvms[lower(FS_FRAGMENT)] = nil, nil
+local LEGACY_FS = HOST .. "\\hostvm.d\\020-frontsensor.xml"
+addFile(LEGACY_FS)
+contents[lower(LEGACY_FS)], subvms[lower(LEGACY_FS)] = OLD_FS_FRAGMENT, {"fs01"}
+check(runSetup() == true and not exists(LEGACY_FS) and fsFragment() and fsFragment():find(NEW_ELEMENT, 1, true),
+      "legacy hostvm.d fragment moved, then fs01 on 7845: " .. table.concat(errors, ";"))
+
+-- A port in use: no check of its own before the service starts (KeelHost's own failure is the
+-- check); the service that does not stay up is reported with the ports FrontAPC uses.
+upgradeWithFragment(OLD_FS_FRAGMENT, {startedState = "stopped"})
+check(runSetup() == false and commandAt("service start FrontAPC") and fsFragment():find(NEW_ELEMENT, 1, true),
+      "service stops after its start (a port held by another program): setup fails")
+check((errors[#errors] or ""):find("7840", 1, true) and (errors[#errors] or ""):find("7845", 1, true)
+      and (errors[#errors] or ""):find("fs01 7845", 1, true), "the message names the ports 7840-7845: " .. tostring(errors[#errors]))
+check(loggedWith("FrontAPC uses TCP ports 7840-7845 (control 7840, events 7841, kbase01 7842-7844, fs01 7845)"),
+      "the log names them too")
+local probed = false
+for _, command in ipairs(commands) do
+    if command:find("NetTCPConnection", 1, true) or command:find("netstat", 1, true) then probed = true end
+end
+check(not probed, "no port probe of its own")
+-- Running setup again once the port is free starts it, the fragment already on 7845.
+startedState = "running"
+check(runSetup() == true and writesOf(FS_FRAGMENT) == 0, "port freed: running setup again starts the service")
 
 ----------------------------------------------------------------------------------------------------
 -- Which directory is FrontAPC's (review round 1, P1: shared directories)
