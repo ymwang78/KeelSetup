@@ -1223,7 +1223,7 @@ check(runSetup() == true and not exists(LEGACY_FS) and fsFragment() and fsFragme
       "legacy hostvm.d fragment moved, then fs01 on 7845: " .. table.concat(errors, ";"))
 
 -- A port in use: no check of its own before the service starts (KeelHost's own failure is the
--- check); the service that does not stay up is reported with the ports FrontAPC uses.
+-- check). 7840/7841 taken: the service does not stay up, reported with the ports FrontAPC uses.
 upgradeWithFragment(OLD_FS_FRAGMENT, {startedState = "stopped"})
 check(runSetup() == false and commandAt("service start FrontAPC") and fsFragment():find(NEW_ELEMENT, 1, true),
       "service stops after its start (a port held by another program): setup fails")
@@ -1239,6 +1239,11 @@ check(not probed, "no port probe of its own")
 -- Running setup again once the port is free starts it, the fragment already on 7845.
 startedState = "running"
 check(runSetup() == true and writesOf(FS_FRAGMENT) == 0, "port freed: running setup again starts the service")
+-- 7845 taken: KeelHost runs, fs01 does not start (EADDRINUSE in its log) and does not answer. On a
+-- first install the archive step reports that, and its message points at 7845.
+install({args = {s = true}, fsArchive = false})
+check(runSetup() == false and (errors[#errors] or ""):find("7845", 1, true)
+      and (errors[#errors] or ""):find("EADDRINUSE", 1, true), "fs01 not answering: the message names its port 7845: " .. tostring(errors[#errors]))
 
 ----------------------------------------------------------------------------------------------------
 -- Which directory is FrontAPC's (review round 1, P1: shared directories)
