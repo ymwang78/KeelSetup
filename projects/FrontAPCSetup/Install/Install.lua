@@ -86,7 +86,7 @@ local _strResourceCN = {
 	FRAGMENT_CONFLICT = "FrontSensor 实例配置与现有 KeelHost 配置部分重名，请先处理: ",
 	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s），请安装到那个目录，或用 /service= 换一个服务名",
 	BAD_SERVICE_NAME = "服务名只能包含字母、数字、点、下划线和减号: ",
-	BAD_PATH = "安装路径必须是本机磁盘上的绝对路径: ",
+	BAD_PATH = "安装路径必须是本机磁盘上的绝对路径，且不含 .、..、短文件名（如 PROGRA~1）或以点、空格结尾的目录名: ",
 	UNSAFE_PATH = "无法安全地使用安装目录（%s，错误 %s）：路径上或目录里有链接点，或者目录、或目录里的文件是其他用户创建的。请检查并删除它，或换一个目录",
 	PROCESS_NOT_STOPPED = "无法关闭 %s（错误 %s）。请退出该程序后重试",
 	SERVICE_NOT_STARTED = "FrontAPC 服务 %s 没有启动起来（状态 %s），请查看 %s 下的日志",
@@ -96,6 +96,10 @@ local _strResourceCN = {
 	ALREADY_INSTALLED_SERVICE = "FrontAPC 已用服务名 %s 安装，一台机器只能装一份。升级或修复时不能换服务名",
 	PATH_OVERLAPS = "安装目录 %s 与其他产品的安装目录 %s 重叠，请换一个目录",
 	PATH_NOT_EMPTY = "安装目录 %s 里已有不属于 FrontAPC 的内容（%s）。请选择一个空目录或新目录",
+	PATH_NOT_PROVEN = "安装目录 %s 有 FrontAPC 的安装登记，但目录里没有与之相符的安装标识 %s，也没有登记的服务在用它，无法确认里面的文件属于 FrontAPC。请检查该目录，清空后重试，或换一个目录",
+	REGISTRY_FAILED = "无法写入注册表 HKLM\\%s 的 %s，安装登记不完整。请以管理员身份重新运行安装程序",
+	MARKER_FAILED = "无法写入安装标识 %s（错误 %s），没有改动任何程序文件。请检查该目录的权限后重试",
+	STALE_CLEANUP_FAILED = "无法清除已不存在的旧 FrontAPC 安装留下的 %s，没有改动任何程序文件。请手动删除后重试",
 	VC_FAILED = "VC++ 运行库安装后版本仍为 %s（需要 %s），请手动运行 %s 后重新运行安装程序",
 	OPC_FAILED = "OPC 核心组件（%s）安装后仍不可用，请手动运行 %s 后重新运行安装程序",
 	REQUIRED = "必装",
@@ -126,7 +130,7 @@ local _strResourceEN = {
 	FRAGMENT_CONFLICT = "The FrontSensor instance config partly clashes with the KeelHost config; resolve it first: ",
 	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). Install into that directory, or choose another service name with /service=",
 	BAD_SERVICE_NAME = "A service name may only contain letters, digits, dots, underscores and dashes: ",
-	BAD_PATH = "The install path must be an absolute path on a local drive: ",
+	BAD_PATH = "The install path must be an absolute path on a local drive, without ., .., 8.3 short names (such as PROGRA~1) or names ending in a dot or space: ",
 	UNSAFE_PATH = "Cannot use the install path safely (%s, error %s): a junction or link is on the way or inside, or another user created the directory or a file in it. Check and delete it, or choose another path",
 	PROCESS_NOT_STOPPED = "Could not stop %s (error %s). Close the program and try again",
 	SERVICE_NOT_STARTED = "The FrontAPC service %s did not start (state %s); see the logs in %s",
@@ -136,6 +140,10 @@ local _strResourceEN = {
 	ALREADY_INSTALLED_SERVICE = "FrontAPC is already installed with the service name %s, and a machine has only one. An upgrade or repair keeps the service name",
 	PATH_OVERLAPS = "The install path %s overlaps the install path %s of another product; choose another directory",
 	PATH_NOT_EMPTY = "The install path %s already holds files that are not FrontAPC's (%s). Choose an empty or new directory",
+	PATH_NOT_PROVEN = "FrontAPC is recorded in %s, but the directory has no matching install marker %s and the recorded service does not run from it, so its files cannot be proven FrontAPC's. Check the directory, empty it and try again, or choose another one",
+	REGISTRY_FAILED = "Could not write HKLM\\%s value %s; the installation record is incomplete. Run setup again as an administrator",
+	MARKER_FAILED = "Could not write the install marker %s (error %s); no program file was changed. Check the directory's permissions and try again",
+	STALE_CLEANUP_FAILED = "Could not remove %s, left by an earlier FrontAPC installation that is gone; no program file was changed. Delete it by hand and try again",
 	VC_FAILED = "After installing the VC++ runtime its version is still %s (needs %s). Run %s by hand, then run setup again",
 	OPC_FAILED = "The OPC Core Components (%s) are still unusable after installing them. Run %s by hand, then run setup again",
 	REQUIRED = "required",
@@ -170,9 +178,23 @@ local function SamePath(a, b)
 end
 
 -- An absolute path on a drive ("C:\\..."); UNC and relative paths are refused, since the KeelHost
--- service runs as LocalSystem and cannot use a mapped drive or another machine's share.
+-- service runs as LocalSystem and cannot use a mapped drive or another machine's share. Only one
+-- spelling of a directory is accepted, so that comparing paths as text (SamePath, PathWithin) is
+-- comparing directories: no "." or ".." component, no empty one ("\\\\"), none Windows would
+-- trim (trailing dot or space), and no 8.3 short name ("PROGRA~1"). Letter case is compared ASCII
+-- only: a non-ASCII name differing in case only is taken for another directory (see README).
 local function IsLocalAbsolutePath(path)
-    return tostring(path or ""):match("^%a:\\") ~= nil
+    local value = tostring(path or ""):gsub("/", "\\")
+    if not value:match("^%a:\\") then return false end
+    local rest = value:sub(4):gsub("\\$", "")
+    if rest == "" then return true end
+    for segment in (rest .. "\\"):gmatch("([^\\]*)\\") do
+        if segment == "" or segment == "." or segment == ".." or segment:match("[%. ]$")
+           or segment:match("~%d") then
+            return false
+        end
+    end
+    return true
 end
 
 local function Join(dir, name)
@@ -984,24 +1006,69 @@ end
 -- FrontAPC is a single-instance product: one install path, one service, one set of registry
 -- entries, shortcuts and uninstaller. The uninstaller removes the program directories of the
 -- recorded install path, so this setup only ever puts them into a directory that is provably
--- FrontAPC's: the recorded one, or one that held nothing (or only the Data\ an earlier uninstall
--- kept) and overlaps no other product's install path.
+-- FrontAPC's, and never into one that overlaps another product's install path:
+--   upgrade  the recorded path, holding the install marker (INSTALL_MARKER) whose id the record
+--            names, or held by the recorded service; the record is kept and extended
+--   fresh    no record, or a record whose installation is gone (neither its marker nor its service
+--            is there); the directory holds nothing but Data\ (and a marker an uninstall could not
+--            delete). A stale record is cleared first: its components, its PATH entry and its
+--            shortcuts belonged to the installation that is gone, not to this one.
+-- Uninstall\UnInstall.exe is no evidence: KeelBaseSetup's uninstaller has the same name.
+
+local INSTALL_MARKER = "FrontAPC.install"  -- "FrontAPC <InstallId>", at the top of the install path
+local ENV_KEY = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
+local PATH_RECORD = "ToolsPathAdded"  -- "1": this setup added <install>\Tools to PATH; the uninstaller removes only then
+local SHORTCUT_RECORDS = {"DesktopShortcut", "DesktopModelerShortcut", "StartMenuDeckShortcut",
+                          "StartMenuModelerShortcut", "StartMenuUninstallShortcut"}
+
+local function ProductValue(name)
+    return NonEmpty(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, name))
+end
 
 local function RecordedInstallPath()
-    return NonEmpty(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, "InstallPath"))
+    return ProductValue("InstallPath")
 end
 
 local function RecordedServiceName()
-    return NonEmpty(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, "ServiceName")) or DEFAULT_SERVICE
+    return ProductValue("ServiceName") or DEFAULT_SERVICE
 end
 
--- The recorded installation is still there: its uninstaller or its service exists. A record whose
--- installation was deleted by hand does not block a new one.
+-- Writes a value and reads it back. Returns true, or false and the message.
+local function SetChecked(key, name, value)
+    local hklm = HRootKey.HKEY_LOCAL_MACHINE
+    if installx.RegSetValue(hklm, key, name, value) and installx.RegGetValue(hklm, key, name) == value then
+        return true
+    end
+    return false, string.format(_strResource.REGISTRY_FAILED, key, name)
+end
+
+local function MarkerText(id)
+    return PRODUCT .. " " .. id .. "\n"
+end
+
+-- The install marker in dir names the recorded installation.
+local function MarkerMatches(dir)
+    local id = ProductValue("InstallId")
+    if id == nil or dir == nil then return false end
+    local text = installx.FileReadText(Join(NormalizePath(dir), INSTALL_MARKER))
+    return text == MarkerText(id)
+end
+
+-- The recorded service runs the KeelHost of dir.
+local function RecordedServiceRunsFrom(dir)
+    local exe = ServiceExecutable(RecordedServiceName())
+    if exe == nil then return false end
+    local host = Join(NormalizePath(dir), "Host")
+    return SamePath(exe, Join(host, HOST_EXE)) or SamePath(exe, Join(host, "HostVM.exe"))
+end
+
+-- The recorded installation is still there: its marker, or a service of the recorded name (whatever
+-- it runs: a service is never taken over). A record whose installation was deleted by hand does not
+-- block a new one.
 function RecordedInstallationLive()
     local path = RecordedInstallPath()
     if path == nil then return false end
-    return installx.FilePathExists(Join(NormalizePath(path), UNINSTALL_EXE)) == true
-        or ServiceExists(RecordedServiceName())
+    return MarkerMatches(path) or ServiceExists(RecordedServiceName())
 end
 
 -- Install paths other products record. FrontAPC's must neither be one of them, nor lie inside one
@@ -1020,63 +1087,188 @@ local function PathWithin(path, dir)
     return p:sub(1, #d) == d
 end
 
--- Returns true, or false and the message. Runs before anything is changed.
-function CheckInstallPathOwnership()
-    local recorded = RecordedInstallPath()
-    if recorded and RecordedInstallationLive() then
-        if not SamePath(recorded, _dirInstall) then
-            return false, string.format(_strResource.ALREADY_INSTALLED_PATH, recorded)
-        end
-        if _serviceName:lower() ~= RecordedServiceName():lower() then
-            return false, string.format(_strResource.ALREADY_INSTALLED_SERVICE, RecordedServiceName())
-        end
-        return true  -- upgrade or repair
-    end
-    if recorded and SamePath(recorded, _dirInstall) then
-        return true  -- an earlier run recorded this path before it was interrupted: repair
-    end
+-- The other product whose install path overlaps dir, or nil.
+local function ForeignOverlap(dir)
     for _, key in ipairs(FOREIGN_INSTALL_PATHS) do
         local other = NonEmpty(installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, key[1], key[2]))
         -- A drive root recorded by another product would rule out the whole drive; the emptiness
-        -- check below already refuses installing into the root itself.
-        if other and IsLocalAbsolutePath(other) and not NormalizePath(other):match("^%a:\\$")
-           and (PathWithin(_dirInstall, other) or PathWithin(other, _dirInstall)) then
-            return false, string.format(_strResource.PATH_OVERLAPS, _dirInstall, NormalizePath(other))
+        -- check already refuses installing into the root itself.
+        if other and other:match("^%a:[\\/]") and not NormalizePath(other):match("^%a:\\$")
+           and (PathWithin(dir, other) or PathWithin(other, dir)) then
+            return NormalizePath(other)
         end
     end
-    if installx.FilePathExists(_dirInstall) then
-        local files, filesError = installx.FilePathListFiles(_dirInstall)
-        local dirs, dirsError = installx.FilePathListDirs(_dirInstall)
-        if files == nil or dirs == nil then
-            return false, string.format(_strResource.PATH_NOT_EMPTY, _dirInstall,
-                                        "error " .. tostring(filesError or dirsError))
-        end
-        local foreign = {}
-        for _, name in ipairs(files) do table.insert(foreign, name) end
-        for _, name in ipairs(dirs) do
-            if name:lower() ~= "data" then table.insert(foreign, name .. "\\") end
-        end
-        if #foreign > 0 then
-            table.sort(foreign)
-            return false, string.format(_strResource.PATH_NOT_EMPTY, _dirInstall,
-                                        table.concat(foreign, ", ", 1, math.min(#foreign, 5)))
-        end
+end
+
+-- dir is missing or holds nothing but Data\ and the install marker. Returns true, or false and the
+-- message.
+local function CheckPathEmpty(dir)
+    if not installx.FilePathExists(dir) then return true end
+    local files, filesError = installx.FilePathListFiles(dir)
+    local dirs, dirsError = installx.FilePathListDirs(dir)
+    if files == nil or dirs == nil then
+        return false, string.format(_strResource.PATH_NOT_EMPTY, dir, "error " .. tostring(filesError or dirsError))
+    end
+    local foreign = {}
+    for _, name in ipairs(files) do
+        if name:lower() ~= INSTALL_MARKER:lower() then table.insert(foreign, name) end
+    end
+    for _, name in ipairs(dirs) do
+        if name:lower() ~= "data" then table.insert(foreign, name .. "\\") end
+    end
+    if #foreign > 0 then
+        table.sort(foreign)
+        return false, string.format(_strResource.PATH_NOT_EMPTY, dir, table.concat(foreign, ", ", 1, math.min(#foreign, 5)))
     end
     return true
 end
 
--- The install path, the service and the selected components, recorded before anything is
--- extracted: a run that fails half-way leaves the path provably FrontAPC's, so running setup again
--- repairs it and the uninstaller can remove it.
-function RecordInstallation()
+-- "upgrade" or "fresh" (see above), or nil and the message. Runs before anything is changed.
+local _installMode = nil
+function CheckInstallPathOwnership()
+    _installMode = nil
+    local other = ForeignOverlap(_dirInstall)
+    if other then
+        return nil, string.format(_strResource.PATH_OVERLAPS, _dirInstall, other)
+    end
+    local recorded = RecordedInstallPath()
+    if recorded and RecordedInstallationLive() then
+        if not SamePath(recorded, _dirInstall) then
+            return nil, string.format(_strResource.ALREADY_INSTALLED_PATH, recorded)
+        end
+        if _serviceName:lower() ~= RecordedServiceName():lower() then
+            return nil, string.format(_strResource.ALREADY_INSTALLED_SERVICE, RecordedServiceName())
+        end
+        -- The record says FrontAPC is here; the marker, or the recorded service running this
+        -- path's KeelHost, says the directory is the one it describes.
+        if not MarkerMatches(_dirInstall) and not RecordedServiceRunsFrom(_dirInstall) then
+            local empty = CheckPathEmpty(_dirInstall)
+            if not empty then
+                return nil, string.format(_strResource.PATH_NOT_PROVEN, _dirInstall, INSTALL_MARKER)
+            end
+        end
+        _installMode = "upgrade"
+        return _installMode
+    end
+    local empty, emptyError = CheckPathEmpty(_dirInstall)
+    if not empty then
+        return nil, emptyError
+    end
+    _installMode = "fresh"
+    return _installMode
+end
+
+-- The system PATH has dir as one of its entries.
+function PathHasEntry(dir)
+    local value = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, ENV_KEY, "Path")
+    for entry in tostring(value or ""):gmatch("([^;]+)") do
+        if SamePath(entry, dir) then return true end
+    end
+    return false
+end
+
+-- Removes dir from the system PATH and checks it is gone. RegSetValue keeps PATH a REG_EXPAND_SZ.
+function RemovePathEntry(dir)
+    local value = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, ENV_KEY, "Path")
+    if type(value) ~= "string" then return not PathHasEntry(dir) end
+    local kept, removed = {}, false
+    for entry in value:gmatch("([^;]+)") do
+        if SamePath(entry, dir) then removed = true else table.insert(kept, entry) end
+    end
+    if removed then
+        installx.LogPrint("Remove " .. dir .. " from PATH")
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, ENV_KEY, "Path", table.concat(kept, ";"))
+    end
+    return not PathHasEntry(dir)
+end
+
+-- The public desktop or Start menu holds path: where this setup puts its shortcuts.
+local function UnderShellFolder(path)
+    for _, csidl in ipairs({CSIDL.COMMON_DESKTOPDIRECTORY, CSIDL.COMMON_STARTMENU}) do
+        local folder = NonEmpty(installx.FilePathGetSpecialLocation(csidl))
+        if folder and PathWithin(path, folder) and not SamePath(path, folder) then return true end
+    end
+    return false
+end
+
+-- A stale record (its installation is gone) is removed before this one is written: what it names
+-- belonged to that installation. Its PATH entry and its shortcuts are this setup's own and point at
+-- the installation that is gone, so they go too; files left in its directory stay (they are not
+-- this run's to judge) and are logged. Returns true, or false and the message.
+local function ClearStaleRecord()
     local hklm = HRootKey.HKEY_LOCAL_MACHINE
-    installx.RegSetValue(hklm, PRODUCT_KEY, "InstallPath", _dirInstall)
-    installx.RegSetValue(hklm, PRODUCT_KEY, "ServiceName", _serviceName)
+    local old = RecordedInstallPath()
+    local any = old or ProductValue("ServiceName") or ProductValue("InstallId")
+        or NonEmpty(installx.RegGetValue(hklm, UNINST_KEY, "UninstallString"))
     for _, item in ipairs(_order) do
-        if _selected[item.key] then
-            installx.RegSetValue(hklm, COMPONENTS_KEY, item.key, _VERSION)
+        any = any or NonEmpty(installx.RegGetValue(hklm, COMPONENTS_KEY, item.key))
+    end
+    if not any then return true end
+    installx.LogPrint("Replace the stale FrontAPC record of " .. tostring(old))
+    if old and ProductValue(PATH_RECORD) == "1" then
+        if not RemovePathEntry(Join(NormalizePath(old), "Tools")) then
+            return false, string.format(_strResource.STALE_CLEANUP_FAILED, Join(NormalizePath(old), "Tools") .. " (PATH)")
         end
     end
+    for _, name in ipairs(SHORTCUT_RECORDS) do
+        local path = ProductValue(name)
+        if path and path:lower():match("%.lnk$") and UnderShellFolder(path) and installx.FilePathExists(path) then
+            installx.FilePathDelete(path)
+            if installx.FilePathExists(path) then
+                return false, string.format(_strResource.STALE_CLEANUP_FAILED, path)
+            end
+        end
+    end
+    if old and installx.FilePathExists(NormalizePath(old)) and not SamePath(old, _dirInstall) then
+        installx.LogPrint("Files of the earlier installation stay in " .. NormalizePath(old))
+    end
+    installx.RegDeleteKey(hklm, "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall", PRODUCT)
+    installx.RegDeleteKey(hklm, "Software", PRODUCT)
+    local left = RecordedInstallPath() or ProductValue("ServiceName") or ProductValue("InstallId")
+        or ProductValue(PATH_RECORD) or NonEmpty(installx.RegGetValue(hklm, UNINST_KEY, "UninstallString"))
+    for _, item in ipairs(_order) do
+        left = left or NonEmpty(installx.RegGetValue(hklm, COMPONENTS_KEY, item.key))
+    end
+    if left then
+        return false, string.format(_strResource.STALE_CLEANUP_FAILED, "HKLM\\" .. PRODUCT_KEY)
+    end
+    return true
+end
+
+local function NewInstallId()
+    math.randomseed(os.time(), math.floor(os.clock() * 1000000))
+    return string.format("%08x-%04x-%04x", os.time(), math.random(0, 0xffff), math.random(0, 0xffff))
+end
+
+-- The install path, the service, the install id and marker, and the selected components, recorded
+-- before anything is extracted: a run that fails half-way leaves the path provably FrontAPC's, so
+-- running setup again repairs it and the uninstaller can remove it. Every write is read back; a
+-- failure stops setup before extraction. Returns true, or false and the message.
+function RecordInstallation()
+    if _installMode ~= "upgrade" then
+        local cleared, clearError = ClearStaleRecord()
+        if not cleared then return false, clearError end
+    end
+    local id = ProductValue("InstallId")
+    if _installMode ~= "upgrade" or id == nil then id = NewInstallId() end
+    for _, value in ipairs({{"InstallPath", _dirInstall}, {"ServiceName", _serviceName}, {"InstallId", id}}) do
+        local ok, problem = SetChecked(PRODUCT_KEY, value[1], value[2])
+        if not ok then return false, problem end
+    end
+    local marker = Join(_dirInstall, INSTALL_MARKER)
+    if installx.FileReadText(marker) ~= MarkerText(id) then
+        local written, code = installx.FileWriteText(marker, MarkerText(id))
+        if not written or installx.FileReadText(marker) ~= MarkerText(id) then
+            return false, string.format(_strResource.MARKER_FAILED, marker, tostring(code))
+        end
+    end
+    for _, item in ipairs(_order) do
+        if _selected[item.key] then
+            local ok, problem = SetChecked(COMPONENTS_KEY, item.key, _VERSION)
+            if not ok then return false, problem end
+        end
+    end
+    return true
 end
 
 function StartSetup()
@@ -1108,8 +1300,9 @@ function StartSetup()
         return fail(_strResource.NOTHING_SELECTED)
     end
 
-    local pathOk, pathError = CheckInstallPathOwnership()
-    if not pathOk then
+    local mode, pathError = CheckInstallPathOwnership()
+    installx.LogPrint("Install mode: " .. tostring(mode))
+    if not mode then
         return fail(pathError)
     end
 
@@ -1132,6 +1325,12 @@ function StartSetup()
     local stopped, stopError = StopSelectedComponents()
     if not stopped then
         return fail(stopError)
+    end
+
+    -- The record (and the install marker) before anything is extracted; see RecordInstallation.
+    local recorded, recordError = RecordInstallation()
+    if not recorded then
+        return fail(recordError)
     end
 
     if installx.DuiTabSelect("installlayout") > 0 then
@@ -1159,7 +1358,6 @@ function StartSetup()
 			installx.LogPrint("Skip component " .. item.key .. (_installed[item.key] and " (installed, kept as is)" or ""))
 		end
 	end
-	RecordInstallation()
 	installx.FilePathUnzip(resourceIDs, _dirInstall)
 end
 
@@ -1515,24 +1713,24 @@ local function Progress(percent)
 	installx.DuiProgress("installprogress", percent, _strResource.LOADING  .. " " .. percent .. "%" )
 end
 
--- The install and component records belong to FrontAPC.
+-- The version and the uninstall entry; the install and component records were written before
+-- extraction (RecordInstallation). Every value is read back. Returns true, or false and the message.
 function WriteRegistry()
-    local function set(name, value)
-        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, name, value)
-    end
-    RecordInstallation()
-    set("Version", _VERSION)
-
     local uninstaller = Join(_dirInstall, UNINSTALL_EXE)
-    local function uninst(name, value)
-        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, UNINST_KEY, name, value)
+    local values = {
+        {PRODUCT_KEY, "Version", _VERSION},
+        {UNINST_KEY, "DisplayName", PRODUCT},
+        {UNINST_KEY, "DisplayVersion", _VERSION},
+        {UNINST_KEY, "Publisher", PUBLISHER},
+        {UNINST_KEY, "DisplayIcon", uninstaller},
+        {UNINST_KEY, "InstallLocation", _dirInstall},
+        {UNINST_KEY, "UninstallString", "\"" .. uninstaller .. "\""},
+    }
+    for _, value in ipairs(values) do
+        local ok, problem = SetChecked(value[1], value[2], value[3])
+        if not ok then return false, problem end
     end
-    uninst("DisplayName", PRODUCT)
-    uninst("DisplayVersion", _VERSION)
-    uninst("Publisher", PUBLISHER)
-    uninst("DisplayIcon", uninstaller)
-    uninst("InstallLocation", _dirInstall)
-    uninst("UninstallString", "\"" .. uninstaller .. "\"")
+    return true
 end
 
 -- One shortcut this setup owns. A file of that name this setup did not create (its path is not the
@@ -1549,7 +1747,11 @@ local function InstallShortcut(path, target, workdir, description, recordName)
         return
     end
     if installx.FilePathCreateShortCut(path, target, workdir, description) then
-        installx.RegSetValue(hklm, PRODUCT_KEY, recordName, path)
+        -- Unrecorded, the uninstaller would leave it behind: take it out again.
+        if not SetChecked(PRODUCT_KEY, recordName, path) then
+            installx.LogPrint("Could not record shortcut " .. path .. ", deleting it again")
+            installx.FilePathDelete(path)
+        end
     else
         installx.LogPrint("Could not create shortcut: " .. path)
     end
@@ -1578,7 +1780,9 @@ function InstallShortcuts()
     if menuDir then
         InstallShortcut(Join(menuDir, UNINSTALL_SHORTCUT), Join(_dirInstall, UNINSTALL_EXE),
                         Join(_dirInstall, "Uninstall"), "Uninstall " .. PRODUCT, "StartMenuUninstallShortcut")
-        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, "StartMenuDir", menuDir)
+        if not SetChecked(PRODUCT_KEY, "StartMenuDir", menuDir) then
+            installx.LogPrint("Could not record the Start menu folder " .. menuDir)
+        end
     end
 end
 
@@ -1599,7 +1803,11 @@ function PostSetup()
     -- The files are in place: register them (uninstall entry included) before anything else can
     -- fail, so a failure below leaves an installation that setup repairs and the uninstaller removes.
 	Progress(94)
-    WriteRegistry()
+    local registered, registerError = WriteRegistry()
+    if not registered then
+        ErrorHint(registerError)
+        return false
+    end
 
 	Progress(95)
     local vcOk, vcError = InstallVcRuntime()
@@ -1662,29 +1870,23 @@ function PostSetup()
     return true
 end
 
--- The system PATH has dir as one of its entries.
-local ENV_KEY = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
-local PATH_RECORD = "ToolsPathAdded"  -- "1": this setup added <install>\Tools to PATH; the uninstaller removes only then
-function PathHasEntry(dir)
-    local value = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, ENV_KEY, "Path")
-    for entry in tostring(value or ""):gmatch("([^;]+)") do
-        if SamePath(entry, dir) then return true end
-    end
-    return false
-end
-
 -- Adds <install>\Tools to PATH when asked and records that this setup added it. An entry that was
--- already there is someone else's (or an earlier run's, whose record stays) and is not recorded.
+-- already there is someone else's (or an earlier run's of this installation, whose record stays)
+-- and is not recorded. An entry whose record cannot be written is taken out again, so PATH never
+-- keeps an entry the uninstaller would not know is FrontAPC's.
 function AddToolsToPath()
     if PathHasEntry(_dirTools) then
         installx.LogPrint(_dirTools .. " already in PATH")
         return
     end
     local ok, errdesc = installx.SysPathAdd(_dirTools)
-    if ok and PathHasEntry(_dirTools) then
-        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, PATH_RECORD, "1")
-    else
+    if not (ok and PathHasEntry(_dirTools)) then
         installx.LogPrint("Could not add " .. _dirTools .. " to PATH: " .. tostring(errdesc))
+        return
+    end
+    if not SetChecked(PRODUCT_KEY, PATH_RECORD, "1") then
+        installx.LogPrint("Could not record the PATH entry " .. _dirTools .. ", taking it out again")
+        RemovePathEntry(_dirTools)
     end
 end
 

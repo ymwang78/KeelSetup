@@ -7,7 +7,6 @@
 #include <Shlwapi.h>
 #include <atomic>
 #include <filesystem>
-#include <InstallXpress/ProcessPath.h>
 #include <Utility/log.h>
 #include "Utility/Utility.h"
 #include <Utility/DirUtility.h>
@@ -267,18 +266,6 @@ void CUninstallMainFrame::UnInstall()
 
 	CDuiString hintString;
 	std::filesystem::path installDir = std::filesystem::path(wstrdir).parent_path();
-	hintString.Format(L"是否卸载 FrontAPC（%s）？FrontAPC 服务和程序文件将被删除，包括 Host 下现场改过的 keelhost.xml 和 keelhost.d 配置（需要请先备份）；实例数据和工程（%s\\Data）保留。",
-		installDir.c_str(), installDir.c_str());
-	int ret = m_bSilent ? IDOK : MessageBox(GetHWND(), hintString, L"提示", MB_OKCANCEL);
-	if (ret == IDCANCEL)
-	{
-		// Nothing was uninstalled: close. The finish animation would set m_bUninstall, and its
-		// finish and close buttons would then call ClearUnInstall(), which deletes the uninstaller
-		// and leaves the rest of the installation without one.
-		PostMessage(WM_CLOSE, 0, 0);
-		return;
-	}
-
 	auto fail = [this](const CDuiString& message) {
 		APPLOG(Log::LOG_ERROR)("Uninstall failed: %s\n", UnicodeToUtf8(message.GetData()).c_str());
 		if (!m_bSilent)
@@ -287,10 +274,18 @@ void CUninstallMainFrame::UnInstall()
 		PostMessage(WM_CLOSE, 0, 0);
 	};
 
-	// PreSetup() uses the registered install path. A stale uninstaller must leave the other
-	// installation's processes, files and registration alone.
+	// PreSetup() uses the registered install path, and only a complete record of it. Without one
+	// (or with one that does not match the install path) nothing is stopped or deleted. A stale
+	// uninstaller must leave the other installation's processes, files and registration alone.
+	// The programs of the installation are stopped by PreSetup(), for the recorded components only.
 	if (m_luaPtr)
 	{
+		std::string recordError = m_luaPtr->QueryByKey_String("RecordError");
+		if (!recordError.empty())
+		{
+			fail(CDuiString(Utf82Unicode(recordError).c_str()));
+			return;
+		}
 		std::wstring registeredDir = Utf82Unicode(m_luaPtr->QueryByKey_String("InstallPath"));
 		std::error_code pathError;
 		if (!std::filesystem::equivalent(installDir, registeredDir, pathError))
@@ -302,17 +297,16 @@ void CUninstallMainFrame::UnInstall()
 		}
 	}
 
-	for (const wchar_t* executable : { L"Deck\\KeelDeck.exe", L"Modeler\\FrontSensor.exe", L"Tools\\frontsensorctrl.exe",
-	                                   L"Tools\\frontsensor_paracmp.exe" })
+	hintString.Format(L"是否卸载 FrontAPC（%s）？FrontAPC 服务和程序文件将被删除，包括 Host 下现场改过的 keelhost.xml 和 keelhost.d 配置（需要请先备份）；实例数据和工程（%s\\Data）保留。",
+		installDir.c_str(), installDir.c_str());
+	int ret = m_bSilent ? IDOK : MessageBox(GetHWND(), hintString, L"提示", MB_OKCANCEL);
+	if (ret == IDCANCEL)
 	{
-		std::wstring path = (installDir / executable).wstring();
-		DWORD error = stopProcessAtPath(path);
-		if (error != ERROR_SUCCESS)
-		{
-			hintString.Format(L"无法关闭 %s（错误 %lu）。请退出该程序后重新运行卸载。", path.c_str(), error);
-			fail(hintString);
-			return;
-		}
+		// Nothing was uninstalled: close. The finish animation would set m_bUninstall, and its
+		// finish and close buttons would then call ClearUnInstall(), which deletes the uninstaller
+		// and leaves the rest of the installation without one.
+		PostMessage(WM_CLOSE, 0, 0);
+		return;
 	}
 
     // Product-specific cleanup (services, COM, registry, shortcuts, sibling

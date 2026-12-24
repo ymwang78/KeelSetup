@@ -94,17 +94,31 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
 卸载程序会删除登记目录下的程序子目录，所以安装程序只往能证明属于 FrontAPC 的目录里装。在改目录权限、停进程、
 解压之前先做下面这些检查，任何一项不过都直接失败，什么都不改：
 
-- **已经装了一份**：`HKLM\Software\FrontAPC` 里登记了目录，并且那里的 `Uninstall\UnInstall.exe` 或登记的服务
-  还在。这时只能装回同一个目录、用同一个服务名（即升级或修复）；换 `/path=`、`/service=`、或在界面上换目录
-  都会被拒绝。如果登记的安装已经被手工删掉（卸载程序和服务都不在了），登记不再阻止新安装。
-- **与其他产品的目录重叠**：拒绝与其他产品登记的安装目录相同、在它下面、或包含它的目录。这些登记包括
-  `Software\TaijiControl` 的 `InstallPath`（TaijiMPC 5/6，默认 `C:\TaijiControl`）、`Software\TaijiControl\KeelBase`
-  （KeelBaseSetup）、`Software\ZJU`（Rto）。
-- **首次装进的目录必须是空的**：目录可以不存在、是空的、或只有之前卸载留下的 `Data\`；有别的文件或子目录就拒绝，
-  提示里列出前几个。这样 KeelBase 的根目录（有 `Host\`、`Uninstall\`）即使没登记也装不进去。
+- **与其他产品的目录重叠**：不论首次安装、升级还是修复，都拒绝与其他产品登记的安装目录相同、在它下面、或包含
+  它的目录。这些登记包括 `Software\TaijiControl` 的 `InstallPath`（TaijiMPC 5/6，默认 `C:\TaijiControl`）、
+  `Software\TaijiControl\KeelBase`（KeelBaseSetup）、`Software\ZJU`（Rto）。FrontAPC 自己的旧登记指向这些目录时同样拒绝。
+- **安装标识**：每次全新安装生成一个安装 ID，登记在 `HKLM\Software\FrontAPC\InstallId`，同时写进安装目录顶层的
+  `FrontAPC.install`（内容 `FrontAPC <ID>`），两处都在解压之前写好并读回核对。`Uninstall\UnInstall.exe` 不算证据，
+  KeelBase 的卸载程序也叫这个名字。
+- **已经装了一份**：登记了目录，并且那里的 `FrontAPC.install` 与登记的 ID 相符，或者登记的服务还在。这时只能装回
+  同一个目录、用同一个服务名，换 `/path=`、`/service=`、或在界面上换目录都会被拒绝。装回同一目录时，还要标识相符，
+  或者登记的服务运行的就是这个目录的 KeelHost，否则（目录里有东西却证明不了是 FrontAPC 的）拒绝。
+- **全新安装**：没有登记，或者登记的那份已经不在了（标识和服务都没有）。目标目录可以不存在、是空的、或只有
+  之前卸载留下的 `Data\` 和 `FrontAPC.install`；有别的文件或子目录就拒绝，提示里列出前几个。这样 KeelBase 的根目录
+  （有 `Host\`、`Uninstall\`）即使没登记也装不进去。
+- **旧登记换新**：全新安装前，先把已经不在的那份的登记整个清掉，再写本次的：
+  - 旧的组件记录、`ToolsPathAdded`、快捷方式记录都不继承；
+  - 旧登记自己加的 PATH 项（`ToolsPathAdded=1` 时的 `<旧目录>\Tools`）和它登记的快捷方式（公共桌面、公共开始菜单下的）
+    一并删掉，它们指向的安装已经不在了；
+  - 旧目录里剩下的文件不动，只记日志。
 
-检查通过后，先把安装目录、服务名和所选组件登记到 `HKLM\Software\FrontAPC`，再解压。之后哪一步失败，
-目录都已经登记为 FrontAPC 的：重新运行安装包会按升级修复，卸载程序也能把它卸掉。
+  清不掉就失败，程序文件一个都不动。
+- **路径写法**：只接受本机盘符开头的绝对路径。不能有 `.`、`..`、空的一级（`\\`），不能有以点或空格结尾的目录名，
+  也不能用 8.3 短文件名（如 `PROGRA~1`），保证同一个目录只有一种写法、按文本比较即按目录比较。
+
+检查通过后，先写登记（安装目录、服务名、安装 ID、所选组件）和 `FrontAPC.install`，每一项写完都读回核对，再解压。
+任何一项写不进去都在解压前失败。之后哪一步失败，目录都已经登记为 FrontAPC 的：重新运行安装包会按升级修复，
+卸载程序也能把它卸掉。
 
 ## 安装做了什么
 
@@ -120,7 +134,7 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
 2. 实例片段是 `keelhost.d\020-frontsensor.xml`（`vmtype="FrontSensor" vmname="fs01" vmpath="_config.zssm"`）。
    `vmpath` 必须有，现在的 KeelHost 不接受缺 `vmpath` 的 `subvm_info`。片段已存在，或者现场在主配置或别的
    片段里已经声明了 fs01，就不生成。没有数据库默认端口这一步（KeelBase 的 `kbase_server.json`）。
-3. 解压完先写完整登记（版本、卸载项），再装运行库：
+3. 解压完先写版本和卸载项（读回核对，写不进去就失败，服务不启动），再装运行库：
    - VC++ 运行库：注册表里的版本低于随包版本才装，装完重读注册表，版本还不够就报失败。
    - OPC 核心组件：64 位、32 位两半分别检查，缺哪半装哪半，装完重新检查 COM 注册和文件，仍不可用就报失败。
 
@@ -128,8 +142,9 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
 4. 装完服务、读回 `ImagePath` 核对后，用 `%SystemRoot%\System32\sc.exe` 设服务的显示名 `FrontAPC Server`
    和描述（KeelHost 注册服务时显示名就是服务名、没有描述），然后启动服务并观察。
 5. 注册表只写 `HKLM\Software\FrontAPC` 和卸载项，`Software\TaijiControl` 不读也不写。登记的内容有：
-   `InstallPath`、`Version`、`ServiceName`、各快捷方式路径、`StartMenuDir`、`Components\<组件>`；
-   本安装程序把 Tools 加进 PATH 时，再写 `ToolsPathAdded=1`。
+   `InstallPath`、`Version`、`ServiceName`、`InstallId`、各快捷方式路径、`StartMenuDir`、`Components\<组件>`；
+   本安装程序把 Tools 加进 PATH 时，再写 `ToolsPathAdded=1`。快捷方式和 PATH 项的记录写不进去时，把刚建的快捷方式、
+   刚加的 PATH 项再撤掉，不留下卸载程序不认识的东西。
 6. 快捷方式：公共桌面放 KeelDeck 和 Modeler 两个，公共开始菜单 `Programs\FrontAPC\` 放 KeelDeck、Modeler、
    卸载三个。只给本次安装后存在的组件建，路径记在注册表里。同名快捷方式已存在、又不是本安装程序建的，就不覆盖。
 7. PATH：完成页勾选了才加 `<安装目录>\Tools`。PATH 里原来就有这一项时，安装程序不加也不登记，卸载时也不删。
@@ -155,11 +170,20 @@ UnInstall.exe /s                                                   静默卸载�
 `<安装目录>\Uninstall\UnInstall.exe`（“应用和功能”里的 FrontAPC 指向它，需要管理员权限）。只删能证明属于
 FrontAPC 的东西，每一步都核对结果：
 
-1. 没有 `HKLM\Software\FrontAPC` 的登记，或者卸载程序不在登记的目录里，就报错退出，什么都不删。
-2. 先结束本安装目录里的 KeelDeck、FrontSensor.exe、frontsensorctrl、frontsensor_paracmp。
+1. 先核对登记，下面任何一项不满足就报错退出（静默卸载退出码 1），不结束任何程序、什么都不删，提示重新运行安装
+   程序修复后再卸载：
+   - 有 `HKLM\Software\FrontAPC` 的登记，而且读得出来（读不出来，例如权限不够，与“没有”分开报）；
+   - 卸载程序就在登记的目录里；
+   - 登记了必装的 `Common.Runtime`（每次安装都会登记它），登记的 `InstallId` 与安装目录里的 `FrontAPC.install` 相符；
+   - 登记了 Server 或 Python 时，必须也登记了服务名。否则（比如首次安装用 `/service=` 换过名字、记录又丢了）认不出
+     服务，删掉 `Host\` 会留下一个指向空目录的服务；
+   - 本目录的服务存在时，必须登记了 Server。
+
+   这一步在卸载确认框之前做。
+2. 结束登记过的组件的程序：KeelDeck、FrontSensor.exe、frontsensorctrl、frontsensor_paracmp。没登记的组件的程序不碰。
 3. 服务运行的是本安装目录的 KeelHost 时：
    - 停止它，并确认已经停下（最多等 30 秒）；
-   - 结束 `Host\` 里残留的进程；
+   - 结束 `Host\` 里残留的进程（登记了 Server/Python 时）；
    - 删除服务，并确认已经删掉（最多等 10 秒；如果“服务”管理工具开着，服务会停在“标记为删除”）。
 
    别处安装的同名服务、其他产品的服务都不碰。
@@ -168,10 +192,13 @@ FrontAPC 的东西，每一步都核对结果：
    `Host\` 一起删掉，需要保留的话先备份。`Data\`（实例工程和数据）保留，安装目录空了才删。OPC Core Components
    和 VC++ 运行库不卸载。
 5. 删除登记过的快捷方式（只删公共桌面和公共开始菜单下的），`Programs\FrontAPC\` 空了就删。
-6. 只在登记了 `ToolsPathAdded=1` 时从 PATH 删去 `<安装目录>\Tools`。最后删除 `HKLM\Software\FrontAPC` 和卸载项。
+6. 只在登记了 `ToolsPathAdded=1` 时从 PATH 删去 `<安装目录>\Tools`，写回后再读一遍确认已经没有这一项。
+7. 先删卸载项，最后删 `HKLM\Software\FrontAPC`，每个都确认已经删掉。
+8. 删掉 `FrontAPC.install`。这一步删不掉只记日志：登记已经没了，它不再证明什么，也不妨碍以后装回这里。
 
-失败与重试：第 1–5 步任何一步失败（服务停不下、删不掉，文件被占用删不掉），卸载就停在那一步并报错，静默卸载
-的退出码为 1。登记、卸载项和卸载程序本身都保留，排除原因后重新运行卸载程序即可，已经完成的步骤会跳过。
+失败与重试：第 1–7 步任何一步失败，卸载就停在那一步并报错，静默卸载的退出码为 1。登记（第 7 步删卸载项之后
+失败时除外，那时只剩 `Software\FrontAPC`，卸载程序照样能再跑）和卸载程序本身都保留，排除原因后重新运行卸载程序
+即可，已经完成的步骤会跳过。
 KeelDeck 的用户设置（`HKCU\Software\FrontAPC\FrontAPC`，有子键）保留，与 KeelBaseSetup 相同。
 
 ## 构建
@@ -215,7 +242,8 @@ python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <
 5. 在安装包旁边写 `FrontAPCSetup_<版本>.manifest.json`，内容包括：
    - 本次用到的各输入的路径、文件版本、SHA-256；
    - 7 个包和安装包的 SHA-256；
-   - 打包仓的提交号，以及工作区有没有未提交的改动；
+   - 打包仓的提交号，以及整个仓库（不只本工程，安装程序也编 `libsrc\`）有没有未提交的改动，有就列出文件。发布用的
+     安装包必须从干净工作树构建，`setup_tree_modified` 为 `false`；
    - 其他构建产出的二进制里，调试记录带打包机目录的那些。
 
    这份清单不随包发布。
@@ -230,21 +258,29 @@ python build_FrontAPCSetup.py --version 1.26.12.24 --module-dir <...> --fs-bin <
 lua tests/test_frontapc_setup.lua
 ```
 
-用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 90 个用例。覆盖的内容：
+用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 140 个用例。覆盖的内容：
 
 - 默认选择与组件依赖；
 - 目录归属：
   - 只装建模器、选 KeelBase 根目录时直接失败，不改权限、不停进程、不写注册表；
-  - 拒绝其他产品目录下的路径和有外来文件的目录，只有 `Data\` 的目录可以装；
-  - 解压前就写好登记，中断后可以修复；
+  - 拒绝其他产品目录下的路径和有外来文件的目录，只有 `Data\`（和卸载留下的标识）的目录可以装；
+  - FrontAPC 的旧登记指向其他产品的目录时，不论有没有标识都拒绝；登记目录里没有相符标识、服务又不在这里时拒绝；
+    标识丢了但登记的服务运行的是本目录时按升级处理并补写标识；
+  - 解压前就写好登记和标识，中断后可以修复；标识写不进去不解压；
 - 单实例：已有一份时换目录、换服务名都被拒绝，第一份的登记保持不变；登记的安装已被手工删掉时不阻止新安装；
+- 旧登记换新：新记录只有本次的组件，不继承旧的 Server 和 PATH 归属，旧的 PATH 项和快捷方式删掉，换一个安装 ID；
+  之后卸载不删没登记的 `Host\`、不删不是自己加的 PATH 项、不结束没登记组件的程序；
+- 登记写入：服务名、组件、卸载项写不进去时失败；PATH 记录写不进去时撤掉刚加的 PATH 项；
 - 解压前停干净：服务停不下、脚本宿主或 paracmp 关不掉时不解压；
 - VC++ 运行库、OPC 核心组件装完仍不可用时报失败，此时安装已登记、可修复；
 - PATH 只登记本安装程序新加的那一项；
+- 路径写法：短文件名、`..`、`.`、结尾点或空格、`\\`、UNC 都拒绝；
 - 服务归属检查、fs01 片段、服务显示名和描述、注册表只写 `Software\FrontAPC`、快捷方式及其记录；
 - 卸载：
-  - 只删登记过的组件的目录；
-  - 没有登记、服务停不下、删不掉、残留进程关不掉、目录删不掉时都报错，登记和卸载项保留；删不掉的情况重跑一次能卸完；
+  - 只删登记过的组件的目录，只结束登记过的组件的程序；
+  - 没有登记、登记读不出、缺 `Common.Runtime`、缺服务名、标识不符时什么都不删、什么都不结束；
+  - 服务停不下、删不掉、残留进程或 KeelDeck 关不掉、目录删不掉、PATH 写不回、注册表键删不掉时都报错，登记保留，
+    重跑一次能卸完；
   - PATH 只删自己加的那一项，`Data\` 保留，其他产品的服务和键不碰。
 
 ## 已知限制
@@ -259,6 +295,10 @@ lua tests/test_frontapc_setup.lua
 - Python 只有标准库：脚本沙箱只允许标准库模块，所以不带 TaijiMPC6 那份 WinPy313 的第三方包。
 - 不签名，也不接 KeelLock，与 TaijiMPC6 相同。FrontSensor 没有授权检查。
 - 建模器主线上的 `FrontSensor_zh_CN.ts` 还没有译文，界面是英文。
+- 路径比较在 Lua 里按文本做，大小写只按 ASCII 折叠。短文件名、`..` 等写法已经在入口拒掉，但只差非 ASCII 字母
+  大小写的两个写法仍会被当成两个目录：升级时会被误拒（安全的方向）；与其他产品目录的重叠检查也可能漏掉
+  这种写法。要彻底统一，需要框架提供按 Windows 规则规范化路径的接口（`GetFinalPathNameByHandle`），本次没改框架。
+  原生卸载程序判断自己是否在登记目录里时用的是 `std::filesystem::equivalent`，不受影响。
 
 ## 实测（2026-12-24，Windows Server 2025，本机另有 HostVM、KeelBase、KeelRto 服务在跑）
 
@@ -311,3 +351,8 @@ FrontSensor origin/main 432acb4（后端、插件、建模器）、Python 3.13.1
 - **没测**：
   - 服务停不下、服务删不掉（标记为删除）、VC/OPC 装完仍不可用：本机造不出这些情况，只有 Lua 用例覆盖；
   - 干净机器上的实装。
+
+### 评审 Round 2 修复后复测
+
+结果和最终安装包的清单（打包提交号、各包 SHA-256）记在 PR #38 的评论里：安装包从提交后的干净工作树构建，
+复测结果写回本文件会让 HEAD 与打包提交不一致。

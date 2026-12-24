@@ -40,6 +40,11 @@ local ENV_KEY = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environmen
 
 local files, registry, args, commands, ui, unzipped, failed, errors, serviceStates, subvms, freeBytes, missing
 local failServiceConfig
+local contents         -- lowercased path -> text written with FileWriteText
+local regWriteFails    -- "path|name" (lowercased) RegSetValue refuses
+local regReadDenied    -- "path|name" (lowercased) RegQueryValue cannot read (access denied)
+local regDeleteFails   -- "path\\key" (lowercased) RegDeleteKey refuses
+local markerWriteFails
 local stuckServices    -- service name -> true: "service stop" / "service remove" have no effect
 local deleteFails      -- lowercased paths FilePathDelete cannot remove
 local vcRedistFails, opcFails
@@ -105,8 +110,28 @@ installx = {
     RegSetValue = function(root, path, name, value)
         assert(type(value) == "string", "only strings are written: " .. name)
         table.insert(commands, "reg " .. path .. "|" .. name .. "=" .. value)
+        if regWriteFails[lower(path .. "|" .. name)] then return false end
         setReg(path, name, value)
         return true
+    end,
+    RegQueryValue = function(root, path, name)
+        if regReadDenied[lower(path .. "|" .. name)] then return nil, 5, "value" end
+        local values = registry[lower(path)]
+        if values == nil then return nil, 2, "key" end
+        local value = values[name:lower()]
+        if value == nil then return nil, 2, "value" end
+        return value, type(value) == "number" and "dword" or "sz"
+    end,
+    FileReadText = function(path)
+        if not files[lower(path)] or contents[lower(path)] == nil then return nil, 2 end
+        return contents[lower(path)]
+    end,
+    FileWriteText = function(path, text)
+        table.insert(commands, "write " .. path)
+        if markerWriteFails then return false, 5 end
+        addFile(path)
+        contents[lower(path)] = text
+        return true, 0
     end,
     RegDeleteValue = function(root, path, name)
         table.insert(commands, "regdel " .. path .. "|" .. name)
@@ -115,6 +140,7 @@ installx = {
     end,
     RegDeleteKey = function(root, path, key)
         table.insert(commands, "regdelkey " .. path .. "\\" .. key)
+        if regDeleteFails[lower(path .. "\\" .. key)] then return false end
         local prefix = lower(path .. "\\" .. key)
         for existing in pairs(registry) do
             if existing == prefix or existing:sub(1, #prefix + 1) == prefix .. "\\" then registry[existing] = nil end
@@ -307,7 +333,12 @@ installx = {
 -- options.sharedRoot: Software\TaijiControl\InstallPath (default ROOT, false for none).
 local function reset(options)
     options = options or {}
-    files, registry, args, commands = {}, {}, options.args or {}, {}
+    files, registry, args, commands, contents = {}, {}, options.args or {}, {}, {}
+    regWriteFails, regReadDenied, regDeleteFails = {}, {}, {}
+    for _, key in ipairs(options.regWriteFails or {}) do regWriteFails[lower(key)] = true end
+    for _, key in ipairs(options.regReadDenied or {}) do regReadDenied[lower(key)] = true end
+    for _, key in ipairs(options.regDeleteFails or {}) do regDeleteFails[lower(key)] = true end
+    markerWriteFails = options.markerWriteFails == true
     hostSeedAttributes = options.hostSeedAttributes or {projects_dir = "../Data", vmport = "7840"}
     unzipped, failed, errors, serviceStates, subvms, missing = nil, nil, {}, {}, {}, {}
     failServiceConfig = options.failServiceConfig == true
@@ -324,9 +355,18 @@ local function reset(options)
     for _, key in ipairs(options.installed or {}) do addFile(INSTALL .. "\\" .. MARKERS[key]) end
     for _, res in ipairs(options.missing or {}) do missing[res] = true end
     if options.sharedRoot ~= false then setReg(SHARED_KEY, "InstallPath", options.sharedRoot or ROOT) end
+    -- A recorded installation has its install id, the matching marker (options.marker = false:
+    -- none) and the service name FrontAPC (options.serviceName = false: none).
     if options.recorded then
-        setReg(PRODUCT_KEY, "InstallPath", options.recordedPath or INSTALL)
+        local recordedPath = options.recordedPath or INSTALL
+        setReg(PRODUCT_KEY, "InstallPath", recordedPath)
+        setReg(PRODUCT_KEY, "InstallId", "test-id")
         for _, key in ipairs(options.recorded) do setReg(COMPONENTS_KEY, key, "3.0.0.0") end
+        if options.marker ~= false then
+            addFile(recordedPath .. "\\FrontAPC.install")
+            contents[lower(recordedPath .. "\\FrontAPC.install")] = "FrontAPC test-id\n"
+        end
+        if options.serviceName == nil then setReg(PRODUCT_KEY, "ServiceName", "FrontAPC") end
     end
     if options.existingShortcut then
         addFile(DECK_SHORTCUT)
@@ -335,6 +375,7 @@ local function reset(options)
         end
     end
     if options.serviceName then setReg(PRODUCT_KEY, "ServiceName", options.serviceName) end
+    if options.pathValue then setReg(ENV_KEY, "Path", options.pathValue) end
     for name, spec in pairs(options.services or {}) do service(name, spec[1], spec[2]) end
     if options.vcRuntime then
         setReg(VC_KEY, "Installed", 1)
@@ -522,7 +563,7 @@ install({args = {s = true}, installed = LIVE, recorded = LIVE, serviceName = "Fr
          services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
 check(runSetup() == true and getReg(PRODUCT_KEY, "InstallPath") == INSTALL, "upgrade in place")
 -- A record whose installation was deleted by hand does not block a new one.
-install({args = {s = true, path = INSTALL}, recorded = {"Common.Runtime"}, recordedPath = "D:\\Gone"})
+install({args = {s = true, path = INSTALL}, recorded = {"Common.Runtime"}, recordedPath = "D:\\Gone", marker = false})
 check(runSetup() == true and getReg(PRODUCT_KEY, "InstallPath") == INSTALL, "stale record replaced")
 
 ----------------------------------------------------------------------------------------------------
@@ -668,5 +709,167 @@ check(exists("D:\\Elsewhere\\FrontAPC.lnk"), "recorded shortcut outside the shor
 -- A service of that name that runs another installation's KeelHost is not touched.
 uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"running", "D:\\Other\\Host\\KeelHost.exe"}}})
 check(commandAt(SERVICE_COMMAND) == nil and not exists(HOST), "other installation's service untouched")
+
+----------------------------------------------------------------------------------------------------
+-- Review round 2
+
+-- Runs the uninstaller on the state the test left (no reset).
+local function runUninstaller()
+    assert(loadfile("projects/FrontAPCSetup/UnInstall/res/UnInstall.lua"))()
+    OnInitialize()
+    commands = {}
+    PreSetup()
+end
+
+-- P1: a stale FrontAPC record naming another product's install path is not a repair. The shared
+-- Uninstall\UnInstall.exe there is no evidence either.
+install({args = {s = true, path = ROOT}, recorded = {"Common.Runtime", "FrontAPC.Server"}, recordedPath = ROOT,
+         marker = false})
+addFile(ROOT .. "\\Uninstall\\UnInstall.exe")
+addFile(ROOT .. "\\Host\\KeelHost.exe")
+check(runSetup() == false and failed:find(ROOT, 1, true) and unzipped == nil, "stale record on TaijiControl's root refused: " .. tostring(failed))
+check(commandAt("secure ") == nil and commandAt("stop ") == nil and commandAt("reg ") == nil and commandAt("write ") == nil,
+      "nothing changed for the conflicting record")
+-- Even with a FrontAPC marker there: another product's path is refused in every branch.
+install({args = {s = true, path = ROOT}, recorded = {"Common.Runtime"}, recordedPath = ROOT})
+check(runSetup() == false and failed:find(ROOT, 1, true) and unzipped == nil, "live record on another product's path refused")
+-- The recorded path without a matching marker, service or emptiness: its files are not provably FrontAPC's.
+install({args = {s = true}, recorded = {"Common.Runtime", "FrontAPC.Server"}, marker = false})
+addFile(INSTALL .. "\\Uninstall\\UnInstall.exe")
+addFile(INSTALL .. "\\Host\\other.dll")
+check(runSetup() == false and failed:find("Host\\", 1, true) and unzipped == nil, "unproven recorded path refused: " .. tostring(failed))
+install({args = {s = true}, recorded = {"Common.Runtime"}})
+contents[lower(INSTALL .. "\\FrontAPC.install")] = "FrontAPC another-id\n"
+addFile(INSTALL .. "\\Host\\other.dll")
+check(runSetup() == false and unzipped == nil, "a marker of another install id proves nothing")
+-- A recorded service that runs another directory's KeelHost proves nothing about this one.
+install({args = {s = true}, installed = LIVE, recorded = LIVE, marker = false,
+         services = {FrontAPC = {"stopped", "D:\\Other\\Host\\KeelHost.exe"}}})
+check(CheckInstallPathOwnership() == nil, "service of another directory: path not proven")
+-- The recorded service running this path's KeelHost proves it (marker lost): upgrade, marker rewritten.
+install({args = {s = true}, installed = LIVE, recorded = LIVE, marker = false,
+         services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
+check(runSetup() == true and contents[lower(INSTALL .. "\\FrontAPC.install")] == "FrontAPC test-id\n",
+      "service-proven upgrade rewrites the marker")
+-- The marker is written, and read back, before extraction; an interrupted run is then an upgrade.
+install({args = {s = true}})
+StartSetup()
+local markerAt, unzipAt2 = commandAt("write " .. INSTALL .. "\\FrontAPC.install"), commandAt("unzip ")
+local id = getReg(PRODUCT_KEY, "InstallId")
+check(markerAt and unzipAt2 and markerAt < unzipAt2 and id and contents[lower(INSTALL .. "\\FrontAPC.install")] == "FrontAPC " .. id .. "\n",
+      "marker with the recorded install id written before extraction")
+install({args = {s = true}, markerWriteFails = true})
+check(runSetup() == false and failed:find("FrontAPC.install", 1, true) and unzipped == nil, "marker that cannot be written: no extraction")
+
+-- P1: replacing a stale record starts a new one. The old installation (all components, PATH entry,
+-- shortcuts) is gone; the new one, at another path, has only the modeler.
+install({args = {s = true, path = INSTALL, components = "FrontAPC.Modeler"}, recorded = ALL, recordedPath = "D:\\Gone",
+         marker = false, pathValue = "C:\\Windows;D:\\Gone\\Tools"})
+setReg(PRODUCT_KEY, "ToolsPathAdded", "1")
+setReg(PRODUCT_KEY, "DesktopShortcut", DECK_SHORTCUT)
+addFile(DECK_SHORTCUT)
+check(runSetup() == true, "stale record replaced by a modeler-only install: " .. tostring(failed) .. table.concat(errors, ";"))
+local recordedNow = {}
+for _, key in ipairs(ALL) do
+    if getReg(COMPONENTS_KEY, key) ~= nil then table.insert(recordedNow, key) end
+end
+check(table.concat(recordedNow, ",") == "Common.Runtime,FrontAPC.Modeler", "new record names only this run: " .. table.concat(recordedNow, ","))
+check(getReg(COMPONENTS_KEY, "FrontAPC.Server") == nil and getReg(PRODUCT_KEY, "ToolsPathAdded") == nil, "no Server, no PATH ownership inherited")
+check(getReg(PRODUCT_KEY, "InstallId") ~= "test-id", "a new install id")
+check(getReg(ENV_KEY, "Path") == "C:\\Windows", "the old installation's own PATH entry removed: " .. tostring(getReg(ENV_KEY, "Path")))
+check(not exists(DECK_SHORTCUT) and getReg(PRODUCT_KEY, "DesktopShortcut") == nil, "the old installation's KeelDeck shortcut removed")
+-- The uninstaller then removes what this installation put there, and nothing it did not.
+addFile(HOST .. "\\KeelHost.exe")
+setReg(ENV_KEY, "Path", "C:\\Windows;" .. INSTALL .. "\\Tools")
+runUninstaller()
+check(QueryByKey("UninstallError") == "" and not exists(INSTALL .. "\\Modeler") and exists(HOST .. "\\KeelHost.exe"),
+      "the uninstall of the replacement keeps Host\\: " .. QueryByKey("UninstallError"))
+check(getReg(ENV_KEY, "Path") == "C:\\Windows;" .. INSTALL .. "\\Tools", "and the PATH entry it did not add")
+check(commandAt("stop " .. INSTALL .. "\\Deck\\KeelDeck.exe") == nil and commandAt("stop " .. HOST) == nil,
+      "and stops no program of an unrecorded component")
+check(not exists(INSTALL .. "\\FrontAPC.install") and registry[PRODUCT_KEY] == nil, "marker and record removed")
+-- A marker the uninstaller could not delete does not block installing there again.
+install({args = {s = true}})
+addFile(INSTALL .. "\\FrontAPC.install")
+addFile(INSTALL .. "\\Data\\fs01\\_config.zssm")
+check(runSetup() == true, "leftover marker and Data\\ accepted")
+
+-- P1: every record write is read back; a lost service name stops setup before extraction.
+install({args = {s = true, service = "FA2"}, regWriteFails = {"Software\\FrontAPC|ServiceName"}})
+check(runSetup() == false and failed:find("ServiceName", 1, true) and unzipped == nil, "service name not recorded: no extraction")
+install({args = {s = true}, regWriteFails = {"Software\\FrontAPC\\Components|FrontAPC.Server"}})
+check(runSetup() == false and unzipped == nil, "component not recorded: no extraction")
+install({args = {s = true}, regWriteFails = {"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FrontAPC|UninstallString"}})
+check(runSetup() == false and errors[#errors]:find("UninstallString", 1, true) and commandAt("service start") == nil,
+      "uninstall entry not written: setup fails before the service starts")
+-- A PATH entry whose record cannot be written is taken out again.
+install({args = {s = true}})
+runSetup()
+setReg(ENV_KEY, "Path", "C:\\Windows")
+regWriteFails[lower("Software\\FrontAPC|ToolsPathAdded")] = true
+AddToolsToPath()
+check(getReg(ENV_KEY, "Path") == "C:\\Windows" and getReg(PRODUCT_KEY, "ToolsPathAdded") == nil, "unrecorded PATH entry taken out")
+
+-- P1: the uninstaller does not remove Host\ while the service it belongs to cannot be identified.
+uninstall({installed = ALL, recorded = ALL, serviceName = false, services = {FA2 = {"running", HOST .. "\\KeelHost.exe"}}})
+check(QueryByKey("UninstallError"):find("ServiceName", 1, true) and exists(HOST .. "\\KeelHost.exe")
+      and exists(INSTALL .. "\\Deck\\KeelDeck.exe") and getReg(PRODUCT_KEY, "InstallPath") == INSTALL,
+      "service name missing: nothing deleted, record kept")
+check(#commands == 0 and QueryByKey("RecordError") ~= "", "nothing stopped; the native host is told before it starts")
+-- Our service with the online service unrecorded: inconsistent, nothing deleted.
+uninstall({installed = ALL, recorded = {"Common.Runtime", "FrontAPC.KeelDeck"},
+           services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
+check(QueryByKey("UninstallError"):find("FrontAPC.Server", 1, true) and exists(INSTALL .. "\\Deck\\KeelDeck.exe"),
+      "own service without a Server record: nothing deleted")
+
+-- P2: an incomplete or unreadable record deletes nothing.
+uninstall({installed = ALL, recorded = {}})
+check(QueryByKey("UninstallError"):find("Common.Runtime", 1, true) and exists(INSTALL .. "\\Modeler\\FrontSensor.exe")
+      and getReg(PRODUCT_KEY, "InstallPath") == INSTALL, "no components recorded: nothing deleted, InstallPath kept")
+uninstall({installed = ALL, recorded = ALL, marker = false})
+check(QueryByKey("UninstallError"):find("FrontAPC.install", 1, true) and exists(HOST .. "\\KeelHost.exe"), "no marker: nothing deleted")
+uninstall({installed = ALL, recorded = ALL, regReadDenied = {"Software\\FrontAPC\\Components|FrontAPC.Modeler"}})
+check(QueryByKey("UninstallError"):find("FrontAPC.Modeler", 1, true) and exists(INSTALL .. "\\Modeler\\FrontSensor.exe"),
+      "unreadable record: nothing deleted")
+uninstall({installed = ALL, regReadDenied = {"Software\\FrontAPC|InstallPath"}})
+check(QueryByKey("UninstallError"):find("InstallPath", 1, true) and QueryByKey("InstallPath") == "", "unreadable install path")
+-- PATH write-back and the final deletions are checked; a retry finishes.
+uninstall({installed = ALL, recorded = ALL, regWriteFails = {ENV_KEY .. "|Path"}})
+check(QueryByKey("UninstallError"):find("PATH", 1, true) and getReg(PRODUCT_KEY, "InstallPath") == INSTALL,
+      "PATH not written back: record kept")
+regWriteFails = {}
+PreSetup()
+check(QueryByKey("UninstallError") == "" and getReg(ENV_KEY, "Path") == "C:\\Windows;C:\\Tools", "retry removes the PATH entry")
+uninstall({installed = ALL, recorded = ALL, regDeleteFails = {"Software\\FrontAPC"}})
+check(QueryByKey("UninstallError"):find("Software\\FrontAPC", 1, true) and getReg(PRODUCT_KEY, "InstallPath") == INSTALL
+      and exists(INSTALL .. "\\FrontAPC.install"), "product key not deleted: reported, record and marker kept")
+regDeleteFails = {}
+PreSetup()
+check(QueryByKey("UninstallError") == "" and registry[PRODUCT_KEY] == nil and not exists(INSTALL .. "\\FrontAPC.install"),
+      "retry removes the record and the marker")
+uninstall({installed = ALL, recorded = ALL, regDeleteFails = {"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\FrontAPC"}})
+check(QueryByKey("UninstallError") ~= "" and getReg(PRODUCT_KEY, "InstallPath") == INSTALL, "uninstall entry not deleted: record kept")
+
+-- P2: client programs are stopped by PreSetup, after the record is checked, for recorded components only.
+uninstall({installed = ALL})
+check(#commands == 0 and QueryByKey("InstallPath") == "", "no record: no program stopped, no install path for the native check")
+uninstall({installed = ALL, recorded = ALL})
+for _, program in ipairs({"Deck\\KeelDeck.exe", "Modeler\\FrontSensor.exe", "Tools\\frontsensorctrl.exe", "Tools\\frontsensor_paracmp.exe"}) do
+    check(commandAt("stop " .. INSTALL .. "\\" .. program), "stopped: " .. program)
+end
+uninstall({installed = ALL, recorded = ALL, stopErrors = {[INSTALL .. "\\Deck\\KeelDeck.exe"] = 5}})
+check(QueryByKey("UninstallError"):find("KeelDeck.exe", 1, true) and exists(INSTALL .. "\\Deck\\KeelDeck.exe")
+      and commandAt("service stop") == nil, "KeelDeck that stays: nothing else done")
+
+-- P3: one spelling of the install path.
+for _, path in ipairs({"C:\\PROGRA~1\\FrontAPC", "C:\\FrontAPC\\..\\Other", "C:\\FrontAPC.", "C:\\FrontAPC \\x",
+                       "C:\\\\FrontAPC", "C:\\.\\FrontAPC", "\\\\server\\share\\FrontAPC"}) do
+    install({args = {s = true, path = path}})
+    check(runSetup() == false and unzipped == nil and failed ~= nil, "path refused: " .. path)
+end
+install({args = {s = true, path = "D:\\Program Files\\FrontAPC (x64)"}})
+StartSetup()
+check(ui.text["pathedit"] == "D:\\Program Files\\FrontAPC (x64)" and unzipped ~= nil and failed == nil,
+      "an ordinary long path accepted: " .. tostring(failed))
 
 print("FrontAPCSetup: " .. count .. " cases passed")

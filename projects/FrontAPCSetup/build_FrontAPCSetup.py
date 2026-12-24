@@ -771,12 +771,16 @@ def write_build_manifest(target, version, args, archive_hashes, installer_path, 
         "Qt6Core.dll (modeler)": args.qt_dir / "bin" / "Qt6Core.dll",
         "vc_redist.x64.exe": args.vc_redist,
     }
+    # The whole repository, not only this project: Install.exe and UnInstall.exe compile libsrc\ too.
+    # A release is built from a clean tree, so that setup_commit alone says what went into it.
     commit = subprocess.run(["git", "-C", str(SETUP_ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
-    dirty = subprocess.run(["git", "-C", str(SETUP_ROOT), "status", "--porcelain", "--", "."], capture_output=True, text=True)
+    dirty = subprocess.run(["git", "-C", str(SETUP_ROOT), "status", "--porcelain"], capture_output=True, text=True)
+    modified = [line[3:] for line in dirty.stdout.splitlines() if line.strip()]
     manifest = {
         "version": version,
         "setup_commit": commit.stdout.strip() or None,
-        "setup_tree_modified": bool(dirty.stdout.strip()),
+        "setup_tree_modified": bool(modified) or dirty.returncode != 0,
+        "setup_tree_changes": modified,
         "inputs": {name: describe(path) for name, path in inputs.items()},
         "archives": archive_hashes,
         "installer": {"name": Path(target).name, "sha256": hashlib.sha256(Path(installer_path).read_bytes()).hexdigest()},

@@ -4,19 +4,23 @@
 -- The native host (CUninstallMainFrame) drives the UI, then calls:
 --   OnInitialize()  -- when the window is ready
 --   PreSetup()      -- after the user confirms (at once for /s), on the worker thread
--- The native host stops the installed KeelDeck, the offline modeler, frontsensorctrl and
--- frontsensor_paracmp before
--- PreSetup(), then removes the directory of the running UnInstall.exe (<InstallPath>\Uninstall)
--- after Lua cleanup. It removes the install path if nothing is left in it.
+-- Before PreSetup() the native host checks QueryByKey("RecordError") and that it runs from the
+-- recorded install path (QueryByKey("InstallPath"), "" without a record); after it, it removes the
+-- directory of the running UnInstall.exe (<InstallPath>\Uninstall), and the install path if nothing
+-- is left in it.
 --
--- PreSetup() undoes the rest of projects/FrontAPCSetup/Install/Install.lua: FrontAPC's own KeelHost
--- service, the program directories of the components the install recorded (Host\, Deck\, Modeler\,
--- Tools\, Redist\), the shortcuts it recorded, the registry entries and the PATH entry when it
--- added it. Install.lua only installs into a directory that was empty (or held only Data\) or is
--- the recorded one, so what the record names is FrontAPC's. Every step is checked; the first that
--- fails stops PreSetup with the registry, the uninstall entry and the uninstaller in place, and
--- QueryByKey("UninstallError") tells the native host, which reports it (exit code 1) instead of
--- removing itself: running the uninstaller again retries. The instances' projects and data in Data\ (KeelHost's projects_dir) are never deleted,
+-- PreSetup() undoes projects/FrontAPCSetup/Install/Install.lua, and only for a record that is
+-- complete: the install path, Common.Runtime (every install records it), the install id matching
+-- the marker file Install.lua writes into the install path, and the service name whenever the
+-- online service is recorded. A record short of any of them, or one that cannot be read, deletes
+-- nothing: running setup again repairs it. Then, for the recorded components only: their programs
+-- are stopped (KeelDeck, the modeler, the command-line tools, what runs from Host\), FrontAPC's own
+-- KeelHost service is stopped and removed, their program directories (Host\, Deck\, Modeler\,
+-- Tools\, Redist\) deleted; then the shortcuts it recorded, the PATH entry when it added it, the
+-- registry entries and the marker. Every step is checked; the first that fails stops PreSetup with
+-- the registry, the uninstall entry and the uninstaller in place, and QueryByKey("UninstallError")
+-- tells the native host, which reports it (exit code 1) instead of removing itself: running the
+-- uninstaller again retries. The instances' projects and data in Data\ (KeelHost's projects_dir) are never deleted,
 -- nor are the OPC Core Components and the VC++ runtime, which other software may use. Nothing outside
 -- the install path is touched: a service of the recorded name that runs another installation's
 -- KeelHost stays as it is, and so do other products' installations.
@@ -29,7 +33,10 @@ local PRODUCT_KEY = VENDOR_KEY
 -- The shortcuts Install.lua records under PRODUCT_KEY, by value name.
 local SHORTCUT_VALUES = {"DesktopShortcut", "DesktopModelerShortcut", "StartMenuDeckShortcut",
                          "StartMenuModelerShortcut", "StartMenuUninstallShortcut"}
+local COMPONENTS_KEY = PRODUCT_KEY .. "\\Components"
 local UNINSTALL_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+local INSTALL_MARKER = "FrontAPC.install"  -- written by Install.lua: "FrontAPC <InstallId>"
+local ENV_KEY = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
 
 local _dirInstall = DEFAULT_PATH
 local _dirHost = DEFAULT_PATH .. "\\Host"
@@ -45,6 +52,10 @@ local _strResourceCN = {
     SERVICE_NOT_REMOVED = "无法删除 FrontAPC 服务 %s（状态 %s）。请关闭“服务”管理工具等打开它的程序后重新运行卸载",
     PROCESS_NOT_STOPPED = "无法关闭 %s（错误 %s）。请退出该程序后重新运行卸载",
     DELETE_FAILED = "无法删除 %s，可能有文件正被使用。请关闭相关程序后重新运行卸载",
+    READ_FAILED  = "无法读取 FrontAPC 的安装登记 %s（错误 %s），卸载程序不删除任何东西。请以管理员身份重新运行卸载",
+    INCOMPLETE   = "FrontAPC 的安装登记不完整或与安装目录不符（%s），卸载程序不删除任何东西。请重新运行 FrontAPC 安装程序修复后再卸载",
+    PATH_NOT_REMOVED = "无法从系统 PATH 中删除 %s。请检查权限后重新运行卸载",
+    REGISTRY_NOT_REMOVED = "无法删除注册表 HKLM\\%s。请以管理员身份重新运行卸载",
 }
 
 local _strResourceEN = {
@@ -55,6 +66,10 @@ local _strResourceEN = {
     SERVICE_NOT_REMOVED = "Could not delete the FrontAPC service %s (state %s). Close programs that hold it open, such as the Services console, and run the uninstaller again",
     PROCESS_NOT_STOPPED = "Could not stop %s (error %s). Close the program and run the uninstaller again",
     DELETE_FAILED = "Could not delete %s; files may be in use. Close the programs and run the uninstaller again",
+    READ_FAILED  = "Could not read the FrontAPC installation record %s (error %s); the uninstaller deletes nothing. Run it again as an administrator",
+    INCOMPLETE   = "The FrontAPC installation record is incomplete or does not match the install path (%s); the uninstaller deletes nothing. Run FrontAPC setup again to repair it, then uninstall",
+    PATH_NOT_REMOVED = "Could not remove %s from the system PATH. Check the permissions and run the uninstaller again",
+    REGISTRY_NOT_REMOVED = "Could not delete HKLM\\%s. Run the uninstaller again as an administrator",
 }
 
 local _strResource = _strResourceCN
@@ -92,6 +107,15 @@ local function regGet(path, name)
     return installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, path, name)
 end
 
+-- The value (non-empty, as a string); nil and false when it is not there; nil and the Win32 error
+-- when it cannot be read (it may be there).
+local function regQuery(path, name)
+    local value, code = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, path, name)
+    if value ~= nil then return NonEmpty(value), nil end
+    if code == 2 then return nil, false end
+    return nil, code or "?"
+end
+
 -- True when path is gone afterwards.
 local function deleteIfExists(path)
     if path ~= nil and path ~= "" and installx.FilePathExists(path) then
@@ -102,32 +126,31 @@ local function deleteIfExists(path)
     return true
 end
 
--- Remove the given entries from the system PATH (reverse of Install's SysPathAdd). RegSetValue
--- keeps PATH a REG_EXPAND_SZ.
-local function removePathEntries(...)
-    local envKey = "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"
-    local pathValue = regGet(envKey, "Path")
-    if pathValue == nil or pathValue == "" then
-        return
+local function pathHasEntry(dir)
+    for entry in tostring(regGet(ENV_KEY, "Path") or ""):gmatch("([^;]+)") do
+        if SamePath(entry, dir) then return true end
     end
+    return false
+end
 
-    local removals = {}
-    for _, path in ipairs({ ... }) do
-        removals[NormalizePath(path):lower()] = true
-    end
-
+-- Removes dir from the system PATH (reverse of Install's SysPathAdd); true when it is gone
+-- afterwards. RegSetValue keeps PATH a REG_EXPAND_SZ.
+local function removePathEntry(dir)
+    local pathValue = regGet(ENV_KEY, "Path")
+    if type(pathValue) ~= "string" then return not pathHasEntry(dir) end
     local kept, removed = {}, false
-    for entry in tostring(pathValue):gmatch("([^;]+)") do
-        if removals[NormalizePath(entry):lower()] then
+    for entry in pathValue:gmatch("([^;]+)") do
+        if SamePath(entry, dir) then
             removed = true
-        elseif entry ~= "" then
+        else
             table.insert(kept, entry)
         end
     end
-
     if removed then
-        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, envKey, "Path", table.concat(kept, ";"))
+        installx.LogPrint("Remove " .. dir .. " from PATH")
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, ENV_KEY, "Path", table.concat(kept, ";"))
     end
+    return not pathHasEntry(dir)
 end
 
 local function serviceKey(name)
@@ -172,28 +195,92 @@ local function hostCommand(args, waitSec)
     installx.ProcessExecute("\"" .. exe .. "\" " .. args, true, waitSec)
 end
 
-function OnInitialize()
-    resetInstallPath(regGet(PRODUCT_KEY, "InstallPath"))
-    _serviceName = NonEmpty(regGet(PRODUCT_KEY, "ServiceName")) or DEFAULT_SERVICE
-
-    local acp = installx.SysACP()
-    if acp == 936 then
-        _strResource = _strResourceCN
-    else
-        _strResource = _strResourceEN
-    end
-
-    installx.LogPrint("UnInstall OnInitialize, install path: " .. _dirInstall .. ", service: " .. _serviceName)
-end
-
 -- Program directories by the component that puts them there. Uninstall\ is the native host's.
 local COMPONENT_DIRS = {
     {"FrontAPC.Server", "Host"}, {"FrontAPC.Python", "Host"}, {"FrontAPC.KeelDeck", "Deck"},
     {"FrontAPC.Modeler", "Modeler"}, {"FrontAPC.Tools", "Tools"},
     {"Common.Runtime", "Redist"}, {"Common.OpcCore", "Redist"},
 }
--- What may run from Host\ once the service has stopped.
+-- The programs of a component that may run from the install path; Host\'s once the service has
+-- stopped.
+local CLIENT_PROGRAMS = {
+    {"FrontAPC.KeelDeck", "Deck\\KeelDeck.exe"}, {"FrontAPC.Modeler", "Modeler\\FrontSensor.exe"},
+    {"FrontAPC.Tools", "Tools\\frontsensorctrl.exe"}, {"FrontAPC.Tools", "Tools\\frontsensor_paracmp.exe"},
+}
 local HOST_PROGRAMS = {"KeelHost.exe", "HostVM.exe", "modules\\FrontSensor\\frontsensor_scripthost.exe"}
+
+local _recordPath = nil   -- the recorded install path, nil without a record
+local _recordError = nil  -- why the record cannot be used, nil when it is complete
+local _components = {}    -- recorded component keys -> true
+
+-- Reads the record and checks that it is complete and describes the install path: the install
+-- path, Common.Runtime, the install id matching the marker in the install path, and the service
+-- name when the online service (or its Python runtime) is recorded. Sets _recordError otherwise.
+local function readRecord()
+    _recordPath, _recordError, _components = nil, nil, {}
+    local path, code = regQuery(PRODUCT_KEY, "InstallPath")
+    if code then
+        _recordError = string.format(_strResource.READ_FAILED, "InstallPath", tostring(code))
+        return
+    end
+    if path == nil then
+        _recordError = _strResource.NO_RECORD
+        return
+    end
+    _recordPath = path
+    resetInstallPath(path)
+
+    for _, entry in ipairs(COMPONENT_DIRS) do
+        local value, err = regQuery(COMPONENTS_KEY, entry[1])
+        if err then
+            _recordError = string.format(_strResource.READ_FAILED, "Components\\" .. entry[1], tostring(err))
+            return
+        end
+        _components[entry[1]] = value ~= nil
+    end
+    if not _components["Common.Runtime"] then
+        _recordError = string.format(_strResource.INCOMPLETE, "Components\\Common.Runtime")
+        return
+    end
+
+    local id, idError = regQuery(PRODUCT_KEY, "InstallId")
+    if idError then
+        _recordError = string.format(_strResource.READ_FAILED, "InstallId", tostring(idError))
+        return
+    end
+    local marker = Join(_dirInstall, INSTALL_MARKER)
+    if id == nil or installx.FileReadText(marker) ~= PRODUCT .. " " .. id .. "\n" then
+        _recordError = string.format(_strResource.INCOMPLETE, id == nil and "InstallId" or marker)
+        return
+    end
+
+    local name, nameError = regQuery(PRODUCT_KEY, "ServiceName")
+    if nameError then
+        _recordError = string.format(_strResource.READ_FAILED, "ServiceName", tostring(nameError))
+        return
+    end
+    if name == nil and (_components["FrontAPC.Server"] or _components["FrontAPC.Python"]) then
+        -- A service installed under another name (/service=) would be left behind with its files gone.
+        _recordError = string.format(_strResource.INCOMPLETE, "ServiceName")
+        return
+    end
+    _serviceName = name or DEFAULT_SERVICE
+    if ServiceIsOurs() and not _components["FrontAPC.Server"] then
+        _recordError = string.format(_strResource.INCOMPLETE, "Components\\FrontAPC.Server")
+    end
+end
+
+function OnInitialize()
+    local acp = installx.SysACP()
+    if acp == 936 then
+        _strResource = _strResourceCN
+    else
+        _strResource = _strResourceEN
+    end
+    readRecord()
+    installx.LogPrint("UnInstall OnInitialize, install path: " .. tostring(_recordPath) .. ", service: "
+                      .. _serviceName .. (_recordError and (", " .. _recordError) or ""))
+end
 
 local _failure = nil  -- the message of the step that failed, for the native host
 
@@ -202,19 +289,32 @@ local function fail(message)
     installx.LogPrint("UnInstall failed: " .. message)
 end
 
-local function recordedComponent(key)
-    return NonEmpty(regGet(PRODUCT_KEY .. "\\Components", key)) ~= nil
+local function stopProgram(path)
+    local stopped, code = installx.ProcessStopAtPath(path)
+    if not stopped then
+        return false, string.format(_strResource.PROCESS_NOT_STOPPED, path, tostring(code))
+    end
+    return true
 end
 
 function PreSetup()
     installx.LogPrint("UnInstall PreSetup begin")
     _failure = nil
-    if NonEmpty(regGet(PRODUCT_KEY, "InstallPath")) == nil then
-        return fail(_strResource.NO_RECORD)
+    readRecord()
+    if _recordError then
+        return fail(_recordError)
     end
 
-    -- 1. FrontAPC's KeelHost service: stopped, then removed, each confirmed by the service control
-    --    manager. A service of the recorded name that runs another installation stays.
+    -- 1. The client programs of the recorded components.
+    for _, entry in ipairs(CLIENT_PROGRAMS) do
+        if _components[entry[1]] then
+            local stopped, problem = stopProgram(Join(_dirInstall, entry[2]))
+            if not stopped then return fail(problem) end
+        end
+    end
+
+    -- 2. FrontAPC's KeelHost service: stopped, each confirmed by the service control manager. A
+    --    service of the recorded name that runs another installation stays.
     if ServiceIsOurs() then
         local state = installx.ServiceState(_serviceName)
         if state ~= nil and state ~= "stopped" then
@@ -226,24 +326,20 @@ function PreSetup()
         end
     end
 
-    -- 2. Whatever still runs from Host\ (a worker or script host left behind).
+    -- 3. Whatever still runs from Host\ (a worker or script host left behind), then the service.
     local dirs, seen = {}, {}
     for _, entry in ipairs(COMPONENT_DIRS) do
-        if recordedComponent(entry[1]) and not seen[entry[2]] then
+        if _components[entry[1]] and not seen[entry[2]] then
             seen[entry[2]] = true
             table.insert(dirs, Join(_dirInstall, entry[2]))
         end
     end
     if seen["Host"] then
         for _, relative in ipairs(HOST_PROGRAMS) do
-            local path = Join(_dirHost, relative)
-            local stopped, code = installx.ProcessStopAtPath(path)
-            if not stopped then
-                return fail(string.format(_strResource.PROCESS_NOT_STOPPED, path, tostring(code)))
-            end
+            local stopped, problem = stopProgram(Join(_dirHost, relative))
+            if not stopped then return fail(problem) end
         end
     end
-
     if ServiceIsOurs() then
         hostCommand("service remove " .. _serviceName, 60)
         local removed, now = waitService(_serviceName, 10, function(s) return s == nil end)
@@ -252,14 +348,14 @@ function PreSetup()
         end
     end
 
-    -- 3. The program directories of the recorded components. Data\ stays.
+    -- 4. The program directories of the recorded components. Data\ stays.
     for _, dir in ipairs(dirs) do
         if not deleteIfExists(dir) then
             return fail(string.format(_strResource.DELETE_FAILED, dir))
         end
     end
 
-    -- 4. The shortcuts this setup recorded (a file of the same name it did not create stays), the
+    -- 5. The shortcuts this setup recorded (a file of the same name it did not create stays), the
     --    Start menu folder once it is empty. A shortcut is only deleted when the recorded path still
     --    is the standard one, under the public desktop or Start menu.
     local desktop = NonEmpty(installx.FilePathGetSpecialLocation(CSIDL.COMMON_DESKTOPDIRECTORY))
@@ -287,12 +383,33 @@ function PreSetup()
         end
     end
 
-    -- 5. PATH, only when this setup added the entry; then the registration.
-    if regGet(PRODUCT_KEY, "ToolsPathAdded") == "1" then
-        removePathEntries(Join(_dirInstall, "Tools"))
+    -- 6. PATH, only when this setup added the entry.
+    local tools = Join(_dirInstall, "Tools")
+    if regGet(PRODUCT_KEY, "ToolsPathAdded") == "1" and not removePathEntry(tools) then
+        return fail(string.format(_strResource.PATH_NOT_REMOVED, tools))
     end
-    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, "Software", "FrontAPC")
-    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE, UNINSTALL_KEY, PRODUCT)
+
+    -- 7. The registration: the uninstall entry first, FrontAPC's key last, so that a failure leaves
+    --    the record that lets the uninstaller run again. Each is confirmed gone.
+    local hklm = HRootKey.HKEY_LOCAL_MACHINE
+    local entryKey = UNINSTALL_KEY .. "\\" .. PRODUCT
+    installx.RegDeleteKey(hklm, UNINSTALL_KEY, PRODUCT)
+    local _, entryLeft = regQuery(entryKey, "UninstallString")
+    if entryLeft ~= false then
+        return fail(string.format(_strResource.REGISTRY_NOT_REMOVED, entryKey))
+    end
+    installx.RegDeleteKey(hklm, "Software", PRODUCT)
+    local _, productLeft = regQuery(PRODUCT_KEY, "InstallPath")
+    local _, componentsLeft = regQuery(COMPONENTS_KEY, "Common.Runtime")
+    if productLeft ~= false or componentsLeft ~= false then
+        return fail(string.format(_strResource.REGISTRY_NOT_REMOVED, PRODUCT_KEY))
+    end
+
+    -- 8. The install marker, last: once the record is gone it proves nothing, and a marker left
+    --    behind does not keep setup from installing here again.
+    if not deleteIfExists(Join(_dirInstall, INSTALL_MARKER)) then
+        installx.LogPrint("Could not delete " .. Join(_dirInstall, INSTALL_MARKER))
+    end
 
     installx.LogPrint("UnInstall PreSetup done, exe home left for native cleanup: " .. _dirExeHome)
 end
@@ -305,10 +422,12 @@ end
 
 function QueryByKey(keyName)
     if keyName == "InstallPath" then
-        return _dirInstall
+        return _recordPath and _dirInstall or ""  -- the native host reads a string: never nil
     elseif keyName == "AppHome" then
         return _dirExeHome
+    elseif keyName == "RecordError" then
+        return _recordError or ""
     elseif keyName == "UninstallError" then
-        return _failure or ""  -- the native host reads a string: never nil
+        return _failure or ""
     end
 end
