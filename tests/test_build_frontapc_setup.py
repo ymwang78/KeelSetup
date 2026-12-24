@@ -119,6 +119,70 @@ class SecretInputTest(unittest.TestCase):
         notice.write_text("notice")
         builder.check_no_secret_inputs([builder.Component("KeelDeck.7z", 162, {"Deck/license/README.md": notice})], self.key)
 
+    def test_unreadable_key_fails_without_naming_it(self):
+        # Review round 2 (P2): reading the key (os.stat, read_bytes) fails with a fixed message, the
+        # OSError (which names the file) not chained.
+        missing = Path("Z:/nonexistent/FAKE_REVIEW_INPUT.der")
+        notice = self.root / "README.md"
+        notice.write_text("notice")
+        components = [builder.Component("KeelDeck.7z", 162, {"Deck/license/README.md": notice})]
+        calls = (lambda: builder.check_no_secret_inputs(components, missing),
+                 lambda: builder.check_secret_file_inputs(missing, {"--qwt-dll": notice}))
+        for call in calls:
+            with self.assertRaises(SystemExit) as raised:
+                call()
+            message = str(raised.exception.code)
+            self.assertIn("cannot be read", message)
+            self.assertNotIn("FAKE_REVIEW_INPUT", message)
+            self.assertIsNone(raised.exception.__cause__)
+            self.assertTrue(raised.exception.__suppress_context__)
+        with mock.patch.object(builder.Path, "read_bytes", side_effect=PermissionError(13, "denied", str(self.key))):
+            with self.assertRaises(SystemExit) as raised:
+                builder.check_no_secret_inputs(components, self.key)
+            self.assertNotIn(self.key.name, str(raised.exception.code))
+            self.assertTrue(raised.exception.__suppress_context__)
+
+    def test_file_inputs_are_checked_before_copying(self):
+        # Review round 2 (P3): --qwt-dll and the other single files: not the key, not key-like.
+        qwt = self.root / "libQWT.dll"
+        qwt.write_bytes(self.key.read_bytes())
+        with self.assertRaises(SystemExit) as raised:
+            builder.check_secret_file_inputs(self.key, {"--qwt-dll": qwt, "--modeler-ts": None})
+        self.assertIn("--qwt-dll", str(raised.exception.code))
+        self.assertNotIn(str(self.key), str(raised.exception.code))
+        signer = self.root / "signer.pem"
+        signer.write_text("x")
+        with self.assertRaises(SystemExit):
+            builder.check_secret_file_inputs(None, {"--host-config": signer})
+        qwt.write_bytes(b"MZ not the key")
+        builder.check_secret_file_inputs(self.key, {"--qwt-dll": qwt})
+
+    def test_excluded_dirs_cover_single_file_inputs_and_vcpkg_from_the_environment(self):
+        args = types.SimpleNamespace(
+            workspace=self.root / "ws", output_dir=self.root / "out", guard_verify_dir=None,
+            host_dir=self.root / "host", module_dir=self.root / "mod", keelbase_module_dir=self.root / "kb",
+            fs_bin=self.root / "fs", deck_dir=self.root / "deck", opc_dir=self.root / "opc",
+            qt_dir=self.root / "qt", python_dir=self.root / "py", modeler_exe=self.root / "m" / "FrontSensor.exe",
+            vc_redist=self.root / "vc" / "vc_redist.x64.exe", qwt_dll=self.root / "qwt" / "libQWT.dll",
+            modeler_ts=self.root / "ts" / "FrontSensor_zh_CN.ts", host_config=self.root / "hc" / "keelhost.xml",
+            guard_lock_build=None, guard_host_lib_dir=None, guard_vcpkg_root=self.root / "vcpkg")
+        places = builder.secret_key_excluded_dirs(args)
+        for directory in ("qwt", "ts", "hc", "vcpkg"):
+            self.assertIn(self.root / directory, places.values(), directory)
+        key = self.root / "qwt" / "root.key"
+        with self.assertRaises(SystemExit):
+            builder.check_secret_input_location(key, places)
+
+    def test_vcpkg_root_from_the_environment_is_resolved(self):
+        given = self.root / "given"
+        with mock.patch.dict(os.environ, {"VCPKG_ROOT": str(self.root / "env")}):
+            self.assertEqual(builder.default_vcpkg_root(None), self.root / "env")
+            self.assertEqual(builder.default_vcpkg_root(given), given)
+        with mock.patch.dict(os.environ, {"VcpkgRoot": str(self.root / "msbuild")}, clear=True):
+            self.assertEqual(builder.default_vcpkg_root(None), self.root / "msbuild")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(builder.default_vcpkg_root(None))
+
     def test_deck_license_keeps_to_notices(self):
         allowed = builder.deck_license_file_allowed
         self.assertTrue(allowed(Path("license/README.md")))

@@ -64,7 +64,8 @@ local hostSeedAttributes
 local fsArchive      -- fs01's archive_uri as frontsensorctrl reports it; nil: the instance does not answer
 local fsSetFails     -- frontsensorctrl project str archive-uri exits 1
 local fsTruncate     -- "list": project download output cut off in the sensor list; "head": before archiveUri
-local copyFails      -- destination (lowercased) -> true: FilePathCopy fails there (after a partial write)
+local copyFails      -- destination (lowercased) -> true: FilePathCopy, or FileWriteText of <destination>.new, fails there
+local readFails      -- path (lowercased) -> true: FileReadText cannot read it (access denied)
 local VMTYPES = {fs01 = "FrontSensor", kbase01 = "KeelBase"}  -- vmtype of a subvm listed by name only
 local startedState   -- the state a service is in after "service start": a string, or one per second
 local sleptMs, startedAtMs = 0, 0
@@ -296,15 +297,26 @@ installx = {
         if serviceList == "exit" then return 1, output, false, 0, false end
         return 0, output, false, 0, false
     end,
+    -- A file without text of its own (a template, say) reads as "file:<its lowercased path>", which
+    -- FileWriteText turns back into that file's subvms.
     FileReadText = function(path)
-        if not files[lower(path)] or contents[lower(path)] == nil then return nil, 2 end
+        if not files[lower(path)] then return nil, 2 end
+        if readFails[lower(path)] then return nil, 5 end
+        if contents[lower(path)] == nil then
+            table.insert(commands, "read " .. path)
+            return "file:" .. lower(path)
+        end
         return contents[lower(path)]
     end,
     FileWriteText = function(path, text)
         table.insert(commands, "write " .. path)
         if markerWriteFails then return false, 5 end
+        local final = lower(path):gsub("%.new$", "")
+        if copyFails[final] then return false, 5 end
         addFile(path)
         contents[lower(path)] = text
+        local origin = text:match("^file:(.*)$")
+        subvms[lower(path)] = origin and subvms[origin] or nil
         return true, 0
     end,
     RegDeleteValue = function(root, path, name)
@@ -433,6 +445,7 @@ installx = {
     end,
     FilePathMove = function(source, destination)
         if not exists(source) then return false, 2 end
+        if exists(destination) then return false, 183 end
         table.insert(commands, "move " .. source .. " -> " .. destination)
         local srcKey = lower(source)
         local moved = {}
@@ -446,6 +459,8 @@ installx = {
         for k, newPath in pairs(moved) do
             files[k] = nil
             addFile(newPath)
+            contents[lower(newPath)], contents[k] = contents[k], nil
+            subvms[lower(newPath)], subvms[k] = subvms[k], nil
         end
         return true, 0
     end,
@@ -539,8 +554,9 @@ local function reset(options)
     if options.fsArchive == false then fsArchive = nil end
     fsSetFails = options.fsSetFails == true
     fsTruncate = options.fsTruncate
-    copyFails = {}
+    copyFails, readFails = {}, {}
     for _, path in ipairs(options.copyFails or {}) do copyFails[lower(path)] = true end
+    for _, path in ipairs(options.readFails or {}) do readFails[lower(path)] = true end
     unzipped, failed, errors, serviceStates, subvms, missing = nil, nil, {}, {}, {}, {}
     failServiceConfig = options.failServiceConfig == true
     unsafePaths, startedState = {}, options.startedState or "running"
@@ -727,13 +743,21 @@ local FS_CTL_CAPTURE = "capture \"" .. INSTALL .. "\\Tools\\frontsensorctrl.exe\
 local SET_ARCHIVE = "project str archive-uri \"" .. KB_URI .. "\" --host 127.0.0.1:7840"
 local PENDING = "KeelBaseArchivePending"
 local function pending() return getReg(PRODUCT_KEY, PENDING) end
+-- Whether the file at path declares the subvm name (as the stubs record it).
+local function DeclaresSubvmOf(path, name)
+    for _, subvm in ipairs(subvms[lower(path)] or {}) do
+        if subvm == name or (type(subvm) == "table" and subvm[1] == name) then return true end
+    end
+    return false
+end
 
 install({args = {s = true}})
 check(runSetup() == true, "first install with KeelBase: " .. table.concat(errors, ";"))
 check(exists(KB_FRAGMENT) and exists(KB_CONFIG), "kbase01 fragment and its database port config created")
 check(commandAt("secure " .. INSTALL .. "\\Data\\kbase01 users=false") ~= nil, "kbase01's home private: Users have no access")
-check(commandAt("copy " .. HOST .. "\\kbase_server.json.template -> " .. KB_CONFIG) ~= nil, "ports from FrontAPC's template")
-local markAt, fragmentAt = commandAt("reg Software\\FrontAPC|" .. PENDING .. "=1"), commandAt("copy " .. HOST .. "\\keelhost.d\\030-kbase.xml.template")
+check(commandAt("read " .. HOST .. "\\kbase_server.json.template") ~= nil
+      and commandAt("move " .. KB_CONFIG .. ".new -> " .. KB_CONFIG) ~= nil, "ports from FrontAPC's template, published whole")
+local markAt, fragmentAt = commandAt("reg Software\\FrontAPC|" .. PENDING .. "=1"), commandAt("read " .. HOST .. "\\keelhost.d\\030-kbase.xml.template")
 check(markAt and fragmentAt and markAt < fragmentAt, "the migration is recorded before kbase01's fragment is created")
 local setAt, startedAt = commandAt(SET_ARCHIVE), commandAt("service start FrontAPC")
 check(setAt and startedAt and startedAt < setAt and fsArchive == KB_URI,
@@ -764,7 +788,7 @@ end
 upgradeFromV1()
 check(runSetup() == true and exists(KB_FRAGMENT) and exists(KB_CONFIG) and fsArchive == KB_URI and pending() == "0",
       "upgrade from v1: kbase01 added and fs01 archives to it: " .. table.concat(errors, ";"))
-check(commandAt("copy " .. HOST .. "\\keelhost.d\\020-frontsensor.xml.template") == nil, "the site's fs01 fragment kept")
+check(commandAt("read " .. HOST .. "\\keelhost.d\\020-frontsensor.xml.template") == nil, "the site's fs01 fragment kept")
 -- An archive the site set up stays as it is.
 upgradeFromV1({fsArchive = "tsdb://hist@10.0.0.5/plant"})
 check(runSetup() == true and fsArchive == "tsdb://hist@10.0.0.5/plant" and commandAt("project str") == nil
@@ -773,7 +797,7 @@ check(runSetup() == true and fsArchive == "tsdb://hist@10.0.0.5/plant" and comma
 upgradeMigrated()
 addFile(KB_CONFIG)
 check(runSetup() == true and commandAt(FS_CTL_CAPTURE) == nil and commandAt("kbase_server.json.template") == nil
-      and commandAt("copy " .. HOST .. "\\keelhost.d\\030-kbase.xml.template") == nil,
+      and commandAt("read " .. HOST .. "\\keelhost.d\\030-kbase.xml.template") == nil,
       "later upgrade: kbase01's fragment and config kept, fs01 not queried")
 -- Not even when the site cleared fs01's archive_uri or removed kbase01's config.
 upgradeMigrated()
@@ -847,7 +871,7 @@ check(runSetup() == false and exists(KB_FRAGMENT) and not exists(KB_CONFIG) and 
       and commandAt("service start") == nil, "port config failing: setup fails with the migration open")
 copyFails = {}
 check(runSetup() == true and exists(KB_CONFIG) and fsArchive == KB_URI and pending() == "0"
-      and commandAt("copy " .. HOST .. "\\keelhost.d\\030-kbase.xml.template") == nil,
+      and commandAt("read " .. HOST .. "\\keelhost.d\\030-kbase.xml.template") == nil,
       "running setup again: the existing fragment kept, ports written, fs01 pointed at kbase01")
 -- The open migration's fragment no longer declares a KeelBase kbase01 (edited meanwhile): closed.
 upgradeFromV1()
@@ -895,6 +919,66 @@ check(JsonTopLevelString('error: connect failed', "archiveUri") == nil, "not JSO
 install({args = {s = true, components = "FrontAPC.Server,FrontAPC.Python"}})
 check(runSetup() == true and commandAt(FS_CTL_CAPTURE) == nil and pending() == "1",
       "no Tools: fs01 left as it is, migration kept open")
+-- Review round 2 (P1): repairing a lost fragment is not migrating again. Done, and 030 deleted: the
+-- fragment (and missing ports) come back, fs01's cleared archive stays cleared.
+local function forget(path)
+    files[lower(path)], subvms[lower(path)], contents[lower(path)] = nil, nil, nil
+end
+upgradeMigrated()
+forget(KB_FRAGMENT)
+check(runSetup() == true and exists(KB_FRAGMENT) and DeclaresSubvmOf(KB_FRAGMENT, "kbase01")
+      and exists(KB_CONFIG) and fsArchive == "" and commandAt(FS_CTL_CAPTURE) == nil and pending() == "0"
+      and commandAt("reg Software\\FrontAPC|" .. PENDING .. "=1") == nil,
+      "migration done, 030 lost: fragment and ports restored, fs01 not touched: " .. table.concat(errors, ";"))
+-- ... the same with the site's kbase_server.json still there: kept.
+upgradeMigrated()
+forget(KB_FRAGMENT)
+addFile(KB_CONFIG)
+check(runSetup() == true and exists(KB_FRAGMENT) and commandAt("kbase_server.json.template") == nil
+      and commandAt(FS_CTL_CAPTURE) == nil and pending() == "0", "030 lost, kbase01's config kept")
+-- Host\ lost as a whole, the record and Data\ kept: a repair, fs01 not touched.
+upgradeMigrated()
+addFile(KB_CONFIG)
+for path in pairs(files) do
+    if path:sub(1, #HOST + 1) == lower(HOST) .. "\\" then forget(path) end
+end
+check(runSetup() == true and exists(KB_FRAGMENT) and exists(HOST .. "\\keelhost.d\\020-frontsensor.xml")
+      and exists(KB_CONFIG) and commandAt("kbase_server.json.template") == nil
+      and fsArchive == "" and commandAt(FS_CTL_CAPTURE) == nil and pending() == "0",
+      "Host\\ lost, record and Data\\ kept: instances restored, fs01 not touched: " .. table.concat(errors, ";"))
+-- Review round 2 (P2): a migration state that cannot be read, or is not 0/1, stops setup before
+-- the service starts; nothing is seeded or redirected on a guess.
+for _, case in ipairs({{"denied", nil}, {"garbage", "2"}, {"dword", 1}}) do
+    upgradeFromV1(case[1] == "denied" and {regReadDenied = {PRODUCT_KEY .. "|" .. PENDING}} or nil)
+    addFile(KB_FRAGMENT)
+    subvms[lower(KB_FRAGMENT)] = {"kbase01"}
+    setReg(PRODUCT_KEY, PENDING, case[2] or "1")
+    check(runSetup() == false and errors[#errors]:find(PENDING, 1, true) and commandAt("service start") == nil
+          and not exists(KB_CONFIG) and commandAt(FS_CTL_CAPTURE) == nil,
+          "migration state " .. case[1] .. ": setup stops before the service: " .. tostring(errors[#errors]))
+end
+-- Review round 2 (P2): an interrupted run leaves only <file>.new, never a half-written fragment or
+-- port config; the next run overwrites it and publishes the file.
+upgradeFromV1()
+setReg(PRODUCT_KEY, PENDING, "1")
+addFile(KB_FRAGMENT .. ".new")
+contents[lower(KB_FRAGMENT .. ".new")] = "<hostvm_fragment><subvm_info vmty"
+addFile(KB_CONFIG .. ".new")
+contents[lower(KB_CONFIG .. ".new")] = '{"rest_port": 78'
+check(runSetup() == true and DeclaresSubvmOf(KB_FRAGMENT, "kbase01") and exists(KB_CONFIG)
+      and contents[lower(KB_CONFIG)] == "file:" .. lower(HOST .. "\\kbase_server.json.template")
+      and not exists(KB_FRAGMENT .. ".new") and not exists(KB_CONFIG .. ".new")
+      and fsArchive == KB_URI and pending() == "0", "leftover .new files replaced, migration finished: " .. table.concat(errors, ";"))
+-- Writing the staged copy fails: no fragment at all, the migration open, the next run creates it.
+upgradeFromV1({copyFails = {KB_FRAGMENT}})
+check(runSetup() == false and not exists(KB_FRAGMENT) and pending() == "1" and commandAt("service start") == nil,
+      "staged fragment not written: nothing published, setup fails")
+copyFails = {}
+check(runSetup() == true and exists(KB_FRAGMENT) and fsArchive == KB_URI and pending() == "0", "running setup again creates it")
+-- The template cannot be read: reported, nothing published.
+upgradeFromV1({readFails = {HOST .. "\\kbase_server.json.template"}})
+check(runSetup() == false and exists(KB_FRAGMENT) and not exists(KB_CONFIG) and pending() == "1",
+      "port template unreadable: setup fails with the migration open")
 -- The protected KeelBase worker left running from Host\ is stopped, or fails setup.
 install({args = {s = true}, installed = V1, recorded = V1, serviceName = "FrontAPC",
          stopErrors = {[HOST .. "\\modules\\KeelBase\\guarded\\release\\keelbaseguard.exe"] = 5}})

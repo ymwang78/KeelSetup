@@ -226,20 +226,27 @@ KeelBase 装进 FrontAPC 自己的 KeelHost（服务 `FrontAPC`），不另开�
   - `keelhost.xml` 的 `projects_dir` 不是默认的 `../Data`：不添加 kbase01（实例目录不在 `Data\` 下，安装程序管不了它的
     端口，加上去会用 KeelBase 内置的 8080/9090），只记日志；现场要用就照 `030-kbase.xml.template` 自己加。
 - **迁移记录**：带进 kbase01 这件事在 `HKLM\Software\FrontAPC` 的 `KeelBaseArchivePending` 里记着，按顺序做、每一步都能重跑：
-  1. 要生成片段时，先写 `1` 并读回（写不进去就失败，片段还没生成）；
+  1. 要生成片段、且从没迁移过（没有这个值）时，先写 `1` 并读回（写不进去就失败，片段还没生成）；
   2. 生成片段；
-  3. 端口种子：`Data\kbase01\` 里还没有 `kbase_server.json`（或旧的 `config.json`）时，把
-     `Host\kbase_server.json.template` 复制过去：REST 7842、数据 7843，OPC 全关；已有的配置不动；
+  3. 端口种子：`Data\kbase01\` 里还没有 `kbase_server.json`（或旧的 `config.json`）时，用
+     `Host\kbase_server.json.template` 生成：REST 7842、数据 7843，OPC 全关；已有的配置不动；
   4. 服务起来后，fs01 的归档地址还是空的，就用 `Tools\frontsensorctrl.exe` 设成 `kbase://127.0.0.1:<控制端口>/kbase01`
      （端口取 `keelhost.xml` 的 `vmport`，默认 7840，要写全，不写端口 `kbase://` 会连 22500），再读回核对；现场已经设了
      就不改；
   5. 写 `0` 并读回，表示做完了。
 
+  片段和端口配置都是整份发布的：先写同目录的 `<文件>.new` 并刷盘，再改名成正式文件（目标已存在就不覆盖），所以中断
+  后只会留下 `.new`（KeelHost 只读 `keelhost.d\*.xml`，KeelBase 只读 `kbase_server.json`），不会有写了一半的正式文件，
+  重跑时 `.new` 被覆盖。
   中间任何一步失败（含断电）都停在 `1`：安装报失败，重跑安装包时片段已在就保留，接着补端口种子和归档地址；没装 Tools
   时只记日志、停在 `1`，等装了 Tools 的那次再做。到了 `0` 以后的升级和修复都不再碰端口配置和 fs01 的归档地址，现场把
   归档地址清空也不会被改回来；`0` 写不进去时安装报失败，重跑时归档地址已经是 kbase01 的，只补写 `0`。
   没有这个记录（现场自己的 030 片段）也一样不碰。还在 `1` 而 030 片段已经不再声明 KeelBase 类型的 kbase01（现场改过）时，
   这次迁移作废，记 `0`，什么都不写。
+  “补片段”和“迁移”分开判断：已经是 `0` 而 030 片段没了（被删掉，或整个 `Host\` 丢了、登记和 `Data\` 还在）时，修复只
+  照模板补回片段，`Data\kbase01\` 里没有端口配置时补上（这是安装程序自己的实例，不补就会用 8080/9090），记录保持 `0`，
+  不碰 fs01 的归档地址。现场不要 kbase01，就留一个不声明它的 `030-kbase.xml`（已有的片段一律保留）。
+  记录读不出来（如没有权限）或者不是 REG_SZ 的 `0` / `1`，安装在启动服务前报错，不按“没有记录”去猜。
 - **读归档地址**：`frontsensorctrl fs01 project download --json` 先输出工程自己的字段（`archiveUri` 在其中），后面才是各软测量；
   安装程序最多收 64 KiB 输出，大工程的输出会在软测量列表里被截断，所以只解析 `"sensors"` 之前的部分，截断不影响；
   截在 `archiveUri` 之前（不会发生在正常输出上）才按读失败处理，重试后报错。FrontSensor 从
@@ -340,11 +347,14 @@ python build_FrontAPCSetup.py --version 1.26.12.25 --module-dir <...> --fs-bin <
 
 根密钥的保护（评审 Round 1）：
 - 位置：根密钥在本仓库、工作区、暂存目录、输出目录、`--guard-verify-dir`，或任何输入目录（`--host-dir`、`--deck-dir`、
-  `--guard-lock-build` 等）里面时，在清理或复制任何东西之前就拒绝出包；
+  `--guard-lock-build`、`--guard-vcpkg-root`（没给时取 `VCPKG_ROOT` / `VcpkgRoot`），以及 `--modeler-exe`、`--qwt-dll`、
+  `--modeler-ts`、`--vc-redist`、`--host-config` 所在的目录等）里面时，在清理或复制任何东西之前就拒绝出包；
+- 单个文件的输入（`--modeler-exe`、`--qwt-dll`、`--modeler-ts`、`--vc-redist`、`--host-config`）在复制之前就核对：
+  不能是根密钥（同一文件或内容相同），也不能带下面的敏感后缀；
 - 收集的文件：任何一个与根密钥是同一个文件（硬链接）或内容相同（换了名字的副本）就拒绝；后缀是
   `.key .der .pem .pfx .p12 .dek .dongle .lic .kbas .crt .cer` 的文件一律不打包；`Deck\license\` 只收第三方声明
   （`.txt .md .html .json`，以及 `sources\` 下 Qwt 源码包的 `.zip` 和 `.sha256`），有别的文件就拒绝；
-- 日志：报错不写根密钥的路径；Guard 打包各步（MSBuild、`pack-online.cjs`）的输出先收下来，把根密钥路径（各种写法）和
+- 日志：报错不写根密钥的路径（读根密钥本身出错时也只报一句固定的“读不了”，不带原始异常）；Guard 打包各步（MSBuild、`pack-online.cjs`）的输出先收下来，把根密钥路径（各种写法）和
   P-256 公钥换成占位符再打印；某一步失败只报是哪一步、退出码多少，不打印命令行。
 
 `--guard-verify-dir` 只在里面新建本次专用的 `frontapc-check-*` 子目录跑模块检查，跑完只删它，目录里原有的东西
@@ -355,8 +365,9 @@ python build_FrontAPCSetup.py --version 1.26.12.25 --module-dir <...> --fs-bin <
 KeelDeck 及其插件、`kbase_client.dll`、加密前的 KeelBase 引擎）本脚本没法重链，照 #38 的做法列在清单的
 `binaries_with_build_paths` 里（引擎在加密前读出），要去掉得在各自仓库的链接选项里改。本地测试可以改用
 `--development-no-guard`，装普通引擎，产物名带 `-dev`（`FrontAPCSetup_<版本>-dev.exe`），清单里
-`keelbase_engine` 是 `development`。根密钥只由 KeelBase 的 `pack-online.cjs` 读取（它核对固定的在线根指纹），
-脚本不复制、不打印它，暂存目录和包里都不会有它。
+`keelbase_engine` 是 `development`。根密钥由 KeelBase 的 `pack-online.cjs` 读取（它核对固定的在线根指纹）；本脚本
+也读它，只用来比对要打包的文件和单个文件输入是不是它（同一文件或内容相同）。脚本不复制、不打印它，暂存目录和包里都
+不会有它。
 
 liblock 现在把 Guard 要的代码分在 `guardpack_commands.lib`、`guardpack_config.lib`、`guardpack_producer.lib` 三个库里，
 KeelBaseGuard.vcxproj 只链第一个，直接用 liblock 的构建目录会链接失败。本地出包先这样准备（在 VS x64 命令行里，
@@ -413,11 +424,12 @@ liblock 两个源码仓库的提交号和有没有未提交改动、Node.js 版�
 lua tests/test_frontapc_setup.lua
 ```
 
-用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 366 个用例。另有：
+用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 376 个用例。另有：
 
 ```
 python tests/test_build_frontapc_setup.py     构建脚本：根密钥的位置、同一文件 / 同内容、敏感后缀、license 白名单、
-                                              日志脱敏（假路径、假公钥）、LINK 环境变量、验证目录（13 个用例）
+                                              日志脱敏（假路径、假公钥、读不了的假密钥）、单个文件输入、
+                                              VCPKG_ROOT、LINK 环境变量、验证目录（17 个用例）
 tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest，与其他 C++ 用例一样单独编）
 ```
 
@@ -469,6 +481,9 @@ tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest
   和归档；完成标记写不进去时报错、重跑只补标记、之后清空的归档地址不再被改；迁移未完但 030 片段已不是 KeelBase 的就作废；
   设归档失败如实报错、重跑成功；fs01 一时不应答会重试；大工程输出在软测量列表里被截断仍能读到地址，截在地址之前报错；
   字段解析处理转义、不取软测量列表里的同名字段；没装 Tools 时迁移停在 `1`；守护进程关不掉时不解压；
+  迁移做完后 030 片段丢了（或整个 `Host\` 丢了、登记和 `Data\` 还在）：修复补回片段和缺的端口配置，不重新迁移、
+  清空的归档地址保持为空；迁移记录读不出来、是别的值或 DWORD 时在启动服务前失败；中断留下的 `.new` 半文件在重跑时被
+  覆盖、正式文件整份发布；暂存文件写不进去、模板读不出来时报错、迁移保持未完；
   卸载结束守护进程、保留 `Data\kbase01\`，守护进程关不掉时报错、服务和登记保留、什么都不删；
 - 卸载：
   - 只删登记过的组件的目录，只结束登记过的组件的程序；

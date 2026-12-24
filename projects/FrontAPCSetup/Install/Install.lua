@@ -103,6 +103,7 @@ local _strResourceCN = {
 	FRAGMENT_CONFLICT = "FrontSensor 实例配置与现有 KeelHost 配置重名（部分重名或实例类型不同），请先处理: ",
 	KB_FRAGMENT_FAILED = "无法生成 KeelBase 实例配置: ",
 	KB_FRAGMENT_CONFLICT = "KeelBase 实例配置与现有 KeelHost 配置重名（部分重名或实例类型不同），请先处理: ",
+	MIGRATION_UNREADABLE = "无法读取注册表 HKLM\\%s 的 %s（%s），不知道 KeelBase 迁移做到了哪一步，服务没有启动。请以管理员身份重新运行安装程序；值不是 0 或 1 时请先删掉它",
 	ARCHIVE_DEFAULT_FAILED = "服务已启动，但没能把 FrontSensor 实例 %s 的归档指向本机的 KeelBase 实例（%s）：%s。重新运行安装程序会再试一次，也可以手动执行 %s",
 	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s）。FrontAPC 的服务名固定为 FrontAPC，请先卸载那一处，或安装到那个目录",
 	SERVICE_FIXED = "FrontAPC 的服务名固定为 FrontAPC，不支持 /service=: ",
@@ -154,6 +155,7 @@ local _strResourceEN = {
 	FRAGMENT_CONFLICT = "The FrontSensor instance config clashes with the KeelHost config (some names declared, or with another vmtype); resolve it first: ",
 	KB_FRAGMENT_FAILED = "Failed to create the KeelBase instance config: ",
 	KB_FRAGMENT_CONFLICT = "The KeelBase instance config clashes with the KeelHost config (some names declared, or with another vmtype); resolve it first: ",
+	MIGRATION_UNREADABLE = "Could not read HKLM\\%s value %s (%s), so where the KeelBase migration stands is unknown; the service was not started. Run setup again as an administrator; if the value is neither 0 nor 1, delete it first",
 	ARCHIVE_DEFAULT_FAILED = "The service started, but the FrontSensor instance %s could not be pointed at this machine's KeelBase instance (%s): %s. Running setup again tries once more, or run %s by hand",
 	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). FrontAPC's service is always named FrontAPC: uninstall that installation, or install into its directory",
 	SERVICE_FIXED = "FrontAPC's service is always named FrontAPC; /service= is not supported: ",
@@ -2045,20 +2047,35 @@ local function PlanFragment(fragmentRel, templateRel, label, failedText, conflic
     return "create"
 end
 
--- Copies the template to the fragment PlanFragment found missing. Returns true, or false after
--- showing the error.
+-- Publishes a copy of the text file source as destination, which must not exist: the text goes to
+-- <destination>.new (flushed, FileWriteText), which is then renamed to destination without
+-- replacing anything (FilePathMove). An interrupted run leaves no half-written destination, only
+-- <destination>.new, which no reader looks at (keelhost.d\ takes *.xml) and the next run
+-- overwrites. Returns true, or false and the Win32 error.
+local function PublishCopy(source, destination)
+    local text, readError = installx.FileReadText(source)
+    if text == nil then return false, readError end
+    local staging = destination .. ".new"
+    local written, writeError = installx.FileWriteText(staging, text)
+    if not written then return false, writeError end
+    local moved, moveError = installx.FilePathMove(staging, destination)
+    if not moved then
+        installx.FilePathDelete(staging)
+        return false, moveError
+    end
+    return true, 0
+end
+
+-- Creates the fragment PlanFragment found missing from its template (PublishCopy). Returns true,
+-- or false after showing the error.
 local function CreateFragment(fragmentRel, templateRel, label, failedText)
     local fragment = Join(_dirHost, fragmentRel)
-    local ok, copyError = installx.FilePathCopy(Join(_dirHost, templateRel), fragment, true)
+    local ok, copyError = PublishCopy(Join(_dirHost, templateRel), fragment)
     if ok then
         installx.LogPrint("Created " .. label .. " instance config " .. fragment)
         return true
     end
-    -- CopyFile can leave a partial destination; one that already existed (ERROR_FILE_EXISTS,
-    -- ERROR_ALREADY_EXISTS) was written by someone else and is not ours to delete.
-    if copyError ~= 80 and copyError ~= 183 and installx.FilePathExists(fragment) then
-        installx.FilePathDelete(fragment)
-    end
+    installx.LogPrint("Creating " .. fragment .. " failed: Win32 error " .. tostring(copyError))
     ErrorHint(failedText .. fragment)
     return false
 end
@@ -2086,8 +2103,9 @@ end
 -- on KeelBase's built-in ports (REST 8080, data 9090), which other software on the machine may use;
 -- so the home of the instance this setup creates gets FrontAPC's: REST 7842, data 7843, OPC UA/DA/HDA
 -- servers off (an OPC DA server registers a machine-wide COM class, which another KeelBase on the
--- machine may have registered). Called only while the migration is this setup's and unfinished
--- (InstallKeelBase). An existing kbase_server.json (or an older config.json) is kept.
+-- machine may have registered). Called only for the instance this setup creates, restores, or has an
+-- open migration for (InstallKeelBase). An existing kbase_server.json (or an older config.json) is
+-- kept; it is published whole (PublishCopy), so an existing one is never a half-written copy.
 local function InstallKeelBaseDatabasePorts()
     local home = Join(_dirInstall, "Data\\" .. KB_INSTANCE)
     local config = Join(home, "kbase_server.json")
@@ -2100,32 +2118,62 @@ local function InstallKeelBaseDatabasePorts()
         ErrorHint(_strResource.KB_FRAGMENT_FAILED .. home)
         return false
     end
-    local ok, copyError = installx.FilePathCopy(Join(_dirHost, KB_PORTS_TEMPLATE), config, true)
+    local ok, copyError = PublishCopy(Join(_dirHost, KB_PORTS_TEMPLATE), config)
     if ok then
         installx.LogPrint("Created KeelBase database port config " .. config)
         return true
     end
-    if copyError ~= 80 and copyError ~= 183 and installx.FilePathExists(config) then
-        installx.FilePathDelete(config)
-    end
+    installx.LogPrint("Creating " .. config .. " failed: Win32 error " .. tostring(copyError))
     ErrorHint(_strResource.KB_FRAGMENT_FAILED .. config)
     return false
 end
 
--- The instance kbase01, FrontAPC's own KeelBase, and the migration that brings it (ARCHIVE_PENDING):
---   * keelhost.d\030-kbase.xml missing and kbase01 not declared: the migration is recorded ("1",
---     read back) before the fragment is created, then the fragment, then the database ports.
---     Any failure leaves "1", so running setup again finishes the same steps;
---   * the fragment there and the migration unfinished ("1", an earlier run failed after creating
---     it): the database ports again, if the fragment still declares kbase01 as KeelBase;
+-- The state of the KeelBase migration (ARCHIVE_PENDING, a REG_SZ): "1" open, "0" done, false when
+-- it never started (no value, or no product key yet). Returns nil and the message when the value
+-- cannot be read (access denied, say) or holds anything else: guessing could seed ports into the
+-- site's instance, or leave kbase01 on KeelBase's built-in ports.
+function MigrationState()
+    local value, kind = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, ARCHIVE_PENDING)
+    if value == nil then
+        if kind == 2 then return false end
+        return nil, string.format(_strResource.MIGRATION_UNREADABLE, PRODUCT_KEY, ARCHIVE_PENDING,
+                                  "Win32 error " .. tostring(kind))
+    end
+    if kind ~= "sz" or (value ~= "0" and value ~= "1") then
+        return nil, string.format(_strResource.MIGRATION_UNREADABLE, PRODUCT_KEY, ARCHIVE_PENDING,
+                                  tostring(kind) .. " " .. tostring(value))
+    end
+    return value
+end
+
+-- The instance kbase01, FrontAPC's own KeelBase, and the migration that brings it (ARCHIVE_PENDING,
+-- MigrationState). Whether the fragment is to be (re)created and whether fs01 is to be migrated
+-- are decided apart:
+--   * keelhost.d\030-kbase.xml missing and kbase01 not declared:
+--       - never migrated (no value: a first install, or the upgrade from FrontAPC without KeelBase):
+--         the migration is recorded ("1", read back) before the fragment is created, then the
+--         fragment, then the database ports; any failure leaves "1", so running setup again
+--         finishes the same steps;
+--       - open ("1"): the same, the record already there;
+--       - done ("0"): a repair (030 deleted, or Host\ lost while the record and Data\ stayed): the
+--         fragment and, when missing, the database ports are restored, the migration stays done and
+--         fs01's archive is not touched. A site that wants no kbase01 keeps a 030-kbase.xml that
+--         declares none, which is kept like any existing fragment;
+--   * the fragment there and the migration open (an earlier run failed after creating it): the
+--     database ports again, if the fragment still declares kbase01 as KeelBase;
 --   * the fragment there otherwise, or kbase01 declared by the site: the site's instance, left
---     alone: no ports seeded, fs01 not redirected (an unfinished migration is closed, "0");
+--     alone: no ports seeded, fs01 not redirected (an open migration is closed, "0");
 --   * a projects_dir other than ..\Data: kbase01 is not added, since its home and so its ports
 --     could not be looked after (the site adds it from keelhost.d\030-kbase.xml.template).
--- DefaultArchiveToKeelBase finishes the migration once the service runs. Returns true, or false
--- after showing the error.
+-- A state that cannot be read stops setup before the service starts. DefaultArchiveToKeelBase
+-- finishes an open migration once the service runs. Returns true, or false after showing the error.
 function InstallKeelBase()
-    local pending = ProductValue(ARCHIVE_PENDING) == "1"
+    local state, stateError = MigrationState()
+    if state == nil then
+        ErrorHint(stateError)
+        return false
+    end
+    local pending = state == "1"
     local fragment = Join(_dirHost, KB_FRAGMENT)
     local function close(why)
         installx.LogPrint("KeelBase migration: " .. why)
@@ -2158,10 +2206,14 @@ function InstallKeelBase()
     if not standard then
         return close("projects_dir is " .. tostring(projectsDir) .. ", not adding " .. KB_INSTANCE)
     end
-    local marked, markError = SetChecked(PRODUCT_KEY, ARCHIVE_PENDING, "1")
-    if not marked then
-        ErrorHint(markError)
-        return false
+    if state == "0" then
+        installx.LogPrint("KeelBase migration done earlier: restoring " .. fragment .. ", fs01 left as it is")
+    elseif not pending then
+        local marked, markError = SetChecked(PRODUCT_KEY, ARCHIVE_PENDING, "1")
+        if not marked then
+            ErrorHint(markError)
+            return false
+        end
     end
     return CreateFragment(KB_FRAGMENT, KB_FRAGMENT_TEMPLATE, "KeelBase", _strResource.KB_FRAGMENT_FAILED)
            and InstallKeelBaseDatabasePorts()
@@ -2244,7 +2296,9 @@ end
 -- it stays unfinished for a later run that installs them. Returns true, or false and the message;
 -- the migration stays unfinished then, so running setup again is the retry.
 function DefaultArchiveToKeelBase()
-    if ProductValue(ARCHIVE_PENDING) ~= "1" then return true end
+    local state, stateError = MigrationState()
+    if state == nil then return false, stateError end
+    if state ~= "1" then return true end
     local ctl = Join(_dirTools, FS_CTL)
     if not installx.FilePathExists(ctl) then
         installx.LogPrint("No " .. ctl .. ": fs01's archive is left as it is until Tools are installed")

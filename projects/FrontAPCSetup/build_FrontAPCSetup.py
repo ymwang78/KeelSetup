@@ -24,8 +24,9 @@ Run with Python 3.13 on the build machine, after these have been built (x64 Rele
 
 The release carries the protected KeelBase engine: the plain kh_keelbase.dll is encrypted into
 Host/modules/KeelBase/guarded/release/ by the KeelBase Guard tools, with the same steps and checks as
-KeelBaseSetup (protect_keelbase() there). The root key is only read, by the KeelBase packer; it is
-never copied, logged or packed.
+KeelBaseSetup (protect_keelbase() there). The root key is only read: by the KeelBase packer, and by
+this script, which compares the files it packs with it (same file or same bytes, so a copy of it is
+never packed); it is never copied, logged or packed, and errors about it do not name its path.
 
 Steps:
   1. MSBuild the uninstaller (UnInstall.exe goes into the required Common.7z).
@@ -905,7 +906,10 @@ def check_secret_input_location(secret, places):
     """The KeelBase root key must not lie in a directory this build reads files from, writes or
     cleans (it could be packed, or deleted with the stage), nor in the repository or the workspace.
     places: {description: directory}. Raises SystemExit without naming the key's path."""
-    secret = os.path.normcase(str(Path(secret).resolve()))
+    try:
+        secret = os.path.normcase(str(Path(secret).resolve()))
+    except (OSError, ValueError):
+        raise SystemExit(ROOT_KEY_UNREADABLE) from None
     for what, directory in places.items():
         if directory is None:
             continue
@@ -919,24 +923,52 @@ def check_secret_input_location(secret, places):
                              "repository, the workspace and every build input and output directory")
 
 
+ROOT_KEY_UNREADABLE = "the KeelBase root key (--guard-root-der or KEELBASE_BUILD_ROOT_DER) cannot be read"
+
+
+class SecretIdentity:
+    """What tells a file apart as the KeelBase root key: its file id and its bytes. Reading the key
+    fails with a fixed message (SystemExit, the OSError and so the path not chained)."""
+
+    def __init__(self, secret):
+        try:
+            info = os.stat(secret)
+            self.content = Path(secret).read_bytes()
+        except (OSError, ValueError):
+            raise SystemExit(ROOT_KEY_UNREADABLE) from None
+        self.file_id = (info.st_dev, info.st_ino)
+
+    def matches(self, path):
+        """Whether path is the key: the same file (a hard link, say) or the same bytes."""
+        info = os.stat(path)
+        return (info.st_dev, info.st_ino) == self.file_id or (
+            info.st_size == len(self.content) and Path(path).read_bytes() == self.content)
+
+
+def check_secret_file_inputs(secret, inputs):
+    """Files given one by one (--modeler-exe, --qwt-dll, ...; inputs: {option: path}) are checked
+    before anything is copied: none may be the root key (SecretIdentity) or look like a key,
+    certificate or license. Raises SystemExit without naming the key's path."""
+    identity = SecretIdentity(secret) if secret is not None else None
+    for option, path in inputs.items():
+        if path is None:
+            continue
+        if Path(path).suffix.lower() in SENSITIVE_SUFFIXES:
+            raise SystemExit(f"{option} {path} looks like a key, certificate or license")
+        if identity is not None and identity.matches(path):
+            raise SystemExit(f"{option} names the KeelBase root key")
+
+
 def check_no_secret_inputs(components, secret=None):
     """No packed file is a key, certificate or license (by suffix), and none is the root key itself
     (same file, whatever its name or path: a hard link, a copy under another name is caught by
     content). Raises SystemExit without naming the key's path."""
-    secret_bytes = None
-    secret_stat = None
-    if secret is not None:
-        secret_stat = os.stat(secret)
-        secret_bytes = Path(secret).read_bytes()
+    identity = SecretIdentity(secret) if secret is not None else None
     for component in components:
         for member, source in component.files.items():
             if PureWindowsPath(member).suffix.lower() in SENSITIVE_SUFFIXES or Path(source).suffix.lower() in SENSITIVE_SUFFIXES:
                 raise SystemExit(f"{component.archive}: {member} looks like a key, certificate or license; not packed")
-            if secret is None:
-                continue
-            info = os.stat(source)
-            if (info.st_dev, info.st_ino) == (secret_stat.st_dev, secret_stat.st_ino) or (
-                    info.st_size == secret_stat.st_size and Path(source).read_bytes() == secret_bytes):
+            if identity is not None and identity.matches(source):
                 raise SystemExit(f"{component.archive}: {member} is the KeelBase root key; not packed")
 
 
@@ -1199,9 +1231,16 @@ def parse_args(argv=None):
                      "(or set KEELBASE_BUILD_ROOT_DER); --development-no-guard builds a local test installer")
     if args.guard_root_der is not None:
         # The key's path is not printed, here or anywhere else in the build.
-        args.guard_root_der = args.guard_root_der.resolve()
-        if not args.guard_root_der.is_file():
+        try:
+            args.guard_root_der = args.guard_root_der.resolve()
+            is_file = args.guard_root_der.is_file()
+        except (OSError, ValueError):
+            is_file = False
+        if not is_file:
             parser.error("the KeelBase root key (--guard-root-der or KEELBASE_BUILD_ROOT_DER) is not a file")
+    # VCPKG_ROOT (or VcpkgRoot) is the default the Guard tools' build takes; resolved here, so the key's location
+    # check and the manifest see the directory the build uses.
+    args.guard_vcpkg_root = default_vcpkg_root(args.guard_vcpkg_root)
     for name in ("guard_host_lib_dir", "guard_lock_build", "guard_vcpkg_root", "guard_verify_dir"):
         if getattr(args, name) is not None:
             setattr(args, name, getattr(args, name).resolve())
@@ -1220,9 +1259,24 @@ def parse_args(argv=None):
     for name in ("modeler_exe", "modeler_ts", "qwt_dll", "vc_redist", "host_config"):
         if not getattr(args, name).is_file():
             parser.error(f"--{name.replace('_', '-')} {getattr(args, name)} does not exist")
+    check_secret_file_inputs(args.guard_root_der, secret_file_inputs(args))
     if args.guard_root_der is not None:
         check_secret_input_location(args.guard_root_der, secret_key_excluded_dirs(args))
     return args
+
+
+def default_vcpkg_root(given):
+    """--guard-vcpkg-root, or the VCPKG_ROOT (VcpkgRoot) the Guard tools' build falls back to."""
+    if given is not None:
+        return given
+    env_vcpkg = os.environ.get("VCPKG_ROOT") or os.environ.get("VcpkgRoot")
+    return Path(env_vcpkg) if env_vcpkg else None
+
+
+def secret_file_inputs(args):
+    """The files the build takes one by one (check_secret_file_inputs)."""
+    return {"--modeler-exe": args.modeler_exe, "--modeler-ts": args.modeler_ts, "--qwt-dll": args.qwt_dll,
+            "--vc-redist": args.vc_redist, "--host-config": args.host_config}
 
 
 def secret_key_excluded_dirs(args):
@@ -1245,6 +1299,9 @@ def secret_key_excluded_dirs(args):
         "--python-dir": args.python_dir,
         "the modeler's directory": Path(args.modeler_exe).parent,
         "the vc_redist directory": Path(args.vc_redist).parent,
+        "the --qwt-dll directory": Path(args.qwt_dll).parent,
+        "the --modeler-ts directory": Path(args.modeler_ts).parent,
+        "the --host-config directory": Path(args.host_config).parent,
         "--guard-lock-build": lock_build,
         "--guard-host-lib-dir": args.guard_host_lib_dir,
         "--guard-vcpkg-root": args.guard_vcpkg_root,
