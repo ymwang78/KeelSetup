@@ -439,7 +439,7 @@ liblock 两个源码仓库的提交号和有没有未提交改动、Node.js 版�
 lua tests/test_frontapc_setup.lua
 ```
 
-用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 384 个用例。另有：
+用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 408 个用例。另有：
 
 ```
 python tests/test_build_frontapc_setup.py     构建脚本：根密钥的位置、同一文件 / 同内容、敏感后缀、license 白名单、
