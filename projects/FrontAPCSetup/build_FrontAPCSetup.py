@@ -26,7 +26,8 @@ The release carries the protected KeelBase engine: the plain kh_keelbase.dll is 
 Host/modules/KeelBase/guarded/release/ by the KeelBase Guard tools, with the same steps and checks as
 KeelBaseSetup (protect_keelbase() there). The root key is only read: by the KeelBase packer, and by
 this script, which compares the files it packs with it (same file or same bytes, so a copy of it is
-never packed); it is never copied, logged or packed, and errors about it do not name its path.
+never packed); it is never copied, logged or packed. A protected build names the key's path in no
+message at all: see "Error output" above parse_args() for how (run() is the entry point).
 
 Steps:
   1. MSBuild the uninstaller (UnInstall.exe goes into the required Common.7z).
@@ -441,8 +442,11 @@ def is_valid_version(version):
 def resolve_version(explicit_version, install_lua=INSTALL_LUA):
     version = explicit_version if explicit_version is not None else current_version(install_lua)
     if not is_valid_version(version):
+        # The value is shown only when it is made of digits and dots: a mistyped argument could be
+        # anything, the key's path among them.
+        shown = f" {version!r}" if re.fullmatch(r"[0-9.]{1,40}", version or "") else ""
         raise SystemExit(
-            f"Invalid version {version!r} (expected a.b.c.d with each field 0..65535)"
+            f"Invalid version{shown} (expected a.b.c.d with each field 0..65535)"
         )
     return version
 
@@ -904,8 +908,9 @@ def protect_keelbase(kb, args, msbuild_exe, work_dir):
 
 def check_secret_input_location(secret, places):
     """The KeelBase root key must not lie in a directory this build reads files from, writes or
-    cleans (it could be packed, or deleted with the stage), nor in the repository or the workspace.
-    places: {description: directory}. Raises SystemExit without naming the key's path."""
+    cleans (it could be packed, or deleted with the stage), nor in the repository or the workspace;
+    and none of these directories may lie under the key's path (a mistyped --output-dir, say).
+    places: {description: directory}. Raises SystemExit naming neither the key nor the directory."""
     try:
         secret = os.path.normcase(str(Path(secret).resolve()))
     except (OSError, ValueError):
@@ -915,12 +920,17 @@ def check_secret_input_location(secret, places):
             continue
         directory = os.path.normcase(str(Path(directory).resolve(strict=False)))
         try:
-            inside = os.path.commonpath([secret, directory]) == directory
+            common = os.path.commonpath([secret, directory])
         except ValueError:  # another drive
-            inside = False
-        if inside:
+            continue
+        # Either way round: the key inside the directory (packed, or deleted with it), or the
+        # directory under the key's path (creating it fails with an error naming the key's path).
+        if common == directory:
             raise SystemExit(f"The KeelBase root key lies inside {what}: keep it outside the "
                              "repository, the workspace and every build input and output directory")
+        if common == secret:
+            raise SystemExit(f"{what} lies under the KeelBase root key's path: choose a directory "
+                             "that has nothing to do with the key")
 
 
 ROOT_KEY_UNREADABLE = "the KeelBase root key (--guard-root-der or KEELBASE_BUILD_ROOT_DER) cannot be read"
@@ -1182,9 +1192,148 @@ def publish_installer(installer_path, target_path, expected_version, archive_ids
     return target_path
 
 
+# Error output. A build is protected (release) unless --development-no-guard is given, which is known
+# before the arguments are parsed. In a protected build no message may name the root key's path:
+#   * argument syntax errors (SecretSafeArgumentParser) do not repeat any argument value, so a
+#     mistyped --guard-root-der <path> is not echoed back;
+#   * run() turns every exception main() does not handle into its type and a reason without paths
+#     (describe_exception), and passes this script's own SystemExit messages through the redactor;
+#   * sys.stdout and sys.stderr go through the redactor (RedactingStream), for every print;
+#   * KEELBASE_BUILD_ROOT_DER is removed from the environment once read, so no child process gets it.
+# The packing steps that do get the key on their command line run under redacted_child_output.
+SECRET_PATHS = []  # the key's path as given and resolved, once known (register_secret)
+KEY_OPTION_PREFIX = "--guard-root"  # --guard-root-der, and the mistyped variants of it
+
+
+def is_protected_run(argv):
+    return "--development-no-guard" not in argv
+
+
+def register_secret(*paths):
+    for path in paths:
+        if path and str(path) not in SECRET_PATHS:
+            SECRET_PATHS.append(str(path))
+
+
+def early_secret_paths(argv, environ=None):
+    """The key's path before parsing: KEELBASE_BUILD_ROOT_DER, and the value of any option that
+    starts like --guard-root-der (as "--option value" or "--option=value")."""
+    environ = os.environ if environ is None else environ
+    paths = [environ["KEELBASE_BUILD_ROOT_DER"]] if environ.get("KEELBASE_BUILD_ROOT_DER") else []
+    for i, token in enumerate(argv):
+        if token.startswith(KEY_OPTION_PREFIX):
+            if "=" in token:
+                paths.append(token.split("=", 1)[1])
+            elif i + 1 < len(argv):
+                paths.append(argv[i + 1])
+    return [p for p in paths if p]
+
+
+class SecretSafeArgumentParser(argparse.ArgumentParser):
+    """An ArgumentParser whose errors in a protected run repeat no argument value: argparse would
+    echo unrecognized arguments and invalid values as given, and the key's path may be one of them.
+    Option names stay (an unrecognized "--option=value" shows as "--option=<value>")."""
+
+    def __init__(self, argv, **kwargs):
+        super().__init__(**kwargs)
+        self._values = []
+        for token in argv:
+            if token.startswith("-") and "=" in token:
+                self._values.append(token.split("=", 1)[1])
+            elif not token.startswith("-"):
+                self._values.append(token)
+        self._values = sorted({v for v in self._values if v}, key=len, reverse=True)
+        self._protected = is_protected_run(argv)
+
+    def error(self, message):
+        if self._protected:
+            for value in self._values:
+                message = message.replace(value, "<value>")
+            message += " (argument values are not shown in a protected build)"
+        super().error(message)
+
+
+# Anything that looks like a file system path: a drive or UNC path, or a POSIX one.
+PATH_LIKE = re.compile(r"(?:[A-Za-z]:[\\/]|\\\\|(?<![\w.])/)[^\s'\"<>|]*")
+
+
+def scrub_paths(text):
+    return PATH_LIKE.sub("<path>", text)
+
+
+def describe_exception(exc):
+    """An exception main() did not handle, by its type and a reason that names no path: an OSError
+    by its error code and description (not its file names), a failed child process by its program's
+    name and exit code (not its command line), anything else by its message with paths blanked."""
+    kind = type(exc).__name__
+    if isinstance(exc, subprocess.CalledProcessError):
+        return f"{kind}: {program_name(exc.cmd)} exited with {exc.returncode}"
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"{kind}: {program_name(exc.cmd)} timed out after {exc.timeout}s"
+    if isinstance(exc, OSError):
+        codes = [c for c in (getattr(exc, "winerror", None), exc.errno) if isinstance(c, int)]
+        reason = exc.strerror if isinstance(exc.strerror, str) else "error"
+        return f"{kind}: [{codes[0] if codes else '?'}] {scrub_paths(secret_redactor(*SECRET_PATHS)(reason))}"
+    redact = secret_redactor(*SECRET_PATHS)
+    return f"{kind}: {scrub_paths(redact(str(exc)))}"
+
+
+def program_name(command):
+    """The program a command runs, by its file name; the key's file name is not shown either."""
+    parts = command if isinstance(command, (list, tuple)) else str(command).split()
+    if not parts:
+        return "?"
+    program = secret_redactor(*SECRET_PATHS)(str(parts[0]))
+    if "<KeelBase root key>" in program:
+        return "<KeelBase root key>"
+    name = Path(program).name
+    return name if all(Path(p).name.lower() != name.lower() for p in SECRET_PATHS) else "<KeelBase root key>"
+
+
+class RedactingStream:
+    """sys.stdout or sys.stderr with the root key's path (SECRET_PATHS, as known when written) and
+    public keys blanked out of everything written."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._known, self._redact = None, None
+
+    def write(self, text):
+        if self._known != tuple(SECRET_PATHS):
+            self._known = tuple(SECRET_PATHS)
+            self._redact = secret_redactor(*self._known)
+        return self._stream.write(self._redact(text))
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+def run(argv=None):
+    """The entry point: main() under the rules above for a protected run."""
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if not is_protected_run(argv):
+        return main(argv)
+    register_secret(*early_secret_paths(argv))
+    saved = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = RedactingStream(sys.stdout), RedactingStream(sys.stderr)
+    try:
+        return main(argv)
+    except SystemExit as exc:
+        if isinstance(exc.code, str):
+            raise SystemExit(secret_redactor(*SECRET_PATHS)(exc.code)) from None
+        raise
+    except KeyboardInterrupt:
+        raise SystemExit("interrupted") from None
+    except BaseException as exc:
+        raise SystemExit(f"error: {describe_exception(exc)}") from None
+    finally:
+        sys.stdout, sys.stderr = saved
+
+
 def parse_args(argv=None):
     workspace = find_workspace(SETUP_ROOT)
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    argv = sys.argv[1:] if argv is None else list(argv)
+    parser = SecretSafeArgumentParser(argv, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", help="release version a.b.c.d (default: the one in Install.lua)")
     parser.add_argument("--workspace", type=Path, default=workspace, help="the cxxproj workspace (default: found above this script)")
     parser.add_argument("--host-dir", type=Path, help="KeelHost Release output with zce.dll and its DLLs (default: <workspace>/hosts/KeelHost/bin/x64/Release)")
@@ -1238,6 +1387,7 @@ def parse_args(argv=None):
         args.guard_root_der = Path(os.environ["KEELBASE_BUILD_ROOT_DER"])
     # As given: redacted from the packing steps' output in this form too (protect_keelbase).
     args.guard_root_der_given = str(args.guard_root_der) if args.guard_root_der is not None else None
+    register_secret(args.guard_root_der_given)
     if not args.development_no_guard and args.guard_root_der is None:
         parser.error("a release needs the KeelBase root key for the protected engine: pass --guard-root-der "
                      "(or set KEELBASE_BUILD_ROOT_DER); --development-no-guard builds a local test installer")
@@ -1248,6 +1398,7 @@ def parse_args(argv=None):
             is_file = args.guard_root_der.is_file()
         except (OSError, ValueError):
             is_file = False
+        register_secret(args.guard_root_der)
         if not is_file:
             parser.error("the KeelBase root key (--guard-root-der or KEELBASE_BUILD_ROOT_DER) is not a file")
     # VCPKG_ROOT (or VcpkgRoot) is the default the Guard tools' build takes; resolved here, so the key's location
@@ -1320,10 +1471,13 @@ def secret_key_excluded_dirs(args):
     }
 
 
-def main():
+def main(argv=None):
     # Keep this script's lines in order with MSBuild's output.
     sys.stdout.reconfigure(line_buffering=True)
-    args = parse_args()
+    args = parse_args(argv)
+    # Read: no child process (MSBuild, 7-Zip, KeelHost) gets it; the KeelBase packer is given the
+    # path on its command line, under redacted_child_output.
+    os.environ.pop("KEELBASE_BUILD_ROOT_DER", None)
     msbuild_exe = find_msbuild()
     seven_zip = find_seven_zip()
     if msbuild_exe is None or seven_zip is None:
@@ -1397,4 +1551,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run()

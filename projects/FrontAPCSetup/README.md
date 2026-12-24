@@ -351,7 +351,8 @@ python build_FrontAPCSetup.py --version 1.26.12.25 --module-dir <...> --fs-bin <
 根密钥的保护（评审 Round 1）：
 - 位置：根密钥在本仓库、工作区、暂存目录、输出目录、`--guard-verify-dir`，或任何输入目录（`--host-dir`、`--deck-dir`、
   `--guard-lock-build`、`--guard-vcpkg-root`（没给时取 `VCPKG_ROOT` / `VcpkgRoot`），以及 `--modeler-exe`、`--qwt-dll`、
-  `--modeler-ts`、`--vc-redist`、`--host-config` 所在的目录等）里面时，在清理或复制任何东西之前就拒绝出包；
+  `--modeler-ts`、`--vc-redist`、`--host-config` 所在的目录等）里面时，在清理或复制任何东西之前就拒绝出包；反过来，这些目录
+  （尤其是输出目录、`--guard-verify-dir`、暂存目录）落在根密钥的路径下面（比如误把 `--output-dir` 写成 `<根密钥>\out`）也拒绝；
 - 单个文件的输入（`--modeler-exe`、`--qwt-dll`、`--modeler-ts`、`--vc-redist`、`--host-config`）在复制之前就核对：
   不能是根密钥（同一文件或内容相同），也不能带下面的敏感后缀；拒绝时只说是哪个参数、什么原因，不写路径（它可能就是根密钥）。
   位置检查命中时也只说是哪个参数或目录；受保护构建里参数检查的报错（某个目录不是目录、某个文件不存在）一律只写参数名
@@ -359,8 +360,16 @@ python build_FrontAPCSetup.py --version 1.26.12.25 --module-dir <...> --fs-bin <
 - 收集的文件：任何一个与根密钥是同一个文件（硬链接）或内容相同（换了名字的副本）就拒绝；后缀是
   `.key .der .pem .pfx .p12 .dek .dongle .lic .kbas .crt .cer` 的文件一律不打包；`Deck\license\` 只收第三方声明
   （`.txt .md .html .json`，以及 `sources\` 下 Qwt 源码包的 `.zip` 和 `.sha256`），有别的文件就拒绝；
-- 日志：报错不写根密钥的路径（读根密钥本身出错时也只报一句固定的“读不了”，不带原始异常）；Guard 打包各步（MSBuild、`pack-online.cjs`）的输出先收下来，把根密钥路径（各种写法）和
-  P-256 公钥换成占位符再打印；某一步失败只报是哪一步、退出码多少，不打印命令行。
+- 日志：受保护构建（没给 `--development-no-guard` 的都是，参数解析前就能判断）的任何输出都不写根密钥的路径，靠的是
+  统一的出口，而不是逐条报错去改（评审 Round 5）：
+  - 参数语法错误（拼错的选项、多余的参数、非法取值）不回显任何参数值，只留选项名，`--guard-root-dre <路径>` 不会被原样打出来；
+  - 入口 `run()` 兜住 `main()` 没处理的一切异常：`OSError` 只报类型、错误码和说明（不带文件名），子进程失败只报程序名和
+    退出码（不带命令行），其他异常的说明里凡是像路径的都换成 `<path>`；脚本自己的报错再经过根密钥路径的脱敏；不打印回溯；
+  - 本进程的 stdout / stderr 都经过同一个脱敏（根密钥路径的各种写法、P-256 公钥）；
+  - `KEELBASE_BUILD_ROOT_DER` 读到后就从环境里去掉，MSBuild、7-Zip、KeelHost 等子进程都拿不到它；只有 Guard 的打包步骤在
+    命令行上拿到根密钥路径，它们的输出先收下来（文件描述符级别）、脱敏后再打印，某一步失败只报是哪一步、退出码多少；
+  - 读根密钥本身出错时只报一句固定的“读不了”，不带原始异常；版本号不合法时只在它由数字和点组成时才回显。
+  开发构建的报错照常带路径。
 
 `--guard-verify-dir` 只在里面新建本次专用的 `frontapc-check-*` 子目录跑模块检查，跑完只删它，目录里原有的东西
 （包括 KeelBaseSetup 的 `_check`）不动，两个构建同时用同一个目录也互不影响。
@@ -434,8 +443,9 @@ lua tests/test_frontapc_setup.lua
 ```
 python tests/test_build_frontapc_setup.py     构建脚本：根密钥的位置、同一文件 / 同内容、敏感后缀、license 白名单、
                                               日志脱敏（假路径、假公钥、读不了的假密钥）、单个文件输入、
-                                              VCPKG_ROOT、单个文件 / 目录 / 工作区参数就是根密钥时的报错、LINK 环境变量、
-                                              验证目录（22 个用例）
+                                              VCPKG_ROOT、单个文件 / 目录 / 工作区参数就是根密钥时的报错、拼错的选项、
+                                              目录落在根密钥下面、run() 的统一异常出口、stdout 脱敏、子进程环境、
+                                              LINK 环境变量、验证目录（31 个用例）
 tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest，与其他 C++ 用例一样单独编）
 ```
 

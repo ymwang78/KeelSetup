@@ -260,6 +260,152 @@ class SecretInputTest(unittest.TestCase):
         self.assertIn("root.der", str(raised.exception.code))
 
 
+class ProtectedErrorOutputTest(unittest.TestCase):
+    """Review round 5: in a protected run no error names the root key's path, whatever fails."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.key_dir = self.root / "keydir-FAKE"
+        self.key_dir.mkdir()
+        self.key = self.key_dir / "FAKE_REVIEW_INPUT.der"
+        self.key.write_text("placeholder, not a key")
+        builder.SECRET_PATHS.clear()
+
+    def tearDown(self):
+        builder.SECRET_PATHS.clear()
+        self.tmp.cleanup()
+
+    def assert_clean(self, *texts):
+        for text in texts:
+            self.assertNotIn("FAKE_REVIEW_INPUT", text)
+            self.assertNotIn("keydir-FAKE", text)
+            self.assertNotIn(str(self.root), text)
+            self.assertNotIn(str(self.root).replace("\\", "\\\\"), text)
+
+    def inputs(self):
+        """A workspace with every input parse_args checks, as placeholders."""
+        ws = self.root / "ws"
+        for d in ("host", "mod", "kb", "deck", "opc", "qt", "py"):
+            (ws / d).mkdir(parents=True, exist_ok=True)
+        for f in ("FrontSensor.exe", "FrontSensor_zh_CN.ts", "libQWT.dll", "vc_redist.x64.exe", "keelhost.xml"):
+            (ws / f).write_bytes(b"x")
+        return ["--workspace", str(ws), "--host-dir", str(ws / "host"), "--module-dir", str(ws / "mod"),
+                "--keelbase-module-dir", str(ws / "kb"), "--fs-bin", str(ws / "host"), "--deck-dir", str(ws / "deck"),
+                "--opc-dir", str(ws / "opc"), "--qt-dir", str(ws / "qt"), "--python-dir", str(ws / "py"),
+                "--modeler-exe", str(ws / "FrontSensor.exe"), "--modeler-ts", str(ws / "FrontSensor_zh_CN.ts"),
+                "--qwt-dll", str(ws / "libQWT.dll"), "--vc-redist", str(ws / "vc_redist.x64.exe"),
+                "--host-config", str(ws / "keelhost.xml")]
+
+    def parse(self, argv, environ=None):
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, environ or {}), contextlib.redirect_stderr(stderr):
+            try:
+                builder.parse_args(argv)
+            except SystemExit as exc:
+                return exc, stderr.getvalue()
+        return None, stderr.getvalue()
+
+    def test_mistyped_key_option_is_not_echoed(self):
+        for argv in (["--guard-root-dre", str(self.key)], [f"--guard-root-dre={self.key}"], [str(self.key)]):
+            exc, stderr = self.parse(argv, {"KEELBASE_BUILD_ROOT_DER": str(self.key)})
+            self.assertIsNotNone(exc, argv)
+            self.assertIn("unrecognized arguments", stderr)
+            self.assert_clean(stderr)
+        exc, stderr = self.parse(["--guard-root-dre", str(self.key)])
+        self.assertIn("--guard-root-dre", stderr)
+        self.assert_clean(stderr)
+
+    def test_development_run_still_echoes_values(self):
+        exc, stderr = self.parse(["--development-no-guard", "--bogus", "plain-value"])
+        self.assertIn("plain-value", stderr)
+
+    def test_output_and_verify_dirs_under_the_key_are_refused(self):
+        for option in ("--output-dir", "--guard-verify-dir"):
+            argv = self.inputs() + ["--guard-root-der", str(self.key), option, str(self.key / "subdir")]
+            exc, stderr = self.parse(argv)
+            self.assertIsNotNone(exc, option)
+            message = str(exc.code)
+            self.assertIn("under the KeelBase root key", message)
+            self.assert_clean(message, stderr)
+        # A new output directory elsewhere is fine.
+        argv = self.inputs() + ["--guard-root-der", str(self.key), "--output-dir", str(self.root / "new-out")]
+        exc, stderr = self.parse(argv)
+        self.assertIsNone(exc, stderr)
+
+    def test_location_check_works_both_ways(self):
+        for places in ({"the stage": self.key_dir}, {"the stage": self.key / "x" / "y"}):
+            with self.assertRaises(SystemExit) as raised:
+                builder.check_secret_input_location(self.key, places)
+            self.assert_clean(str(raised.exception.code))
+        builder.check_secret_input_location(self.key, {"the stage": self.root / "stage", "other": self.root / "keydir-FAKE2"})
+
+    def run_failing(self, exc, argv=()):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        def main(_argv):
+            raise exc
+        with mock.patch.object(builder, "main", main), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                builder.run(["--guard-root-der", str(self.key), *argv])
+        return str(raised.exception.code), stdout.getvalue() + stderr.getvalue()
+
+    def test_unexpected_errors_are_reduced_to_type_and_reason(self):
+        sub = self.key / "subdir"
+        failures = [
+            (FileNotFoundError(2, "No such file or directory", str(sub)), "FileNotFoundError: [2]"),
+            (OSError(None, "The system cannot find the path specified", str(sub), 3), "[3]"),
+            (FileExistsError(17, "File exists", str(self.key), None, str(sub)), "FileExistsError: [17]"),
+            (OSError(5, f"denied at {sub}", str(sub), "not a number"), "OSError: [5]"),
+            (subprocess.CalledProcessError(1, [str(self.key_dir / "tool.exe"), str(self.key)]), "tool.exe exited with 1"),
+            (subprocess.TimeoutExpired([str(self.key)], 5), "timed out after 5s"),
+            (RuntimeError(f"cannot use {sub!r} or {sub}"), "RuntimeError"),
+            (KeyError(str(self.key)), "KeyError"),
+        ]
+        for exc, expected in failures:
+            message, output = self.run_failing(exc)
+            self.assertIn(expected, message)
+            self.assert_clean(message, output)
+
+    def test_own_messages_are_redacted(self):
+        message, _ = self.run_failing(SystemExit(f"{self.key} is broken"))
+        self.assertIn("<KeelBase root key>", message)
+        self.assert_clean(message)
+
+    def test_prints_are_redacted(self):
+        stdout = io.StringIO()
+        def main(_argv):
+            builder.register_secret(str(self.key))
+            print(f"using {self.key} and {str(self.key).replace(chr(92), '/')}")
+            print("04" + "cd" * 64, file=sys.stderr)
+        with mock.patch.object(builder, "main", main), contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stdout):
+            builder.run(["--guard-root-der", str(self.key)])
+        self.assertIn("<KeelBase root key>", stdout.getvalue())
+        self.assertIn("<public key>", stdout.getvalue())
+        self.assertNotIn("FAKE_REVIEW_INPUT", stdout.getvalue())
+
+    def test_invalid_version_shows_only_version_like_values(self):
+        with self.assertRaises(SystemExit) as raised:
+            builder.resolve_version(str(self.key))
+        self.assert_clean(str(raised.exception.code))
+        with self.assertRaises(SystemExit) as raised:
+            builder.resolve_version("1.2.3")
+        self.assertIn("'1.2.3'", str(raised.exception.code))
+
+    def test_environment_variable_is_not_passed_to_children(self):
+        seen = {}
+        def find_msbuild():
+            seen["env"] = os.environ.get("KEELBASE_BUILD_ROOT_DER")
+            raise RuntimeError("stop")
+        fake_args = types.SimpleNamespace()
+        with mock.patch.dict(os.environ, {"KEELBASE_BUILD_ROOT_DER": str(self.key)}), \
+                mock.patch.object(builder, "parse_args", lambda argv: fake_args), \
+                mock.patch.object(builder, "find_msbuild", find_msbuild), mock.patch.object(sys.stdout, "reconfigure", create=True):
+            with self.assertRaises(RuntimeError):
+                builder.main([])
+        self.assertIsNone(seen["env"])
+
+
 class RedactionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
