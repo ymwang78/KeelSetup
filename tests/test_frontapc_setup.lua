@@ -64,6 +64,7 @@ local hostSeedAttributes
 local fsArchive      -- fs01's archive_uri as frontsensorctrl reports it; nil: the instance does not answer
 local fsSetFails     -- frontsensorctrl project str archive-uri exits 1
 local fsTruncate     -- "list": project download output cut off in the sensor list; "head": before archiveUri
+local hashes         -- certutil -hashfile: SHA-256 by lower-case path; "fail" for a path makes certutil fail
 local copyFails      -- destination (lowercased) -> true: FilePathCopy, or FileWriteText of <destination>.new, fails there
 local readFails      -- path (lowercased) -> true: FileReadText cannot read it (access denied)
 local VMTYPES = {fs01 = "FrontSensor", kbase01 = "KeelBase"}  -- vmtype of a subvm listed by name only
@@ -176,6 +177,13 @@ installx = {
     -- install path in the script, from the services in registry (a stand-in for its PowerShell).
     ProcessCaptureOutput = function(command)
         table.insert(commands, "capture " .. command)
+        local hashed = command:match('^"' .. SYSTEM:gsub("%p", "%%%0") .. '\\certutil%.exe" %-hashfile "(.-)" SHA256$')
+        if hashed then
+            local hash = hashes[lower(hashed)]
+            if hash == "fail" then return nil, 2 end
+            if hash == nil then return 2, "CertUtil: -hashfile command FAILED: 0x80070002\r\n", false, 0, false end
+            return 0, "SHA256 hash of " .. hashed .. ":\r\n" .. hash .. "\r\nCertUtil: -hashfile command completed successfully.\r\n", false, 0, false
+        end
         local ctl = '"' .. INSTALL .. '\\Tools\\frontsensorctrl.exe" fs01 '
         if command:sub(1, #ctl) == ctl then
             local rest = command:sub(#ctl + 1)
@@ -570,6 +578,7 @@ local function reset(options)
     if options.fsArchive == false then fsArchive = nil end
     fsSetFails = options.fsSetFails == true
     fsTruncate = options.fsTruncate
+    hashes = {}
     copyFails, readFails = {}, {}
     for _, path in ipairs(options.copyFails or {}) do copyFails[lower(path)] = true end
     for _, path in ipairs(options.readFails or {}) do readFails[lower(path)] = true end
@@ -621,7 +630,19 @@ end
 
 local function install(options)
     reset(options)
-    assert(loadfile("projects/FrontAPCSetup/Install/Install.lua"))()
+    if options and options.deckDigests then
+        -- As build_FrontAPCSetup.py writes them in (the source tree has them empty).
+        local f = assert(io.open("projects/FrontAPCSetup/Install/Install.lua", "rb"))
+        local text = f:read("a")
+        f:close()
+        local n1, n2
+        text, n1 = text:gsub('\nlocal DECK_BRANDING_SHA256 = ""', '\nlocal DECK_BRANDING_SHA256 = "' .. options.deckDigests[1] .. '"')
+        text, n2 = text:gsub('\nlocal DECK_CORE_SHA256 = ""', '\nlocal DECK_CORE_SHA256 = "' .. options.deckDigests[2] .. '"')
+        assert(n1 == 1 and n2 == 1, "Install.lua's Deck digests")
+        assert(load(text, "@Install.lua"))()
+    else
+        assert(loadfile("projects/FrontAPCSetup/Install/Install.lua"))()
+    end
     OnInitialize()
 end
 
@@ -2194,5 +2215,39 @@ for _, load in ipairs({function(o) install(o) end, function(o) uninstall(o) end}
     setReg(SERVICES_KEY .. "FA2", "ImagePath", HOST .. "\\KeelHost.exe daemon FA2")
     check((HostStillServed(HOST, STRINGS) or ""):find("^still FA2"), "rescan: another service still refers")
 end
+
+----------------------------------------------------------------------------------------------------
+-- KeelDeck's branding.ini and keeldeck_core.dll must both be the packed ones (review round 1 of #43):
+-- an extraction that skipped one of them (Ignore) fails setup before anything is registered.
+local BRANDING_SHA = string.rep("ab", 32)
+local CORE_SHA = string.rep("cd", 32)
+local DECK_BRANDING = INSTALL .. "\\Deck\\branding.ini"
+local DECK_CORE = INSTALL .. "\\Deck\\keeldeck_core.dll"
+local function hashCommands()
+    local n = 0
+    for _, c in ipairs(commands) do if c:find("certutil.exe", 1, true) then n = n + 1 end end
+    return n
+end
+local function deckSetup(branding, core, options)
+    options = options or {args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC}
+    options.deckDigests = {BRANDING_SHA, CORE_SHA}
+    install(options)
+    hashes[lower(DECK_BRANDING)], hashes[lower(DECK_CORE)] = branding, core
+    return runSetup()
+end
+
+check(deckSetup(BRANDING_SHA, CORE_SHA) == true and hashCommands() == 2, "upgrade: both Deck files packed ones, checked")
+check(deckSetup(BRANDING_SHA:upper(), CORE_SHA) == true, "certutil's upper-case hex accepted")
+check(deckSetup(string.rep("00", 32), CORE_SHA) == false and (errors[#errors] or ""):find(DECK_BRANDING, 1, true)
+      and (commands[#commands] or ""):find("certutil.exe", 1, true),
+      "old branding.ini left (Ignore): setup fails, nothing run after the check: " .. tostring(errors[#errors]))
+check(deckSetup(BRANDING_SHA, string.rep("00", 32)) == false and (errors[#errors] or ""):find(DECK_CORE, 1, true),
+      "old keeldeck_core.dll left: setup fails: " .. tostring(errors[#errors]))
+check(deckSetup(nil, CORE_SHA) == false and (errors[#errors] or ""):find(DECK_BRANDING, 1, true), "branding.ini missing: setup fails")
+check(deckSetup("fail", CORE_SHA) == false, "certutil cannot run: setup fails, not reported as checked")
+check(deckSetup(nil, nil, {args = {components = "FrontAPC.Modeler", s = true}}) == true and hashCommands() == 0,
+      "KeelDeck not selected: nothing checked")
+install({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC})
+check(runSetup() == true and hashCommands() == 0, "source-tree Install.lua (no digests): not checked")
 
 print("FrontAPCSetup: " .. count .. " cases passed")

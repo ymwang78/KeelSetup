@@ -38,6 +38,10 @@ local MAIN_BACKGROUND = "res='" .. RES.BACKGROUND .. "' restype='png' dest='0,0,
 -- vc_redist.x64.exe here at build time and restores them afterwards.
 local _VERSION = "1.0.0.1"
 local VC_REDIST_VERSION = "14.52.37029.0"
+-- SHA-256 (lower-case hex) of Deck\branding.ini and Deck\keeldeck_core.dll as packed into KeelDeck.7z,
+-- written in by build_FrontAPCSetup.py; empty in the source tree, where CheckDeckFiles skips them.
+local DECK_BRANDING_SHA256 = ""
+local DECK_CORE_SHA256 = ""
 
 local PRODUCT = "FrontAPC"
 local DEFAULT_PATH = "C:\\FrontAPC"
@@ -138,6 +142,7 @@ local _strResourceCN = {
 	INSTALLED = "已安装",
 	INSTALLED_VERSION = "已安装版本 %s",
 	NOTHING_SELECTED = "请至少选择一个组件",
+	DECK_FILE_STALE = "KeelDeck 的 %s 没有更新成本次安装包里的版本（可能当时被占用、并选择了忽略）。请关闭 KeelDeck 后重新运行安装程序",
 	UNKNOWN_COMPONENT = "未知组件: ",
 	UNAVAILABLE_COMPONENT = "本安装包无法安装的组件: ",
 	HINT_ADDED = "已同时选择 %s（%s 需要）",
@@ -193,6 +198,7 @@ local _strResourceEN = {
 	INSTALLED = "installed",
 	INSTALLED_VERSION = "Installed version %s",
 	NOTHING_SELECTED = "Select at least one component",
+	DECK_FILE_STALE = "KeelDeck's %s is not the one in this setup (it may have been in use and skipped with Ignore). Close KeelDeck and run setup again",
 	UNKNOWN_COMPONENT = "Unknown component: ",
 	UNAVAILABLE_COMPONENT = "Components this installer cannot install: ",
 	HINT_ADDED = "Also selected %s (needed by %s)",
@@ -2761,12 +2767,62 @@ function InstallShortcuts()
     end
 end
 
+-- The SHA-256 of a file by System32's certutil (a full path, as for sc.exe), lower-case hex, or
+-- nil and why.
+local function FileSha256(path)
+    local systemDir = NonEmpty(installx.FilePathGetSpecialLocation(CSIDL_SYSTEM))
+    if not systemDir then return nil, "no system directory" end
+    local cmd = '"' .. Join(systemDir, "certutil.exe") .. '" -hashfile "' .. path .. '" SHA256'
+    local code, output, truncated, readError, timedOut = installx.ProcessCaptureOutput(cmd, 60)
+    if code == nil then return nil, "certutil could not run (error " .. tostring(output) .. ")" end
+    if code ~= 0 or truncated or timedOut or (readError and readError ~= 0) then
+        return nil, "certutil failed (exit code " .. tostring(code) .. ")"
+    end
+    for line in tostring(output):gmatch("[^\r\n]+") do
+        local hex = line:gsub("%s", "")
+        if #hex == 64 and not hex:find("[^0-9a-fA-F]") then return hex:lower() end
+    end
+    return nil, "no SHA-256 in certutil's output"
+end
+
+-- KeelDeck's branding.ini ([KeelCon] AccountButton=false) keeps the KeelCon sign-in inside the KBase
+-- project, and only the keeldeck_core.dll packed with it honours that. The extraction lets the user
+-- skip a file it cannot write (Ignore), which could leave an old branding.ini beside the new core
+-- (the global "KeelCon: Sign In" button and a startup session check come back) or the old core
+-- beside the new branding.ini. Both have to be the packed ones before setup reports success.
+function CheckDeckFiles()
+    if not ComponentSelected("FrontAPC.KeelDeck") then
+        return true
+    end
+    for _, item in ipairs({{"Deck\\branding.ini", DECK_BRANDING_SHA256}, {"Deck\\keeldeck_core.dll", DECK_CORE_SHA256}}) do
+        local path, expected = Join(_dirInstall, item[1]), item[2]
+        if expected == "" then
+            installx.LogPrint("No packed SHA-256 for " .. item[1] .. " (a source-tree build), not checked")
+        else
+            local actual, why = FileSha256(path)
+            if actual ~= expected then
+                installx.LogPrint("KeelDeck file " .. path .. ": SHA-256 " .. tostring(actual or why)
+                                  .. ", packed " .. expected)
+                return false, string.format(_strResource.DECK_FILE_STALE, path)
+            end
+        end
+    end
+    return true
+end
+
 -- Returning false tells the installer that setup did not complete: it shows the failure and
 -- enables the close button instead of moving on to the finish page. Every step belongs to a
 -- selected component; nothing of a component that was not selected is touched.
 function PostSetup()
 
     local server = ComponentSelected("FrontAPC.Server")
+
+    -- First, before anything is registered or started: an upgrade that left half of KeelDeck old.
+    local deckOk, deckError = CheckDeckFiles()
+    if not deckOk then
+        ErrorHint(deckError)
+        return false
+    end
 
     -- Without a main config KeelHost cannot start, and without its fragment the instance is not
     -- there. Checking them first means a failure stops before any runtime, registry or service is

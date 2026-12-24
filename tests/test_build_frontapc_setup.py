@@ -3,6 +3,7 @@
 key and the module-check directory (review round 1 of #40). Only fake files: no key is read."""
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import os
@@ -252,7 +253,7 @@ class SecretInputTest(unittest.TestCase):
         for member in required:
             (deck / member).parent.mkdir(parents=True, exist_ok=True)
             (deck / member).write_bytes(b"x")
-        (deck / "keeldeck_core.dll").write_bytes(builder.KEELCON_ACCOUNT_BUTTON_KEY)
+        (deck / "keeldeck_core.dll").write_bytes(builder.KEELCON_ACCOUNT_BUTTON_KEY + builder.KEELCON_ON_DEMAND_MARKER)
         builder.collect_deck_files(deck)
         (deck / "license" / "root.der").write_bytes(b"x")
         with self.assertRaises(SystemExit) as raised:
@@ -280,28 +281,82 @@ class DeckKeelConSignInTest(unittest.TestCase):
         self.core.write_bytes(b"MZ" + core_bytes + b"\0")
         builder.check_deck_keelcon_signin(self.core, branding)
 
+    GOOD_CORE = None  # set in setUpClass
+
+    @classmethod
+    def setUpClass(cls):
+        cls.GOOD_CORE = builder.KEELCON_ACCOUNT_BUTTON_KEY + b"\0" + builder.KEELCON_ON_DEMAND_MARKER
+
     def test_shipped_branding_hides_the_toolbar_button(self):
-        self.check(builder.KEELCON_ACCOUNT_BUTTON_KEY, builder.DECK_BRANDING)
+        self.check(self.GOOD_CORE, builder.DECK_BRANDING)
+
+    def test_core_without_on_demand_sessions_is_refused(self):
+        # #519 before review round 1: the key, but startup still restores and verifies the session.
+        with self.assertRaises(SystemExit) as raised:
+            self.check(builder.KEELCON_ACCOUNT_BUTTON_KEY, builder.DECK_BRANDING)
+        self.assertIn("on-demand", str(raised.exception.code))
 
     def test_core_without_signin_is_refused(self):
         with self.assertRaises(SystemExit) as raised:
-            self.check(builder.KEELCON_SIGNIN_DISABLED_MARKER + builder.KEELCON_ACCOUNT_BUTTON_KEY,
-                       builder.DECK_BRANDING)
+            self.check(builder.KEELCON_SIGNIN_DISABLED_MARKER + self.GOOD_CORE, builder.DECK_BRANDING)
         self.assertIn("without the KeelCon sign-in", str(raised.exception.code))
 
     def test_core_that_ignores_the_key_is_refused(self):
         with self.assertRaises(SystemExit) as raised:
-            self.check(b"KeelCon/AccountButton", builder.DECK_BRANDING)  # 8-bit text is not the key
+            self.check(b"KeelCon/AccountButton" + builder.KEELCON_ON_DEMAND_MARKER,
+                       builder.DECK_BRANDING)  # 8-bit text is not the key
         self.assertIn("AccountButton", str(raised.exception.code))
 
     def test_branding_must_turn_the_button_off(self):
-        for text in ("[Branding]\nAppId=FrontAPC\n", "[KeelCon]\nAccountButton=true\n",
-                     "[KeelCon]\nAccountButton=maybe\n", "[KeelCon]\n; AccountButton=false\n"):
+        refused = (
+            "[Branding]\nAppId=FrontAPC\n",
+            "[KeelCon]\nAccountButton=true\n",
+            "[KeelCon]\nAccountButton=maybe\n",
+            "[KeelCon]\n; AccountButton=false\n",
+            "[KeelCon]\nAccountButton=\"false\"\n",
+            # review round 1: configparser took these, QSettings does not see the key at all
+            "[DEFAULT]\nAccountButton=false\n[KeelCon]\n",
+            "[KeelCon]\nAccountButton:false\n",
+            # read differently by QSettings, or ambiguous
+            "KeelCon/AccountButton=false\n[KeelCon]\nAccountButton=false\n",
+            "[General]\nKeelCon%2FAccountButton=true\n[KeelCon]\nAccountButton=false\n",
+            "[keelcon]\nAccountButton=false\n",
+            "[KeelCon]\naccountbutton=false\n",
+            "[KeelCon]\nAccountButton=false\n[KeelCon]\nAccountButton=true\n",
+            "[KeelCon]\nAccountButton=false\nAccountButton=true\n",
+            "[KeelCon]\nAccountButton=fal\\\nse\n",
+            "[Other]\nAccountButton=false\n",
+        )
+        for text in refused:
             with self.subTest(text=text), self.assertRaises(SystemExit):
-                self.check(builder.KEELCON_ACCOUNT_BUTTON_KEY, self.branding(text))
-        for value in ("false", "0", "No", " OFF "):
+                self.check(self.GOOD_CORE, self.branding(text))
+        for value in ("false", "0", "No", " OFF ", "false ; hidden"):
             with self.subTest(value=value):
-                self.check(builder.KEELCON_ACCOUNT_BUTTON_KEY, self.branding(f"[KeelCon]\nAccountButton={value}\n"))
+                self.check(self.GOOD_CORE, self.branding(f"[Branding]\nAppId=FrontAPC\n[KeelCon]\nAccountButton={value}\n"))
+
+
+class DeckDigestsTest(unittest.TestCase):
+    """Install.lua gets the packed Deck files' SHA-256 for CheckDeckFiles (review round 1 of #43)."""
+
+    def test_digests_written_into_install_lua(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "branding.ini").write_bytes(b"[KeelCon]\nAccountButton=false\n")
+            (root / "core.dll").write_bytes(b"core")
+            lua = root / "Install.lua"
+            lua.write_bytes(builder.INSTALL_LUA.read_bytes())
+            deck = builder.Component("KeelDeck.7z", 162, {"Deck/branding.ini": root / "branding.ini",
+                                                            "Deck/keeldeck_core.dll": root / "core.dll"})
+            digests = builder.write_deck_digests([deck], lua)
+            text = lua.read_text(encoding="utf-8")
+            self.assertIn(f'local DECK_BRANDING_SHA256 = "{digests["branding.ini"]}"', text)
+            self.assertIn(f'local DECK_CORE_SHA256 = "{digests["keeldeck_core.dll"]}"', text)
+            self.assertEqual(digests["keeldeck_core.dll"], hashlib.sha256(b"core").hexdigest())
+
+    def test_source_tree_has_empty_digests(self):
+        text = builder.INSTALL_LUA.read_text(encoding="utf-8")
+        self.assertIn('local DECK_BRANDING_SHA256 = ""', text)
+        self.assertIn('local DECK_CORE_SHA256 = ""', text)
 
 
 class ProtectedErrorOutputTest(unittest.TestCase):

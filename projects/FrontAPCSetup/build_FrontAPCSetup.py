@@ -47,7 +47,6 @@ The archives, the staging directory and the installer are build outputs (ignored
 """
 
 import argparse
-import configparser
 from contextlib import contextmanager
 import hashlib
 import json
@@ -423,6 +422,23 @@ def write_versions(version, vc_redist_version):
     return originals
 
 
+def write_deck_digests(components, install_lua=INSTALL_LUA):
+    """Writes the SHA-256 of the packed Deck/branding.ini and Deck/keeldeck_core.dll into Install.lua,
+    whose CheckDeckFiles() refuses an upgrade that left either of them old (an extraction the user
+    let skip a file in use). Run after write_versions(), whose originals restore Install.lua."""
+    deck = next(c for c in components if c.archive == "KeelDeck.7z").files
+    digests = {name: hashlib.sha256(Path(deck[f"Deck/{name}"]).read_bytes()).hexdigest()
+               for name in ("branding.ini", "keeldeck_core.dll")}
+    text = install_lua.read_bytes().decode("utf-8")
+    for constant, name in (("DECK_BRANDING_SHA256", "branding.ini"), ("DECK_CORE_SHA256", "keeldeck_core.dll")):
+        text, count = re.subn(rf'^local {constant} = "[0-9a-f]*"', f'local {constant} = "{digests[name]}"',
+                              text, flags=re.M)
+        if count != 1:
+            raise SystemExit(f"{install_lua}: no single 'local {constant} = ...' line")
+    install_lua.write_bytes(text.encode("utf-8"))
+    return digests
+
+
 def restore_sources(originals):
     for path, raw in originals.items():
         path.write_bytes(raw)
@@ -547,9 +563,57 @@ def collect_deck_files(deck_dir):
 # branding-frontapc.ini turns it off with [KeelCon] AccountButton=false. Only a keeldeck_core.dll
 # that reads that key (it carries the key's UTF-16 name) honours it; an older one would show the
 # button on every window, so the build refuses it.
+# With the key false, the same core also leaves the shared KeelCon session alone until the user acts
+# in a plugin (no startup restore, verify or refresh: keelcontrol/KeelDeck#519, review round 1); a
+# core with that mode carries the log line it prints instead (8-bit, a qInfo() format string).
 KEELCON_SIGNIN_DISABLED_MARKER = "KeelCon sign-in is disabled in this build.".encode("utf-16-le")
 KEELCON_ACCOUNT_BUTTON_KEY = "KeelCon/AccountButton".encode("utf-16-le")
+KEELCON_ON_DEMAND_MARKER = b"KeelCon: sessions on demand, startup restore skipped"
 BRANDING_FALSE = ("false", "0", "no", "off")  # what KeelDeck's readIniSettingBool() takes as false
+
+
+def ini_keelcon_account_button(text):
+    """The value QSettings (IniFormat) gives KeelCon/AccountButton in this branding.ini text, or None
+    when it gives none. Anything QSettings might read differently from this strict reading is refused
+    (SystemExit) rather than guessed: a [KeelCon] section or AccountButton key in another case, the
+    section or the key twice, a line in [KeelCon] without '=', a continuation line, or the key in
+    another section (QSettings reads "KeelCon/AccountButton=" under [General] as the same key). Unlike
+    configparser there is no [DEFAULT] inheritance and no ':' separator (review round 1 of #43)."""
+    def refuse(why):
+        raise SystemExit(f"branding.ini: {why}; write exactly one 'AccountButton=false' in one [KeelCon] section")
+    def unescape(key):  # QSettings writes some characters of keys as %XX
+        return re.sub(r"%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), key)
+    section, seen_section, value = "General", False, None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(";") or line.startswith("#"):
+            continue
+        if line.endswith("\\"):
+            refuse("a line continues on the next one")
+        if line.startswith("["):
+            if not line.endswith("]"):
+                refuse(f"malformed section header {line!r}")
+            section = line[1:-1].strip()
+            if section.lower() == "keelcon":
+                if section != "KeelCon":
+                    refuse(f"section [{section}] is not [KeelCon]")
+                if seen_section:
+                    refuse("[KeelCon] appears twice")
+                seen_section = True
+            continue
+        if "=" not in line:
+            if section == "KeelCon":
+                refuse(f"{line!r} in [KeelCon] has no '='")
+            continue
+        key = unescape(line.split("=", 1)[0].strip())
+        if "accountbutton" not in key.lower():
+            continue
+        if section != "KeelCon" or key != "AccountButton":
+            refuse(f"{key!r} in [{section}]")
+        if value is not None:
+            refuse("AccountButton appears twice")
+        value = line.split("=", 1)[1].split(";", 1)[0].strip()
+    return value
 
 
 def check_deck_keelcon_signin(core_dll, branding_ini):
@@ -557,14 +621,13 @@ def check_deck_keelcon_signin(core_dll, branding_ini):
     if KEELCON_SIGNIN_DISABLED_MARKER in data:
         raise SystemExit(f"{core_dll} is built without the KeelCon sign-in, so KBase online activation "
                          "would fail: rebuild keeldeck_core.dll without /p:KeelDeckEnableKeelConSignIn=false")
-    if KEELCON_ACCOUNT_BUTTON_KEY not in data:
-        raise SystemExit(f"{core_dll} does not read branding.ini [KeelCon] AccountButton, so the "
-                         "\"KeelCon: Sign In\" toolbar button would show without a KBase project: "
-                         "rebuild keeldeck_core.dll from a KeelDeck that has it")
-    branding = configparser.ConfigParser(interpolation=None, comment_prefixes=(";", "#"))
-    branding.optionxform = str
-    branding.read_string(Path(branding_ini).read_text(encoding="utf-8-sig"))
-    if branding.get("KeelCon", "AccountButton", fallback="").strip().lower() not in BRANDING_FALSE:
+    if KEELCON_ACCOUNT_BUTTON_KEY not in data or KEELCON_ON_DEMAND_MARKER not in data:
+        raise SystemExit(f"{core_dll} does not keep the KeelCon sign-in to the KBase project (branding.ini "
+                         "[KeelCon] AccountButton with on-demand sessions), so the \"KeelCon: Sign In\" "
+                         "button or a startup session check would come without a KBase project: rebuild "
+                         "keeldeck_core.dll from a KeelDeck that has keelcontrol/KeelDeck#519")
+    value = ini_keelcon_account_button(Path(branding_ini).read_text(encoding="utf-8-sig"))
+    if value is None or value.lower() not in BRANDING_FALSE:
         raise SystemExit(f"{Path(branding_ini).name}: [KeelCon] AccountButton must be false "
                          "(the KeelCon sign-in belongs on the KBase license page only)")
 
@@ -1594,6 +1657,10 @@ def main(argv=None):
             check_module_loads(STAGE_ROOT, protected, args.guard_verify_dir)
             if protected:
                 check_guard_gate(STAGE_ROOT)
+
+            deck_digests = write_deck_digests(components)
+            print("Install.lua checks the installed Deck files: "
+                  + ", ".join(f"{name} {digest[:16]}..." for name, digest in deck_digests.items()))
 
             print("\n== 4. Pack")
             archive_hashes = pack(components, seven_zip, STAGE_ROOT)
