@@ -217,16 +217,32 @@ FrontAPC 是单实例产品：一台机器上只有一个安装目录、一个�
 KeelBase 装进 FrontAPC 自己的 KeelHost（服务 `FrontAPC`），不另开服务：
 
 - **实例**：`keelhost.d\030-kbase.xml`（`vmtype="KeelBase" vmname="kbase01" vmpath="kbase" vmport="7844"`），实例目录
-  `Data\kbase01\`，实例 RPC 端口 7844。片段已存在、或现场在别处声明了 kbase01 就不生成；030 片段与现场声明部分重合（例如只有
-  kbase01 却不是 KeelBase）时在启动服务前失败，什么都不覆盖。
-- **端口种子**：首次生成片段、且 `Data\kbase01\` 里还没有 `kbase_server.json`（或旧的 `config.json`）时，把
-  `Host\kbase_server.json.template` 复制过去：REST 7842、数据 7843，OPC 全关。`keelhost.xml` 的 `projects_dir`
-  不是默认的 `../Data` 时不写种子（实例不在 `Data\` 下），只记日志；现场已有的配置一律不动。
-- **fs01 默认归档到 kbase01**：本次生成了 030 片段（首次安装，或从 #38 那一版升级上来）时，在注册表记一个待办
-  `KeelBaseArchivePending=1`。服务起来后，如果 fs01 的归档地址还是空的，用 `Tools\frontsensorctrl.exe` 设成
-  `kbase://127.0.0.1:<控制端口>/kbase01`（端口取 `keelhost.xml` 的 `vmport`，默认 7840，要写全，不写端口
-  `kbase://` 会连 22500），再读回核对，成功后清掉待办。现场已经设了归档地址就不改。设不上时安装报失败，待办保留，
-  重跑安装包会再试；没装 Tools 时只记日志、待办保留。之后的升级不再碰归档地址。FrontSensor 从
+  `Data\kbase01\`，实例 RPC 端口 7844。判断按名字和实例类型（`vmtype`）一起比：
+  - 030 片段已存在：归现场，保留；
+  - 现场在 `keelhost.xml` 或别的片段里已经声明了 `vmtype="KeelBase"` 的 kbase01：是现场自己的实例，不生成片段、不写端口、
+    不改 fs01 的归档；
+  - 现场声明的 kbase01 是别的类型，或模板里的名字只有一部分被声明：在启动服务前失败，什么都不写（fs01 的 020 片段同样
+    按名字和类型判断）；
+  - `keelhost.xml` 的 `projects_dir` 不是默认的 `../Data`：不添加 kbase01（实例目录不在 `Data\` 下，安装程序管不了它的
+    端口，加上去会用 KeelBase 内置的 8080/9090），只记日志；现场要用就照 `030-kbase.xml.template` 自己加。
+- **迁移记录**：带进 kbase01 这件事在 `HKLM\Software\FrontAPC` 的 `KeelBaseArchivePending` 里记着，按顺序做、每一步都能重跑：
+  1. 要生成片段时，先写 `1` 并读回（写不进去就失败，片段还没生成）；
+  2. 生成片段；
+  3. 端口种子：`Data\kbase01\` 里还没有 `kbase_server.json`（或旧的 `config.json`）时，把
+     `Host\kbase_server.json.template` 复制过去：REST 7842、数据 7843，OPC 全关；已有的配置不动；
+  4. 服务起来后，fs01 的归档地址还是空的，就用 `Tools\frontsensorctrl.exe` 设成 `kbase://127.0.0.1:<控制端口>/kbase01`
+     （端口取 `keelhost.xml` 的 `vmport`，默认 7840，要写全，不写端口 `kbase://` 会连 22500），再读回核对；现场已经设了
+     就不改；
+  5. 写 `0` 并读回，表示做完了。
+
+  中间任何一步失败（含断电）都停在 `1`：安装报失败，重跑安装包时片段已在就保留，接着补端口种子和归档地址；没装 Tools
+  时只记日志、停在 `1`，等装了 Tools 的那次再做。到了 `0` 以后的升级和修复都不再碰端口配置和 fs01 的归档地址，现场把
+  归档地址清空也不会被改回来；`0` 写不进去时安装报失败，重跑时归档地址已经是 kbase01 的，只补写 `0`。
+  没有这个记录（现场自己的 030 片段）也一样不碰。还在 `1` 而 030 片段已经不再声明 KeelBase 类型的 kbase01（现场改过）时，
+  这次迁移作废，记 `0`，什么都不写。
+- **读归档地址**：`frontsensorctrl fs01 project download --json` 先输出工程自己的字段（`archiveUri` 在其中），后面才是各软测量；
+  安装程序最多收 64 KiB 输出，大工程的输出会在软测量列表里被截断，所以只解析 `"sensors"` 之前的部分，截断不影响；
+  截在 `archiveUri` 之前（不会发生在正常输出上）才按读失败处理，重试后报错。FrontSensor 从
   `Host\modules\KeelBase\kbase_client.dll` 加载 kbase 客户端，令牌走控制面，配置里没有凭据。
 - **受保护引擎**：正式包里的 KeelBase 是 KeelBase Guard 加密的引擎，`module.xml` 用
   `<worker_launcher windows="guarded/release/keelbaseguard.exe"/>` 由守护程序起工作进程，做法和检查都照搬
@@ -320,14 +336,44 @@ python build_FrontAPCSetup.py --version 1.26.12.25 --module-dir <...> --fs-bin <
     --guard-root-der <根密钥> --guard-lock-build <...> --guard-vcpkg-root <...>
 ```
 
-正式包必须带受保护引擎：不给根密钥（参数或 `KEELBASE_BUILD_ROOT_DER`）时脚本拒绝出包。本地测试可以改用
+正式包必须带受保护引擎：不给根密钥（参数或 `KEELBASE_BUILD_ROOT_DER`）时脚本拒绝出包。
+
+根密钥的保护（评审 Round 1）：
+- 位置：根密钥在本仓库、工作区、暂存目录、输出目录、`--guard-verify-dir`，或任何输入目录（`--host-dir`、`--deck-dir`、
+  `--guard-lock-build` 等）里面时，在清理或复制任何东西之前就拒绝出包；
+- 收集的文件：任何一个与根密钥是同一个文件（硬链接）或内容相同（换了名字的副本）就拒绝；后缀是
+  `.key .der .pem .pfx .p12 .dek .dongle .lic .kbas .crt .cer` 的文件一律不打包；`Deck\license\` 只收第三方声明
+  （`.txt .md .html .json`，以及 `sources\` 下 Qwt 源码包的 `.zip` 和 `.sha256`），有别的文件就拒绝；
+- 日志：报错不写根密钥的路径；Guard 打包各步（MSBuild、`pack-online.cjs`）的输出先收下来，把根密钥路径（各种写法）和
+  P-256 公钥换成占位符再打印；某一步失败只报是哪一步、退出码多少，不打印命令行。
+
+`--guard-verify-dir` 只在里面新建本次专用的 `frontapc-check-*` 子目录跑模块检查，跑完只删它，目录里原有的东西
+（包括 KeelBaseSetup 的 `_check`）不动，两个构建同时用同一个目录也互不影响。
+
+调试记录：本脚本编的 Guard 工具（`keelbaseguard.exe`、`kh_keelbase_activation.dll`）链接时经 `LINK` 环境变量加
+`/PDBALTPATH:%_PDB%`，出包前检查它们只记 PDB 文件名，带打包机目录就拒绝。其他仓库编好的输入（KeelHost、FrontSensor、
+KeelDeck 及其插件、`kbase_client.dll`、加密前的 KeelBase 引擎）本脚本没法重链，照 #38 的做法列在清单的
+`binaries_with_build_paths` 里（引擎在加密前读出），要去掉得在各自仓库的链接选项里改。本地测试可以改用
 `--development-no-guard`，装普通引擎，产物名带 `-dev`（`FrontAPCSetup_<版本>-dev.exe`），清单里
 `keelbase_engine` 是 `development`。根密钥只由 KeelBase 的 `pack-online.cjs` 读取（它核对固定的在线根指纹），
 脚本不复制、不打印它，暂存目录和包里都不会有它。
 
 liblock 现在把 Guard 要的代码分在 `guardpack_commands.lib`、`guardpack_config.lib`、`guardpack_producer.lib` 三个库里，
-KeelBaseGuard.vcxproj 只链第一个。本地出包时先用 `lib /OUT:<目录>\guardpack_commands.lib` 把三个合成一个、和
-`klock.lib` 放在同一目录，再用 `--guard-lock-build` 指过去（KeelBaseSetup 也一样，没改源码）。
+KeelBaseGuard.vcxproj 只链第一个，直接用 liblock 的构建目录会链接失败。本地出包先这样准备（在 VS x64 命令行里，
+`<build>`、`<lib>` 换成自己的目录；KeelBaseSetup 也一样，没改源码）：
+
+```
+cmake -S <workspace>\libsrc\liblock -B <build> -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+    -DCMAKE_TOOLCHAIN_FILE=<vcpkg>\scripts\buildsystems\vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md ^
+    -DVCPKG_MANIFEST_MODE=OFF -DBUILD_TESTING=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+cmake --build <build> --target klock guardpack_commands
+mkdir <lib>
+lib /NOLOGO /OUT:<lib>\guardpack_commands.lib <build>\guardpack_commands.lib <build>\guardpack_config.lib <build>\guardpack_producer.lib
+copy <build>\klock.lib <lib>\
+```
+
+再用 `--guard-lock-build <lib>` 指过去。正式包的清单记下这两个库的路径和 SHA-256，以及 `guard_sources`：KeelBase、
+liblock 两个源码仓库的提交号和有没有未提交改动、Node.js 版本、vcpkg 目录。
 
 脚本依次做这些事：
 
@@ -367,7 +413,15 @@ KeelBaseGuard.vcxproj 只链第一个。本地出包时先用 `lib /OUT:<目录>
 lua tests/test_frontapc_setup.lua
 ```
 
-用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 347 个用例。覆盖的内容：
+用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 366 个用例。另有：
+
+```
+python tests/test_build_frontapc_setup.py     构建脚本：根密钥的位置、同一文件 / 同内容、敏感后缀、license 白名单、
+                                              日志脱敏（假路径、假公钥）、LINK 环境变量、验证目录（13 个用例）
+tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest，与其他 C++ 用例一样单独编）
+```
+
+覆盖的内容：
 
 - 默认选择与组件依赖；
 - 目录归属：
@@ -407,11 +461,15 @@ lua tests/test_frontapc_setup.lua
 - PATH 只登记本安装程序新加的那一项；
 - 路径写法：短文件名、`..`、`.`、结尾点或空格、`\\`、UNC 都拒绝；
 - 服务归属检查、fs01 片段、服务显示名和描述、注册表只写 `Software\FrontAPC`、快捷方式及其记录；
-- 自带的 KeelBase：首次安装和从 #38 升级都生成 kbase01 片段和端口种子、把 fs01 的归档设成 kbase01；现场已有归档地址、
-  已有 `kbase_server.json`、已声明 kbase01 时不动；片段部分冲突在启动服务前失败；`projects_dir` 改过时不写种子；
-  控制端口改成 7850 时归档地址跟着用 7850；设归档失败如实报错、待办保留、重跑成功；fs01 一时不应答会重试；
-  没装 Tools 时待办保留；之后的升级不再查询；守护进程关不掉时不解压；卸载结束守护进程、保留 `Data\kbase01\`，
-  守护进程关不掉时报错、登记保留；
+- 自带的 KeelBase：首次安装和从 #38 升级都生成 kbase01 片段和端口种子、把 fs01 的归档设成 kbase01，迁移记录先于片段写入；
+  现场已有归档地址、已有 `kbase_server.json`、已声明 KeelBase 类型的 kbase01 时不动、也不写端口；没有迁移记录的 030 片段不碰；
+  迁移做完后现场清空归档地址、删掉端口配置都不会被改回来；kbase01 或 fs01 被声明成别的类型、片段部分冲突都在启动服务前
+  失败；`projects_dir` 改过时不添加 kbase01；控制端口改成 7850 时归档地址跟着用 7850；
+  中断重跑（评审 Round 1）：迁移记录写不进去时什么都不生成、重跑做完；端口配置写不进去时停在 `1`、重跑保留片段补上端口
+  和归档；完成标记写不进去时报错、重跑只补标记、之后清空的归档地址不再被改；迁移未完但 030 片段已不是 KeelBase 的就作废；
+  设归档失败如实报错、重跑成功；fs01 一时不应答会重试；大工程输出在软测量列表里被截断仍能读到地址，截在地址之前报错；
+  字段解析处理转义、不取软测量列表里的同名字段；没装 Tools 时迁移停在 `1`；守护进程关不掉时不解压；
+  卸载结束守护进程、保留 `Data\kbase01\`，守护进程关不掉时报错、服务和登记保留、什么都不删；
 - 卸载：
   - 只删登记过的组件的目录，只结束登记过的组件的程序；
   - 没有登记、登记读不出、缺 `Common.Runtime`、登记了别的服务名、标识不符时什么都不删、什么都不结束；

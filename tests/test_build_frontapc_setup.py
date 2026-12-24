@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Unit tests for projects/FrontAPCSetup/build_FrontAPCSetup.py: the checks around the KeelBase root
+key and the module-check directory (review round 1 of #40). Only fake files: no key is read."""
+
+import contextlib
+import importlib.util
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from unittest import mock
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPT_PATH = REPO_ROOT / "projects" / "FrontAPCSetup" / "build_FrontAPCSetup.py"
+
+
+def load_builder_module():
+    spec = importlib.util.spec_from_file_location("build_FrontAPCSetup", SCRIPT_PATH)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+builder = load_builder_module()
+
+FAKE_PUBLIC_KEY = "04" + "ab" * 64
+
+
+class ModuleCheckDirTest(unittest.TestCase):
+    def test_verify_dir_keeps_what_was_there(self):
+        with tempfile.TemporaryDirectory() as verify:
+            foreign = Path(verify) / "_check" / "keep.txt"   # KeelBaseSetup's name, or a user's file
+            foreign.parent.mkdir()
+            foreign.write_text("not ours")
+            with builder.module_check_dir(Path(verify) / "stage", verify) as check_root:
+                self.assertNotEqual(check_root.parent, Path(verify))
+                self.assertEqual(check_root.parent.parent, Path(verify))
+                check_root.mkdir()
+                (check_root / "Host.txt").write_text("x")
+            self.assertTrue(foreign.is_file())
+            self.assertEqual(sorted(p.name for p in Path(verify).iterdir()), ["_check"])
+
+    def test_concurrent_checks_get_their_own_directories(self):
+        with tempfile.TemporaryDirectory() as verify:
+            seen, barrier = [], threading.Barrier(2)
+
+            def run():
+                with builder.module_check_dir(None, verify) as check_root:
+                    check_root.mkdir()
+                    seen.append(check_root)
+                    barrier.wait(timeout=10)
+
+            threads = [threading.Thread(target=run) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(len(set(seen)), 2)
+            self.assertEqual(list(Path(verify).iterdir()), [])
+
+    def test_stage_check_dir_is_removed(self):
+        with tempfile.TemporaryDirectory() as stage:
+            with builder.module_check_dir(stage, None) as check_root:
+                self.assertEqual(check_root, Path(stage) / "_check")
+                check_root.mkdir()
+            self.assertFalse((Path(stage) / "_check").exists())
+
+
+class SecretInputTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.key_dir = self.root / "keys"
+        self.key_dir.mkdir()
+        self.key = self.key_dir / "root.key"
+        self.key.write_bytes(b"\x30\x77 fake key bytes, not a key")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_key_inside_a_build_directory_is_refused_without_naming_it(self):
+        deck = self.root / "deck"
+        (deck / "license").mkdir(parents=True)
+        inside = deck / "license" / "root.der"
+        inside.write_bytes(self.key.read_bytes())
+        for secret, places in ((inside, {"--deck-dir": deck}), (self.key, {"the stage": self.key_dir})):
+            with self.assertRaises(SystemExit) as raised:
+                builder.check_secret_input_location(secret, places)
+            self.assertNotIn(secret.name, str(raised.exception.code))
+        builder.check_secret_input_location(self.key, {"--deck-dir": deck, "the stage": self.root / "stage"})
+
+    def test_packed_copy_of_the_key_is_refused(self):
+        renamed = self.root / "notice.txt"
+        renamed.write_bytes(self.key.read_bytes())     # the key under an innocent name
+        link = self.root / "linked.txt"
+        os.link(self.key, link)                        # the key itself
+        for source in (renamed, link):
+            components = [builder.Component("KeelDeck.7z", 162, {"Deck/license/notice.txt": source})]
+            with self.assertRaises(SystemExit) as raised:
+                builder.check_no_secret_inputs(components, self.key)
+            self.assertIn("root key", str(raised.exception.code))
+            self.assertNotIn(str(self.key), str(raised.exception.code))
+
+    def test_key_and_certificate_files_are_never_packed(self):
+        for name in ("signer.pem", "kbase.lic", "kbase.dongle", "release.pfx", "root.der"):
+            source = self.root / name
+            source.write_text("x")
+            components = [builder.Component("FrontAPCServer.7z", 160, {f"Host/{name}": source})]
+            with self.assertRaises(SystemExit):
+                builder.check_no_secret_inputs(components)
+        notice = self.root / "README.md"
+        notice.write_text("notice")
+        builder.check_no_secret_inputs([builder.Component("KeelDeck.7z", 162, {"Deck/license/README.md": notice})], self.key)
+
+    def test_deck_license_keeps_to_notices(self):
+        allowed = builder.deck_license_file_allowed
+        self.assertTrue(allowed(Path("license/README.md")))
+        self.assertTrue(allowed(Path("license/qt/qtbase/LICENSES/MIT.txt")))
+        self.assertTrue(allowed(Path("license/sources/qwt-local.zip")))
+        self.assertTrue(allowed(Path("license/sources/qwt-local.zip.sha256")))
+        for name in ("license/root.der", "license/kbase.lic", "license/tools.exe", "license/other/qwt.zip", "license/x.key"):
+            self.assertFalse(allowed(Path(name)), name)
+
+    def test_collect_deck_files_refuses_a_key_in_license(self):
+        deck = self.root / "deck"
+        required = ("KeelDeck.exe", "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf", "kbase_client.dll",
+                    "platforms/qwindows.dll", "license/README.md", *(f"plugins/{n}" for n in builder.DECK_PLUGINS))
+        for member in required:
+            (deck / member).parent.mkdir(parents=True, exist_ok=True)
+            (deck / member).write_bytes(b"x")
+        (deck / "keeldeck_core.dll").write_bytes(builder.KEELCON_SIGNIN_DISABLED_MARKER)
+        builder.collect_deck_files(deck)
+        (deck / "license" / "root.der").write_bytes(b"x")
+        with self.assertRaises(SystemExit) as raised:
+            builder.collect_deck_files(deck)
+        self.assertIn("root.der", str(raised.exception.code))
+
+
+class RedactionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.key = Path(self.tmp.name) / "zhidu-fake" / "root.key"
+        self.args = types.SimpleNamespace(
+            workspace=Path(self.tmp.name), host_dir=Path(self.tmp.name), keelbase_module_dir=Path(self.tmp.name),
+            guard_root_der=self.key, guard_root_der_given=str(self.key).replace("\\", "/"),
+            guard_host_lib_dir=None, guard_lock_build=None, guard_vcpkg_root=None, vc_redist=None,
+            platform_toolset=None)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_protect(self, protect):
+        kb = types.SimpleNamespace(protect_keelbase=protect)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit) as raised:
+                builder.protect_keelbase(kb, self.args, Path("msbuild.exe"), Path(self.tmp.name) / "work")
+        return str(raised.exception.code), out.getvalue()
+
+    def assert_clean(self, *texts):
+        for text in texts:
+            self.assertNotIn("zhidu-fake", text)
+            self.assertNotIn("root.key", text)
+            self.assertNotIn(FAKE_PUBLIC_KEY, text)
+
+    def test_failed_step_and_its_output_do_not_name_the_key(self):
+        def protect(kb_args, msbuild_exe, build_dir):
+            # A tool that echoes its command line, as MSBuild and node do on errors.
+            subprocess.run([sys.executable, "-c", "import sys; print(sys.argv[1:]); print(sys.argv[1], file=sys.stderr)",
+                            str(kb_args.guard_root_der), FAKE_PUBLIC_KEY], check=True)
+            raise subprocess.CalledProcessError(1, ["node", "pack-online.cjs", str(kb_args.guard_root_der),
+                                                    "launcher.exe", "pack-release-worker"])
+        message, output = self.run_protect(protect)
+        self.assertIn("pack-release-worker failed (exit 1)", message)
+        self.assertIn("<KeelBase root key>", output)
+        self.assert_clean(message, output)
+
+    def test_msbuild_failure_names_the_target_only(self):
+        def protect(kb_args, msbuild_exe, build_dir):
+            raise subprocess.CalledProcessError(1, [r"C:\VS\MSBuild.exe", "KeelBaseGuard.vcxproj", "/p:GuardTarget=Launcher",
+                                                    f"/p:KeelBaseGuardPublisherPublic={FAKE_PUBLIC_KEY}"])
+        message, output = self.run_protect(protect)
+        self.assertIn("MSBuild of KeelBaseGuard (Launcher) failed", message)
+        self.assert_clean(message, output)
+
+    def test_messages_and_os_errors_are_redacted(self):
+        def exits(kb_args, msbuild_exe, build_dir):
+            raise SystemExit(f"pack-online.cjs failed: cannot read {kb_args.guard_root_der}")
+        def missing(kb_args, msbuild_exe, build_dir):
+            open(kb_args.guard_root_der, "rb")
+        for protect in (exits, missing):
+            message, output = self.run_protect(protect)
+            self.assertIn("<KeelBase root key>", message)
+            self.assert_clean(message, output)
+
+    def test_link_environment_is_restored(self):
+        with mock.patch.dict(os.environ, {"LINK": "/LTCG"}):
+            seen = []
+            def protect(kb_args, msbuild_exe, build_dir):
+                seen.append(os.environ["LINK"])
+                raise SystemExit("stop")
+            self.run_protect(protect)
+            self.assertEqual(seen, ["/LTCG /PDBALTPATH:%_PDB%"])
+            self.assertEqual(os.environ["LINK"], "/LTCG")
+
+    def test_missing_key_argument_error_does_not_name_it(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            builder.parse_args(["--workspace", self.tmp.name, "--guard-root-der", str(self.key)])
+        self.assertIn("is not a file", stderr.getvalue())
+        self.assert_clean(stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

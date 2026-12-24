@@ -763,6 +763,31 @@ static int l_HostVMSubvmNames(lua_State* L)
     return 1;
 }
 
+// HostVMSubvmTypes(path, isFragment): {{vmname, vmtype}, ...} of the active subvm_info elements of a
+// main config (isFragment false) or a keelhost.d fragment (true), in order, vmtype "" when absent;
+// nil when the file cannot be read or does not have that root.
+static int l_HostVMSubvmTypes(lua_State* L)
+{
+    std::wstring path = Utf82Unicode(luaL_checkstring(L, 1));
+    const wchar_t* root = lua_toboolean(L, 2) ? L"hostvm_fragment" : L"hostvm_server";
+    std::vector<std::pair<std::wstring, std::wstring>> subvms;
+    if (!readHostVMSubvmTypes(path, root, subvms)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_newtable(L);
+    int index = 1;
+    for (const auto& subvm : subvms) {
+        lua_newtable(L);
+        lua_pushstring(L, UnicodeToUtf8(subvm.first).c_str());
+        lua_rawseti(L, -2, 1);
+        lua_pushstring(L, UnicodeToUtf8(subvm.second).c_str());
+        lua_rawseti(L, -2, 2);
+        lua_rawseti(L, -2, index++);
+    }
+    return 1;
+}
+
 static int l_HostVMPyVmPaths(lua_State* L)
 {
     std::wstring path = Utf82Unicode(luaL_checkstring(L, 1));
@@ -2058,6 +2083,7 @@ static const luaL_Reg reglib[] = {
     {"FileReadText", l_FileReadText},
     {"FileWriteText", l_FileWriteText},
     {"HostVMSubvmNames", l_HostVMSubvmNames},
+    {"HostVMSubvmTypes", l_HostVMSubvmTypes},
     {"HostVMPyVmPaths", l_HostVMPyVmPaths},
     {"HostVMInfoAttribute", l_HostVMInfoAttribute},
     {"FilePathCreateDirectory", l_FilePathCreateDirectory},
