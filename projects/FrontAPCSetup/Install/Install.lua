@@ -1188,12 +1188,13 @@ end
 -- of the existing parts of Host\'s path, and every key it could not open. Lua then looks in each
 -- value for Host\'s path itself, whole path components only, in any spelling that names the same
 -- directory: either slash, any case (ASCII), 8.3 short names, trailing dots and spaces, \\?\ and
--- \??\ prefixes, the C$ admin share, . and .. components (resolved as Windows does, by the text).
--- Only a value that names Host\ that way counts: another service whose value cannot be checked (an
--- unexpanded %VARIABLE% left before a path, a .. that cannot be resolved) is written to the log and
--- otherwise left out, so that a stray variable in some unrelated service's settings stops nothing.
--- The FrontAPC service stays strict: such a value of its own counts as maybe referring to Host\, and
--- ServiceRunsHost then cannot tell what it runs.
+-- \??\ prefixes, the C$ admin share, and, each path of a value resolved on its own, doubled
+-- separators, . and .. components (ResolvedNamesDir). Resolving only adds: a value naming Host\ as
+-- written or once resolved counts. Another service's value that cannot be checked (an unexpanded
+-- %VARIABLE% left before a path) is written to the log and otherwise left out, so that a stray
+-- variable in some unrelated service's settings stops nothing. The FrontAPC service stays strict:
+-- such a value of its own, or one with . / .. components or doubled separators, counts as maybe
+-- referring to Host\, and ServiceRunsHost then cannot tell what it runs (so Host\ is not deleted).
 --
 -- A key (or value) the scan cannot read, whatever the reason (access denied, a read error, deleted
 -- meanwhile), is written to the log with its full name and otherwise left out: only what can be
@@ -1392,21 +1393,53 @@ local function HasDotComponent(text)
     return text:find("\\%.%.?\\") or text:find("\\%.%.?[\"'%s]") or text:find("\\%.%.?$")
 end
 
--- text (ScanText) with its . and .. components resolved by the text, as Windows resolves them: "\."
--- dropped, "\<name>\.." dropped with the name, a .. right after a drive root dropped. Anything else
--- (a relative path's leading ..) stays.
-local function ResolveDots(text)
-    local t = text .. " "
-    repeat
-        local before = t
-        t = t:gsub("\\%.([\\\"'%s])", "%1")
-        t = t:gsub("([%a][:%$])\\%.%.([\\\"'%s])", "%1%2")   -- C:\.. is C:\
-        t = t:gsub("\\([^\\\"']+)\\%.%.([\\\"'%s])", function(name, after)
-            if name == "." or name == ".." then return nil end
-            return after
-        end)
-    until t == before
-    return t:sub(1, -2)
+-- Whether one path (ScanText, the part just after a drive root) names dir or something below it once
+-- resolved as Windows resolves it: empty components (doubled separators) and "." dropped, ".." taking
+-- back the component before it but never going above the root, trailing dots and spaces of a
+-- component ignored. Only ever adds to NamesDir: whatever names dir as written still does.
+local function PathNamesDir(path, segments)
+    local stack = {}
+    for part in path:gmatch("[^\\]+") do
+        if part == ".." then
+            stack[#stack] = nil
+        elseif part ~= "." then
+            local trimmed = part:gsub("[%. ]+$", "")
+            table.insert(stack, trimmed ~= "" and trimmed or part)
+        end
+    end
+    if #stack < #segments then return false end
+    for i, names in ipairs(segments) do
+        local found = false
+        for _, name in ipairs(names) do
+            if stack[i] == name then found = true break end
+        end
+        if not found then return false end
+    end
+    return true
+end
+
+-- text (ScanText) names dir once its paths are resolved (PathNamesDir), each path on its own: a path
+-- starts at a drive root and ends at a double quote or the end of text, or at any character that may
+-- end it on a command line (blank, comma, semicolon, | < > =, single quote). Every such end is tried,
+-- so a .. in a later argument never reaches back into the path before it, while a directory name with
+-- a blank or a single quote in it is still read whole.
+local function ResolvedNamesDir(text, drive, segments)
+    for _, pos in ipairs(DriveRoots(text, drive)) do
+        local quote = text:find('"', pos, true)
+        local token = text:sub(pos, (quote or (#text + 1)) - 1)
+        if PathNamesDir(token, segments) then return true end
+        for i = 1, #token do
+            if token:sub(i, i):find("^[%s,;|<>=']") and PathNamesDir(token:sub(1, i - 1), segments) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- A value with an unexpanded %VARIABLE% left before a path.
+local function HasUnexpanded(text)
+    return tostring(text):find("%%[^%%%s]+%%[\\/]") ~= nil
 end
 
 -- Parses the scan's output for dir. Returns the scan (see ServiceScan), or nil and why the services
@@ -1469,14 +1502,14 @@ local function ParseServiceScan(output, dir)
     end
     local ownName = DEFAULT_SERVICE:lower()
     local function judge(entry, unexpanded)
-        local text = ResolveDots(ScanText(entry.text))
-        if NamesDir(text, drive, segments) then add("referring", entry) return end
-        local why = unexpanded and "an unexpanded variable" or (HasDotComponent(text) and "a .. that cannot be resolved")
-        if not why then return end
-        if entry.name:lower() == ownName then
-            add("maybe", entry)
-        else
-            table.insert(scan.unverified, {name = entry.name, at = entry.at, text = entry.text, why = why})
+        local text = ScanText(entry.text)
+        if NamesDir(text, drive, segments) or ResolvedNamesDir(text, drive, segments) then
+            add("referring", entry)
+        elseif entry.name:lower() == ownName then
+            -- FrontAPC's own: whatever cannot be told for certain counts as maybe referring.
+            if unexpanded or HasDotComponent(text) or text:find("\\\\", 3, true) then add("maybe", entry) end
+        elseif unexpanded then
+            table.insert(scan.unverified, {name = entry.name, at = entry.at, text = entry.text, why = "an unexpanded variable"})
         end
     end
     for _, entry in ipairs(values) do judge(entry, false) end
@@ -1580,6 +1613,10 @@ function ServiceRunsHost(scan)
             end
         end
     end
+    -- Not exactly Host\KeelHost.exe or Host\HostVM.exe as written, yet its ImagePath may run something
+    -- of Host\ once resolved, or cannot be told: in use, never "elsewhere" (Host\ is not deleted).
+    local image = ScanText(scan.own.image)
+    if HasUnexpanded(image) or ResolvedNamesDir(image, scan.drive, scan.segments) then return "unknown" end
     local name = DEFAULT_SERVICE:lower()
     for _, list in ipairs({scan.referring, scan.maybe}) do
         for _, entry in ipairs(list) do
@@ -1632,11 +1669,14 @@ function ServiceOwnershipProblem(productKey, hostDir, strings)
 end
 
 -- Just before the uninstaller deletes Host\: nil when a fresh scan finds no service referring, or
--- maybe referring, to hostDir any more; otherwise the message (and Host\ and the record stay). The
--- FrontAPC service has been removed by then, so a scan that fails says so (SERVICE_RESCAN_UNCERTAIN).
-function HostStillServed(hostDir, strings)
+-- maybe referring, to hostDir any more; otherwise the message (and Host\ and the record stay). A scan
+-- that fails says what was done: SERVICE_RESCAN_UNCERTAIN when the uninstaller has removed the
+-- FrontAPC service (serviceRemoved), SERVICE_RESCAN_FAILED when it removed none.
+function HostStillServed(hostDir, strings, serviceRemoved)
     local scan = ServiceScan(hostDir, true)
-    if scan == nil then return strings.SERVICE_RESCAN_UNCERTAIN or strings.SERVICE_UNCERTAIN end
+    if scan == nil then
+        return (serviceRemoved and strings.SERVICE_RESCAN_UNCERTAIN or strings.SERVICE_RESCAN_FAILED) or strings.SERVICE_UNCERTAIN
+    end
     local entry = scan.referring[1] or scan.maybe[1]
     if entry then
         return string.format(strings.SERVICE_STILL_REFERS, entry.name, Where(entry), hostDir)

@@ -202,7 +202,9 @@ installx = {
         for _, c in ipairs(commands) do if c:find("service remove", 1, true) then removed = true end end
         local serviceInstalled = false
         for _, c in ipairs(commands) do if c:find("service install", 1, true) then serviceInstalled = true end end
-        if serviceList == "fails" or (serviceList == "failafterremove" and removed)
+        local scans = 0
+        for _, c in ipairs(commands) do if c:find("powershell.exe", 1, true) then scans = scans + 1 end end
+        if serviceList == "fails" or (serviceList == "failafterremove" and removed) or (serviceList == "failrescan" and scans > 1)
            or (serviceList == "failafterinstall" and serviceInstalled) then return nil, 5 end
         if serviceList == "error" then return 1, "Exception calling \"OpenSubKey\": Requested registry access is not allowed.\r\n", false, 0, false end
         local literal = assert(script:match("\n%$dir = '(.-)'\n"), "no $dir in the scan")
@@ -1630,7 +1632,25 @@ withService(".. component", "FA2", "ImagePath", "C:\\FrontAPC\\Data\\..\\Host\\K
 withService(". component", "FA2", "ImagePath", "C:\\FrontAPC\\.\\Host\\KeelHost.exe", true)
 withService(".. after the drive root", "FA2", "ImagePath", "C:\\..\\FrontAPC\\Host\\KeelHost.exe", true)
 withService("two .. components", "FA2", "ImagePath", "\"C:\\FrontAPC\\Data\\a\\..\\..\\Host\\KeelHost.exe\" daemon FA2", true)
-withService(".. out of Host\\", "Backup", "ImagePath", "C:\\FrontAPC\\Host\\..\\Tools\\runner.exe", false)
+-- Resolving only adds: Host\ as written counts even when a .. then leaves it (the safe side).
+withService(".. out of Host\\ (as written, still Host\\)", "Backup", "ImagePath", "C:\\FrontAPC\\Host\\..\\Tools\\runner.exe", true)
+-- Review #41 round 2: each path resolved on its own; a .. in a later argument never takes back the
+-- program path before it; doubled separators, blanks and single quotes in directory names.
+withService("relative .. arguments after Host\\KeelHost.exe", "FA2", "ImagePath",
+            "C:\\FrontAPC\\Host\\KeelHost.exe daemon FA2 --log ..\\..\\..\\Logs", true)
+withService("quoted, relative .. arguments after it", "FA2", "ImagePath",
+            "\"C:\\FrontAPC\\Host\\KeelHost.exe\" --log ..\\..\\Logs --cfg ..\\x", true)
+withService("several paths in one Parameters value", "FA2", "Paths",
+            "C:\\Tools\\a.exe;..\\..\\x;C:\\FrontAPC\\Data\\..\\Host\\modules;D:\\y\\..\\z", true, {subkey = "\\Parameters"})
+withService("doubled separator before ..", "FA2", "ImagePath", "C:\\FrontAPC\\\\Data\\..\\Host\\KeelHost.exe", true)
+withService("doubled separator then ..", "FA2", "ImagePath", "C:\\FrontAPC\\Data\\\\..\\Host\\KeelHost.exe", true)
+withService("single quote in a directory name", "FA2", "ImagePath", "C:\\FrontAPC\\O'Brien\\..\\Host\\KeelHost.exe", true)
+withService("blank in a directory name", "FA2", "ImagePath", "\"C:\\Program Files\\..\\FrontAPC\\Host\\KeelHost.exe\" -x ..", true)
+withService("doubled separator only", "FA2", "ImagePath", "C:\\FrontAPC\\\\Host\\\\KeelHost.exe daemon FA2", true)
+withService("resolved program path, relative .. arguments after it", "FA2", "ImagePath",
+            "C:\\FrontAPC\\Data\\..\\Host\\KeelHost.exe daemon FA2 --log ..\\..\\..\\Logs", true)
+withService(".. into a sibling", "Backup", "ImagePath", "C:\\FrontAPC\\Data\\..\\HostBackup\\KeelHost.exe", false)
+withService("a later relative path naming Host", "Backup", "ImagePath", "C:\\FrontAPC\\Host2\\x.exe --log ..\\Host", false)
 -- Review #41 round 1: another service's value that cannot be checked (an unexpanded variable left
 -- before a path) does not stop anything; it is logged. A path in it that does name Host\ still counts.
 withService("unexpanded variable", "FA2", "ImagePath", "%FRONTAPC_HOME%\\Host\\KeelHost.exe", false,
@@ -1729,13 +1749,41 @@ for _, image in ipairs({"C:\\FrontAPC\\Host\\tools\\other.exe daemon FrontAPC",
                         "%FRONTAPC_HOME%\\Host\\KeelHost.exe daemon FrontAPC",
                         "C:\\FrontAPC\\Data\\..\\Host\\KeelHost.exe daemon FrontAPC",
                         "\"C:\\FrontAPC\\Host\\KeelHost.exe daemon FrontAPC",
-                        "C:\\FrontAPC\\Host\\KeelHost daemon FrontAPC"}) do
+                        "C:\\FrontAPC\\Host\\KeelHost daemon FrontAPC",
+                        -- Review #41 round 2: not exactly Host\\KeelHost.exe as written: in use, never elsewhere.
+                        "C:\\FrontAPC\\\\Data\\..\\Host\\KeelHost.exe daemon FrontAPC",
+                        "C:\\FrontAPC\\Data\\\\..\\Host\\KeelHost.exe daemon FrontAPC",
+                        "C:\\FrontAPC\\O'Brien\\..\\Host\\KeelHost.exe daemon FrontAPC",
+                        "C:\\FrontAPC\\\\Host\\KeelHost.exe daemon FrontAPC",
+                        "C:\\FrontAPC\\Host\\\\KeelHost.exe daemon FrontAPC"}) do
     uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = frontapcImage(image)})
     check(QueryByKey("UninstallError"):find("ImagePath", 1, true) and uninstallerUntouched()
           and serviceStates.FrontAPC == "running", "FrontAPC as " .. image .. ": uninstall refused: " .. QueryByKey("UninstallError"))
     install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC})
     frontapcImage(image)()
     check(runSetup() == false and untouched(), "FrontAPC as " .. image .. ": setup refused: " .. tostring(failed))
+end
+-- FrontAPC whose settings hold a . or .. path, even one that resolves elsewhere: cannot be told, refused.
+uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = function()
+    setReg(FRONTAPC_KEY, "ImagePath", "C:\\Tools\\srvany.exe")
+    setReg(FRONTAPC_KEY .. "\\Parameters", "Application", "C:\\FrontAPC\\Data\\..\\..\\Other\\KeelHost.exe")
+end})
+check(QueryByKey("UninstallError") ~= "" and uninstallerUntouched(), "FrontAPC with a .. setting: refused: " .. QueryByKey("UninstallError"))
+install({args = {s = true}, installed = LIVE, recorded = LIVE, services = FRONTAPC})
+setReg(FRONTAPC_KEY, "ImagePath", "C:\\Tools\\srvany.exe")
+setReg(FRONTAPC_KEY .. "\\Parameters", "Application", "C:\\FrontAPC\\Data\\..\\..\\Other\\KeelHost.exe")
+check(runSetup() == false and (failed or ""):find("无法核实", 1, true) and untouched(),
+      "FrontAPC with a .. setting: setup refused as unverifiable: " .. tostring(failed))
+-- ServiceRunsHost alone, both scripts: an ImagePath that only resolves into Host\ is in use.
+for _, load in ipairs({function() install({args = {s = true}}) end, function() uninstall({installed = ALL, recorded = ALL}) end}) do
+    load()
+    for _, image in ipairs({"C:\\FrontAPC\\\\Host\\KeelHost.exe daemon FrontAPC", "c:\\frontapc\\data\\..\\host\\keelhost.exe",
+                            "%FRONTAPC_HOME%\\Host\\KeelHost.exe"}) do
+        local scan = {own = {exists = true, image = image}, drive = "c", segments = {{"frontapc"}, {"host"}}, referring = {}, maybe = {}}
+        check(ServiceRunsHost(scan) == "unknown", "ServiceRunsHost(" .. image .. ") = " .. tostring(ServiceRunsHost(scan)))
+    end
+    local scan = {own = {exists = true, image = "C:\\Other\\Host\\KeelHost.exe"}, drive = "c", segments = {{"frontapc"}, {"host"}}, referring = {}, maybe = {}}
+    check(ServiceRunsHost(scan) == "elsewhere", "ServiceRunsHost of another directory: elsewhere")
 end
 -- FrontAPC whose wrapper settings name Host\ while ImagePath runs something elsewhere: refused too.
 uninstall({installed = ALL, recorded = ALL, services = FRONTAPC, before = function()
@@ -1768,6 +1816,13 @@ for _, line in ipairs(logs) do if line:find("Service scan failed: PowerShell cou
 check((rescanMessage:find("FrontAPC 服务已删除", 1, true) or rescanMessage:find("The FrontAPC service was removed", 1, true))
       and not rescanMessage:find("不删除任何东西", 1, true) and not rescanMessage:find("deletes nothing", 1, true) and rescanLogged,
       "failed rescan: the message says the service was removed: " .. rescanMessage)
+-- With no FrontAPC service to remove, a failed rescan does not claim one was removed.
+uninstall({installed = ALL, recorded = ALL, serviceList = "failrescan"})
+local keptMessage = QueryByKey("UninstallError")
+check((keptMessage:find("没有删除程序目录", 1, true) or keptMessage:find("program directories were not deleted", 1, true))
+      and not keptMessage:find("服务已删除", 1, true) and not keptMessage:find("service was removed", 1, true)
+      and commandAt("service remove") == nil and exists(HOST .. "\\KeelHost.exe") and getReg(PRODUCT_KEY, "InstallPath") == INSTALL,
+      "failed rescan, no service removed: directories and record kept: " .. keptMessage)
 -- A scan that fails only after setup installed the service (the last check) still logs why.
 install({args = {s = true}, serviceList = "failafterinstall"})
 local installedOk = runSetup()
@@ -1902,11 +1957,12 @@ check(runSetup() == false and commandAt("sc.exe config FrontAPC") ~= nil and (er
 -- CheckServiceOwner, would hide a fault in its copy of ServiceOwnershipProblem).
 local STRINGS = {SERVICE_UNCERTAIN = "uncertain %s", SERVICE_OTHER_RECORDED = "recorded %s", SERVICE_OTHER = "other %s %s %s",
                  SERVICE_UNVERIFIED = "unverified %s %s %s", SERVICE_UNRECORDED = "unrecorded %s %s", SERVICE_STILL_REFERS = "still %s %s %s",
-                 SERVICE_RESCAN_UNCERTAIN = "rescan uncertain"}
+                 SERVICE_RESCAN_UNCERTAIN = "rescan uncertain", SERVICE_RESCAN_FAILED = "rescan failed"}
 for _, load in ipairs({function(o) install(o) end, function(o) uninstall(o) end}) do
     load({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC, serviceList = "fails"})
     check((ServiceOwnershipProblem(PRODUCT_KEY, HOST, STRINGS) or ""):find("^uncertain"), "scan failure: uncertain")
-    check(HostStillServed(HOST, STRINGS) == "rescan uncertain", "rescan failure: rescan uncertain")
+    check(HostStillServed(HOST, STRINGS, true) == "rescan uncertain" and HostStillServed(HOST, STRINGS) == "rescan failed",
+          "rescan failure: the message by whether the service was removed")
     load({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC})
     setReg(PRODUCT_KEY, "ServiceName", "FrontAPC") service("FrontAPC", "running", HOST .. "\\KeelHost.exe")
     frontapcImage("C:\\FrontAPC\\Host\\tools\\other.exe daemon FrontAPC")()
