@@ -2,21 +2,20 @@
 -- HRootKey, CSIDL, RunBatchFile, ErrorHint are provided by the framework base library.
 --
 -- FrontAPC is the FrontSensor soft-sensor product: the online engine runs on Windows as the
--- FrontSensor module of KeelHost, a LocalSystem Windows service, next to FrontAPC's own historian, a
--- KeelBase instance (kbase01) of the KeelBase module in the same KeelHost, where the FrontSensor
--- instance archives (kbase://127.0.0.1:7840/kbase01); KeelDeck with the FrontSensor plugin
--- (SoftSensorPlugin) and the KeelBase plugin manages both; the offline modeler (FrontSensor.exe)
--- builds the models. FrontAPC
--- gets a KeelHost of its own, apart from the KeelHost services other products install: its own copy
--- of KeelHost and zce.dll, its own service (FrontAPC) and ports (7840/7841), so that installing,
+-- FrontSensor module of KeelHost, a LocalSystem Windows service; KeelDeck with the FrontSensor
+-- plugin (SoftSensorPlugin) manages it; the offline modeler (FrontSensor.exe) builds the models.
+-- KeelBase is installed separately by the user (Host\kbase_client.dll stays beside KeelHost.exe so
+-- FrontSensor instances can connect to an external KeelBase over kbase://). FrontAPC gets a
+-- KeelHost of its own, apart from the KeelHost services other products install: its own copy of
+-- KeelHost and zce.dll, its own service (FrontAPC) and ports (7840/7841), so that installing,
 -- upgrading or removing either never touches the other. Everything lives in the install path (default C:\FrontAPC):
---   Host\                       KeelHost, its config keelhost.xml (seeded from keelhost.default.xml),
+--   Host\                       KeelHost, kbase_client.dll (for external kbase://), its config
+--                               keelhost.xml (seeded from keelhost.default.xml),
 --                               modules\FrontSensor\ and keelhost.d\020-frontsensor.xml (instance fs01);
---                               modules\KeelBase\ and keelhost.d\030-kbase.xml (instance kbase01);
 --                               modules\WinPy313\python\ the Python runtime of the script host
---   Data\                       KeelHost's projects_dir: the instances' projects and data, kbase01\ the
---                               KeelBase instance's config, license and data (kept on uninstall)
---   Deck\                       KeelDeck with SoftSensorPlugin and KeelBasePlugin only
+--   Data\                       KeelHost's projects_dir: the instances' projects and data (kept on
+--                               upgrade and uninstall, including any Data\kbase01 from earlier versions)
+--   Deck\                       KeelDeck with SoftSensorPlugin only (no KeelCon sign-in)
 --   Modeler\                    the offline modeler FrontSensor.exe and its Qt runtime
 --   Tools\                      frontsensorctrl.exe, frontsensor_paracmp.exe
 --   Redist\                     vc_redist.x64.exe, opc\ the OPC Core Components installers
@@ -73,22 +72,26 @@ local LEGACY_FRAGMENT_DIR = "hostvm.d"
 local LEGACY_HOST_FILES = {"HostVM.exe", "hostctrl.exe", "hostvm.default.xml"}
 local FS_FRAGMENT = "keelhost.d\\020-frontsensor.xml"
 local FS_FRAGMENT_TEMPLATE = FS_FRAGMENT .. ".template"
--- FrontAPC's own KeelBase instance and the database ports seeded into its home on first use.
+-- Retired built-in KeelBase files from earlier FrontAPC builds (1.26.12.25-1.26.12.37): cleaned up
+-- on in-place upgrade while preserving all user data under Data\ (including Data\kbase01).
 local KB_FRAGMENT = "keelhost.d\\030-kbase.xml"
 local KB_FRAGMENT_TEMPLATE = KB_FRAGMENT .. ".template"
 local KB_INSTANCE = "kbase01"
 local KB_PORTS_TEMPLATE = "kbase_server.json.template"
+local KB_MODULE_DIR = "modules\\KeelBase"
+local KB_DECK_PLUGIN = "Deck\\plugins\\KeelBasePlugin.dll"
+local KB_DECK_CLIENT = "Deck\\kbase_client.dll"
 local FS_INSTANCE = "fs01"
 -- fs01's own RPC port (vmport of its fragment), inside FrontAPC's range 7840-7849. FrontAPCSetup
 -- up to 1.26.12.30 wrote vmport="0" (KeelHost's automatic range, beside HostVM's 22500);
 -- upgrades change that to this port (FixFrontSensorPort).
 local FS_PORT = "7845"
 local FS_CTL = "frontsensorctrl.exe"
--- The KeelBase migration under PRODUCT_KEY: "1" from just before this setup creates kbase01's fragment
--- until its database ports are seeded and fs01 points at it, then "0" (done, or abandoned because
--- the instance turned out not to be this setup's). Absent: no migration was ever started (an
--- installation whose kbase01 the site declared itself). See InstallKeelBase, DefaultArchiveToKeelBase.
+-- Legacy migration value written by earlier KeelBase-bundled builds under PRODUCT_KEY, and the
+-- pending retirement mark persisted before deleting retired KeelBase Host files so a retry after a
+-- mid-upgrade failure still checks and clears fs01's retired local kbase01 archive_uri once.
 local ARCHIVE_PENDING = "KeelBaseArchivePending"
+local RETIRE_ARCHIVE_MARK = "KeelBaseRetireArchive"
 
 local _dirInstall = DEFAULT_PATH
 local _dirHost = DEFAULT_PATH .. "\\Host"
@@ -110,18 +113,15 @@ local _strResourceCN = {
 	HOST_CONFIG_FAILED = "无法生成 KeelHost 配置文件: ",
 	FRAGMENT_FAILED = "无法生成 FrontSensor 实例配置: ",
 	FRAGMENT_CONFLICT = "FrontSensor 实例配置与现有 KeelHost 配置重名（部分重名或实例类型不同），请先处理: ",
-	KB_FRAGMENT_FAILED = "无法生成 KeelBase 实例配置: ",
-	KB_FRAGMENT_CONFLICT = "KeelBase 实例配置与现有 KeelHost 配置重名（部分重名或实例类型不同），请先处理: ",
-	MIGRATION_UNREADABLE = "KeelBase 迁移记录 HKLM\\%s 的 %s 读不出来或不合要求（%s）：它应当是 REG_SZ 类型的 0 或 1。",
-	MIGRATION_BEFORE_START = "服务没有启动。请以管理员身份重新运行安装程序；记录的类型或取值不对时，请先确认迁移做到了哪一步，再改成 REG_SZ 的 0（已做完）或 1（未做完）",
-	MIGRATION_AFTER_START = "服务已经启动，但 FrontSensor 实例 fs01 的默认归档没有处理。请以管理员身份重新运行安装程序",
-	ARCHIVE_DEFAULT_FAILED = "服务已启动，但没能把 FrontSensor 实例 %s 的归档指向本机的 KeelBase 实例（%s）：%s。重新运行安装程序会再试一次，也可以手动执行 %s。fs01 不应答时，请检查它的端口 7845 是否被其它程序占用（Host\\log 下 fs01 的日志里会有 EADDRINUSE）：实例端口 7842–7845 被占时服务照常运行，但对应的实例起不来",
+	RETIRED_CLEANUP_FAILED = "无法清理旧版本内置的 KeelBase 文件 %s，可能有文件正被使用。请关闭相关程序后重新运行安装程序",
+	RETIRED_PROBE_FAILED = "无法检查旧版本内置 KeelBase 路径 %s 的状态（Win32 错误 %s）。请检查目录权限后重新运行安装程序",
+	KB_FRAGMENT_BLOCKED = "检测到 %s 包含非 KeelBase 实例或格式无法解析，已安全中止升级且未删除原有 KeelBase 模块与配置。请先将自定义实例迁至独立片段文件（如 040-custom.xml）或修复该文件后重试",
 	SERVICE_TAKEN = "Windows 服务 %s 属于另一处安装（%s）。FrontAPC 的服务名固定为 FrontAPC，请先卸载那一处，或安装到那个目录",
 	SERVICE_FIXED = "FrontAPC 的服务名固定为 FrontAPC，不支持 /service=: ",
 	BAD_PATH = "安装路径必须是本机磁盘上的绝对路径，且不含 .、..、短文件名（如 PROGRA~1）或以点、空格结尾的目录名: ",
 	UNSAFE_PATH = "无法安全地使用安装目录（%s，错误 %s）：路径上或目录里有链接点，或者目录、或目录里的文件是其他用户创建的。请检查并删除它，或换一个目录",
 	PROCESS_NOT_STOPPED = "无法关闭 %s（错误 %s）。请退出该程序后重试",
-	SERVICE_NOT_STARTED = "FrontAPC 服务 %s 没有启动起来（状态 %s），请查看 %s 下的日志。本产品使用 TCP 端口 7840–7845（控制面 7840、事件 7841、kbase01 7842–7844、fs01 7845），7840/7841 被其它程序占用时服务起不来，请检查",
+	SERVICE_NOT_STARTED = "FrontAPC 服务 %s 没有启动起来（状态 %s），请查看 %s 下的日志。本产品使用 TCP 端口 7840、7841 和 7845（控制面 7840、事件 7841、fs01 7845），7840/7841 被其它程序占用时服务起不来，请检查",
 	SERVICE_CONFIG_FAILED = "无法更新 FrontAPC 服务 %s 的可执行路径为 %s，请检查服务状态后重试",
 	SERVICE_NOT_STOPPED = "FrontAPC 服务 %s 没有停下来（状态 %s），没有改动任何文件。请停止该服务后重试",
 	ALREADY_INSTALLED_PATH = "FrontAPC 已安装在 %s，一台机器只能装一份。请装到该目录（升级或修复），或先卸载它",
@@ -166,18 +166,15 @@ local _strResourceEN = {
 	HOST_CONFIG_FAILED = "Failed to create the KeelHost config: ",
 	FRAGMENT_FAILED = "Failed to create the FrontSensor instance config: ",
 	FRAGMENT_CONFLICT = "The FrontSensor instance config clashes with the KeelHost config (some names declared, or with another vmtype); resolve it first: ",
-	KB_FRAGMENT_FAILED = "Failed to create the KeelBase instance config: ",
-	KB_FRAGMENT_CONFLICT = "The KeelBase instance config clashes with the KeelHost config (some names declared, or with another vmtype); resolve it first: ",
-	MIGRATION_UNREADABLE = "The KeelBase migration record HKLM\\%s value %s cannot be read or is not valid (%s): it must be a REG_SZ 0 or 1. ",
-	MIGRATION_BEFORE_START = "The service was not started. Run setup again as an administrator; if the record has the wrong type or value, find out how far the migration got, then set it to a REG_SZ 0 (done) or 1 (not done)",
-	MIGRATION_AFTER_START = "The service started, but the default archive of the FrontSensor instance fs01 was not dealt with. Run setup again as an administrator",
-	ARCHIVE_DEFAULT_FAILED = "The service started, but the FrontSensor instance %s could not be pointed at this machine's KeelBase instance (%s): %s. Running setup again tries once more, or run %s by hand. If fs01 does not answer, check whether another program holds its port 7845 (fs01's log in Host\\log then says EADDRINUSE): with an instance port of 7842-7845 taken the service runs, but that instance does not start",
+	RETIRED_CLEANUP_FAILED = "Could not remove the retired built-in KeelBase file %s; a program may still hold it open. Close the program and run setup again",
+	RETIRED_PROBE_FAILED = "Could not inspect the retired built-in KeelBase path %s (Win32 error %s). Check directory permissions and run setup again",
+	KB_FRAGMENT_BLOCKED = "%s declares a non-KeelBase instance or cannot be parsed; upgrade stopped safely without removing the existing KeelBase module or config. Move custom instances to a separate fragment (such as 040-custom.xml) or fix the file and try again",
 	SERVICE_TAKEN = "The Windows service %s belongs to another installation (%s). FrontAPC's service is always named FrontAPC: uninstall that installation, or install into its directory",
 	SERVICE_FIXED = "FrontAPC's service is always named FrontAPC; /service= is not supported: ",
 	BAD_PATH = "The install path must be an absolute path on a local drive, without ., .., 8.3 short names (such as PROGRA~1) or names ending in a dot or space: ",
 	UNSAFE_PATH = "Cannot use the install path safely (%s, error %s): a junction or link is on the way or inside, or another user created the directory or a file in it. Check and delete it, or choose another path",
 	PROCESS_NOT_STOPPED = "Could not stop %s (error %s). Close the program and try again",
-	SERVICE_NOT_STARTED = "The FrontAPC service %s did not start (state %s); see the logs in %s. FrontAPC uses TCP ports 7840-7845 (control 7840, events 7841, kbase01 7842-7844, fs01 7845); another program holding 7840 or 7841 keeps the service from starting, so check them",
+	SERVICE_NOT_STARTED = "The FrontAPC service %s did not start (state %s); see the logs in %s. FrontAPC uses TCP ports 7840, 7841 and 7845 (control 7840, events 7841, fs01 7845); another program holding 7840 or 7841 keeps the service from starting, so check them",
 	SERVICE_CONFIG_FAILED = "Could not configure the FrontAPC service %s to run %s; check the service state and try again",
 	SERVICE_NOT_STOPPED = "The FrontAPC service %s did not stop (state %s); no file was changed. Stop the service and try again",
 	ALREADY_INSTALLED_PATH = "FrontAPC is already installed in %s, and a machine has only one. Install into that directory (upgrade or repair), or uninstall it first",
@@ -308,8 +305,8 @@ local COMPONENTS = {
     { id = "FrontAPC", name = {"FrontAPC", "FrontAPC"}, items = {
         { id = "Server", res = 160, marker = "Host\\modules\\FrontSensor\\kh_frontsensor.dll",
           name = {"FrontSensor 在线服务", "FrontSensor online service"},
-          desc = {"FrontAPC 专用的 KeelHost 服务（Windows 服务 FrontAPC，端口 7840/7841）、FrontSensor 模块和默认实例 fs01（端口 7845），以及 FrontAPC 自带的 KeelBase 历史库（实例 kbase01，端口 7842/7843，数据在 Data\\kbase01），fs01 默认归档到这里",
-                  "FrontAPC's own KeelHost service (Windows service FrontAPC, ports 7840/7841), the FrontSensor module and the default instance fs01 (port 7845), and FrontAPC's own KeelBase historian (instance kbase01, ports 7842/7843, data in Data\\kbase01) that fs01 archives to by default"} },
+          desc = {"FrontAPC 专用的 KeelHost 服务（Windows 服务 FrontAPC，端口 7840/7841）、FrontSensor 模块和默认实例 fs01（端口 7845）",
+                  "FrontAPC's own KeelHost service (Windows service FrontAPC, ports 7840/7841), the FrontSensor module and the default instance fs01 (port 7845)"} },
         { id = "Python", res = 161, marker = "Host\\modules\\WinPy313\\python\\Lib\\encodings\\__init__.py",
           deps = {"FrontAPC.Server"},
           name = {"Python 脚本运行时", "Python script runtime"},
@@ -318,8 +315,8 @@ local COMPONENTS = {
         { id = "KeelDeck", res = 162, marker = DECK_EXE,
           default_on_upgrade = true,
           name = {"KeelDeck 客户端", "KeelDeck client"},
-          desc = {"FrontSensor 在线实例和 KeelBase 历史库的组态与监视界面（KeelDeck，只带 FrontSensor 和 KeelBase 插件）",
-                  "Configuration and monitoring UI of the FrontSensor online instances and the KeelBase historian (KeelDeck with the FrontSensor and KeelBase plugins only)"} },
+          desc = {"FrontSensor 在线实例的组态与监视界面（KeelDeck，只带 FrontSensor 插件）",
+                  "Configuration and monitoring UI of the FrontSensor online instances (KeelDeck with the FrontSensor plugin only)"} },
         { id = "Modeler", res = 163, marker = MODELER_EXE,
           default_on_upgrade = true,
           name = {"FrontSensor 离线建模", "FrontSensor offline modeler"},
@@ -1895,6 +1892,16 @@ function StartSetup()
         return fail(ownerError)
     end
 
+    -- Pre-check 030-kbase.xml BEFORE stopping services, securing paths, recording, or extracting:
+    -- a mixed or unparseable 030-kbase.xml aborts cleanly without half-installing or touching
+    -- Host\modules\KeelBase or 030-kbase.xml.
+    if ComponentSelected("FrontAPC.Server") then
+        local kbOk, _, kbError = CheckRetiredKeelBaseFragment(true)
+        if not kbOk then
+            return fail(kbError)
+        end
+    end
+
 	installx.LogPrint("CheckDiskSpace ...")
     local spaceOk, spaceError = CheckDiskSpace()
     if not spaceOk then
@@ -2295,146 +2302,168 @@ function InstallFrontSensorFragment()
     return CreateFragment(FS_FRAGMENT, FS_FRAGMENT_TEMPLATE, "FrontSensor", _strResource.FRAGMENT_FAILED)
 end
 
--- projects_dir of keelhost.xml is the standard ..\Data, where kbase01's home is Data\kbase01 (and
--- where the uninstaller keeps it).
-local function StandardProjectsDir()
-    local projectsDir = installx.HostVMInfoAttribute(Join(_dirHost, HOST_CONFIG), "projects_dir")
-    return projectsDir == "../Data" or projectsDir == "..\\Data", projectsDir
-end
-
--- kbase01 keeps its config in its home, Data\kbase01\kbase_server.json. Without one it would listen
--- on KeelBase's built-in ports (REST 8080, data 9090), which other software on the machine may use;
--- so the home of the instance this setup creates gets FrontAPC's: REST 7842, data 7843, OPC UA/DA/HDA
--- servers off (an OPC DA server registers a machine-wide COM class, which another KeelBase on the
--- machine may have registered). Called only for the instance this setup creates, restores, or has an
--- open migration for (InstallKeelBase). An existing kbase_server.json (or an older config.json) is
--- kept; it is published whole (PublishCopy), so an existing one is never a half-written copy.
-local function InstallKeelBaseDatabasePorts()
-    local home = Join(_dirInstall, "Data\\" .. KB_INSTANCE)
-    local config = Join(home, "kbase_server.json")
-    if installx.FilePathExists(config) or installx.FilePathExists(Join(home, "config.json")) then
-        installx.LogPrint("Keep existing KeelBase database config in " .. home)
-        return true
-    end
-    -- Data\ is private (Users have no access, RecordInstallation/SecureInstallPath); so is the home.
-    if not installx.FilePathExists(home) and not installx.FilePathSecure(home, false) then
-        ErrorHint(_strResource.KB_FRAGMENT_FAILED .. home)
-        return false
-    end
-    local ok, copyError = PublishCopy(Join(_dirHost, KB_PORTS_TEMPLATE), config)
-    if ok then
-        installx.LogPrint("Created KeelBase database port config " .. config)
-        return true
-    end
-    installx.LogPrint("Creating " .. config .. " failed: Win32 error " .. tostring(copyError))
-    ErrorHint(_strResource.KB_FRAGMENT_FAILED .. config)
-    return false
-end
-
--- The state of the KeelBase migration (ARCHIVE_PENDING, a REG_SZ): "1" open, "0" done, false when
--- it never started (no value, or no product key yet). Returns nil and the message when the value
--- cannot be read (access denied, say) or holds anything else: guessing could seed ports into the
--- site's instance, or leave kbase01 on KeelBase's built-in ports.
-function MigrationState()
-    local value, kind = installx.RegQueryValue(HRootKey.HKEY_LOCAL_MACHINE, PRODUCT_KEY, ARCHIVE_PENDING)
-    if value == nil then
-        if kind == 2 then return false end
-        return nil, string.format(_strResource.MIGRATION_UNREADABLE, PRODUCT_KEY, ARCHIVE_PENDING,
-                                  "Win32 error " .. tostring(kind))
-    end
-    if kind ~= "sz" or (value ~= "0" and value ~= "1") then
-        return nil, string.format(_strResource.MIGRATION_UNREADABLE, PRODUCT_KEY, ARCHIVE_PENDING,
-                                  tostring(kind) .. " " .. tostring(value))
-    end
-    return value
-end
-
--- The instance kbase01, FrontAPC's own KeelBase, and the migration that brings it (ARCHIVE_PENDING,
--- MigrationState). Whether the fragment is to be (re)created and whether fs01 is to be migrated
--- are decided apart:
---   * keelhost.d\030-kbase.xml missing and kbase01 not declared:
---       - never migrated (no value: a first install, or the upgrade from FrontAPC without KeelBase):
---         the migration is recorded ("1", read back) before the fragment is created, then the
---         fragment, then the database ports; any failure leaves "1", so running setup again
---         finishes the same steps;
---       - open ("1"): the same, the record already there;
---       - done ("0"): a repair (030 deleted, or Host\ lost while the record and Data\ stayed): the
---         database ports, when missing, and then the fragment are restored (in that order: an
---         existing fragment is the site's, so the ports must be there before it is), the migration
---         stays done and fs01's archive is not touched. A site that wants no kbase01 keeps a 030-kbase.xml that
---         declares none, which is kept like any existing fragment;
---   * the fragment there and the migration open (an earlier run failed after creating it): the
---     database ports again, if the fragment still declares kbase01 as KeelBase;
---   * the fragment there otherwise, or kbase01 declared by the site: the site's instance, left
---     alone: no ports seeded, fs01 not redirected (an open migration is closed, "0");
---   * a projects_dir other than ..\Data: kbase01 is not added, since its home and so its ports
---     could not be looked after (the site adds it from keelhost.d\030-kbase.xml.template).
--- A state that cannot be read stops setup before the service starts. DefaultArchiveToKeelBase
--- finishes an open migration once the service runs. Returns true, or false after showing the error.
-function InstallKeelBase()
-    local state, stateError = MigrationState()
-    if state == nil then
-        ErrorHint(stateError .. _strResource.MIGRATION_BEFORE_START)
-        return false
-    end
-    local pending = state == "1"
-    local fragment = Join(_dirHost, KB_FRAGMENT)
-    local function close(why)
-        installx.LogPrint("KeelBase migration: " .. why)
-        if not pending then return true end
-        local ok, problem = SetChecked(PRODUCT_KEY, ARCHIVE_PENDING, "0")
-        if not ok then ErrorHint(problem) end
-        return ok
-    end
-    local plan = PlanFragment(KB_FRAGMENT, KB_FRAGMENT_TEMPLATE, "KeelBase",
-                              _strResource.KB_FRAGMENT_FAILED, _strResource.KB_FRAGMENT_CONFLICT)
-    if plan == false then return false end
-    if plan == "declared" then return close("kbase01 is the site's own instance") end
-    if plan == "exists" then
-        if not pending then return true end
-        local subvms = installx.HostVMSubvmTypes(fragment, true)
-        if subvms == nil then
-            ErrorHint(_strResource.KB_FRAGMENT_FAILED .. fragment)
-            return false
-        end
-        if not DeclaresSubvm(subvms, KB_INSTANCE, "KeelBase") then
-            return close(fragment .. " no longer declares the KeelBase instance " .. KB_INSTANCE)
-        end
-        local standard, projectsDir = StandardProjectsDir()
-        if not standard then
-            return close("projects_dir is now " .. tostring(projectsDir) .. ", not seeding " .. KB_INSTANCE .. "'s ports")
-        end
-        return InstallKeelBaseDatabasePorts()
-    end
-    local standard, projectsDir = StandardProjectsDir()
-    if not standard then
-        return close("projects_dir is " .. tostring(projectsDir) .. ", not adding " .. KB_INSTANCE)
-    end
-    if state == "0" then
-        -- A repair: the ports first, the fragment last. Once the fragment is there a later run takes
-        -- the instance for the site's and seeds nothing, so a run that stops in between must leave
-        -- the fragment missing (and is then repeated in full).
-        installx.LogPrint("KeelBase migration done earlier: restoring " .. fragment .. ", fs01 left as it is")
-        return InstallKeelBaseDatabasePorts()
-               and CreateFragment(KB_FRAGMENT, KB_FRAGMENT_TEMPLATE, "KeelBase", _strResource.KB_FRAGMENT_FAILED)
-    elseif not pending then
-        local marked, markError = SetChecked(PRODUCT_KEY, ARCHIVE_PENDING, "1")
-        if not marked then
-            ErrorHint(markError)
-            return false
-        end
-    end
-    return CreateFragment(KB_FRAGMENT, KB_FRAGMENT_TEMPLATE, "KeelBase", _strResource.KB_FRAGMENT_FAILED)
-           and InstallKeelBaseDatabasePorts()
+-- True when value is a valid TCP port number string ("1"-"65535").
+local function ValidPortString(value)
+    return type(value) == "string" and value:match("^%d+$") ~= nil
+           and tonumber(value) > 0 and tonumber(value) < 65536
 end
 
 -- The KeelHost control port of this installation (hostvm_info vmport of keelhost.xml), or nil.
 local function ControlPort()
     local port = installx.HostVMInfoAttribute(Join(_dirHost, HOST_CONFIG), "vmport")
-    if type(port) == "string" and port:match("^%d+$") and tonumber(port) > 0 and tonumber(port) < 65536 then
+    if ValidPortString(port) then
         return port
     end
     return nil
+end
+
+-- Probes a path with FilePathProbe:
+--   * true, "file"|"dir" when the path exists;
+--   * true, false        when the path is definitely absent (ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND);
+--   * false, nil, msg    when attributes cannot be queried (e.g. ERROR_ACCESS_DENIED) or FilePathProbe is absent.
+local function ProbeRetiredPath(path)
+    if type(installx.FilePathProbe) ~= "function" then
+        return false, nil, string.format(_strResource.RETIRED_PROBE_FAILED, path, "unavailable")
+    end
+    local kind, err = installx.FilePathProbe(path)
+    if kind == false then
+        return true, false
+    end
+    if kind == "file" or kind == "dir" then
+        return true, kind
+    end
+    return false, nil, string.format(_strResource.RETIRED_PROBE_FAILED, path, tostring(err))
+end
+
+-- Pre-checks Host\keelhost.d\030-kbase.xml (and Host\hostvm.d\030-kbase.xml before legacy fragment
+-- migration when checkLegacyDir is true) BEFORE deleting any retired KeelBase files or starting
+-- extraction. Returns:
+--   * true, true   when 030-kbase.xml exists and is empty or declares only KeelBase instances;
+--   * true, false  when no 030-kbase.xml exists;
+--   * false, nil, message when the path cannot be probed, is not a file, cannot be parsed, or
+--     declares any non-KeelBase instance (safe abort; Host\modules\KeelBase and 030-kbase.xml stay intact).
+function CheckRetiredKeelBaseFragment(checkLegacyDir)
+    local candidates = {Join(_dirHost, KB_FRAGMENT)}
+    if checkLegacyDir then
+        table.insert(candidates, Join(_dirHost, LEGACY_FRAGMENT_DIR .. "\\030-kbase.xml"))
+    end
+    for _, kbFragment in ipairs(candidates) do
+        local ok, kind, probeErr = ProbeRetiredPath(kbFragment)
+        if not ok then
+            return false, nil, probeErr
+        end
+        if kind then
+            if kind ~= "file" then
+                return false, nil, string.format(_strResource.KB_FRAGMENT_BLOCKED, kbFragment)
+            end
+            local subvms = installx.HostVMSubvmTypes(kbFragment, true)
+            if subvms == nil then
+                return false, nil, string.format(_strResource.KB_FRAGMENT_BLOCKED, kbFragment)
+            end
+            for _, subvm in ipairs(subvms) do
+                if tostring(subvm[2]):lower() ~= "keelbase" then
+                    return false, nil, string.format(_strResource.KB_FRAGMENT_BLOCKED, kbFragment)
+                end
+            end
+            return true, true
+        end
+    end
+    return true, false
+end
+
+-- Retires built-in KeelBase files left by earlier FrontAPC builds (1.26.12.25-1.26.12.37) on
+-- in-place upgrade:
+--   * Pre-checks Host\keelhost.d\030-kbase.xml BEFORE deleting anything: if it declares any
+--     non-KeelBase instance or cannot be parsed (or cannot be probed), aborts safely leaving
+--     Host\modules\KeelBase and 030-kbase.xml untouched;
+--   * Before deleting Host\modules\KeelBase or 030-kbase.xml, persists RETIRE_ARCHIVE_MARK in
+--     HKLM\Software\FrontAPC (with the current control port) so that even if a later locked file
+--     interrupts this run, the retry still checks and clears fs01's retired local kbase01
+--     archive_uri (Data\kbase01 alone never triggers this mark);
+--   * Deletes Host\modules\KeelBase\, 030-kbase.xml.template, 030-kbase.xml.new,
+--     kbase_server.json.template, and validated 030-kbase.xml (using FilePathProbe before and after
+--     deletion, failing with path and Win32 error code on probe errors);
+--   * Host\kbase_client.dll stays beside KeelHost.exe for connecting to an external KeelBase;
+--   * Data\kbase01\ (and everything else under Data\) is NEVER deleted or modified.
+-- Returns true on success; false (after ErrorHint) on any pre-check, probe, registry, or delete error.
+local function RemoveRetiredPath(path)
+    local ok, kind, probeErr = ProbeRetiredPath(path)
+    if not ok then
+        ErrorHint(probeErr)
+        return false, false
+    end
+    if not kind then
+        return true, false
+    end
+    installx.FilePathDelete(path)
+    local afterOk, afterKind, afterErr = ProbeRetiredPath(path)
+    if not afterOk then
+        ErrorHint(afterErr)
+        return false, true
+    end
+    if afterKind then
+        ErrorHint(string.format(_strResource.RETIRED_CLEANUP_FAILED, path))
+        return false, true
+    end
+    installx.LogPrint("Removed retired built-in KeelBase entry: " .. path)
+    return true, true
+end
+
+function RemoveRetiredKeelBaseHost()
+    local fragOk, hasKbFragment, fragErr = CheckRetiredKeelBaseFragment(false)
+    if not fragOk then
+        ErrorHint(fragErr)
+        return false
+    end
+    local hostPaths = {KB_MODULE_DIR, KB_FRAGMENT_TEMPLATE, KB_FRAGMENT .. ".new", KB_PORTS_TEMPLATE}
+    local present = {}
+    for _, rel in ipairs(hostPaths) do
+        local full = Join(_dirHost, rel)
+        local ok, kind, probeErr = ProbeRetiredPath(full)
+        if not ok then
+            ErrorHint(probeErr)
+            return false
+        end
+        present[rel] = kind ~= false
+    end
+    if present[KB_MODULE_DIR] or hasKbFragment then
+        if ProductValue(RETIRE_ARCHIVE_MARK) == nil then
+            local markOk, markErr = SetChecked(PRODUCT_KEY, RETIRE_ARCHIVE_MARK, ControlPort() or "pending")
+            if not markOk then
+                ErrorHint(markErr)
+                return false
+            end
+        end
+    end
+    for _, rel in ipairs(hostPaths) do
+        if present[rel] then
+            local ok = RemoveRetiredPath(Join(_dirHost, rel))
+            if not ok then return false end
+        end
+    end
+    if hasKbFragment then
+        local ok = RemoveRetiredPath(Join(_dirHost, KB_FRAGMENT))
+        if not ok then return false end
+        installx.LogPrint("Retired built-in KeelBase fragment removed; existing data under Data\\" .. KB_INSTANCE .. " is preserved")
+    end
+    local kbData = Join(_dirInstall, "Data\\" .. KB_INSTANCE)
+    local dataOk, dataKind, dataErr = ProbeRetiredPath(kbData)
+    if dataOk and dataKind then
+        installx.LogPrint("Kept existing data directory " .. kbData .. " (KeelBase is no longer bundled with FrontAPC)")
+    elseif not dataOk then
+        installx.LogPrint("[Warning] " .. tostring(dataErr))
+    end
+    return true
+end
+
+-- Removes retired KeelBasePlugin.dll and Deck\kbase_client.dll left behind by earlier FrontAPC
+-- builds when upgrading KeelDeck in place. Returns true, or false after ErrorHint.
+function RemoveRetiredKeelBaseDeck()
+    for _, rel in ipairs({KB_DECK_PLUGIN, KB_DECK_CLIENT}) do
+        local ok = RemoveRetiredPath(Join(_dirInstall, rel))
+        if not ok then return false end
+    end
+    return true
 end
 
 -- The string field `key` of the project in frontsensorctrl's "project download --json" output
@@ -2478,7 +2507,7 @@ end
 
 -- fs01's archive_uri as the instance reports it (frontsensorctrl project download --json), or nil
 -- and why. The instance may still be starting right after "service start": a few tries.
-local ARCHIVE_QUERY_TRIES = 20
+local ARCHIVE_QUERY_TRIES = 10
 local function ArchiveUriOf(ctl, host)
     local cmd = '"' .. ctl .. '" ' .. FS_INSTANCE .. " project download --json --host " .. host
     local why
@@ -2496,47 +2525,59 @@ local function ArchiveUriOf(ctl, host)
     return nil, why
 end
 
--- FrontSensor archives to FrontAPC's own KeelBase by default: while the KeelBase migration is
--- unfinished (ARCHIVE_PENDING "1", see InstallKeelBase), fs01's archive_uri is set to
--- kbase://127.0.0.1:<control port>/kbase01 through frontsensorctrl, the port written out in full:
--- a kbase:// address without one means 22500, another KeelHost's port. An archive_uri that is not
--- empty is the site's and stays. Then the migration is marked done ("0", read back), so later runs
--- leave fs01 alone even when the site clears its archive_uri. Without Tools\ (no frontsensorctrl)
--- it stays unfinished for a later run that installs them. Returns true, or false and the message;
--- the migration stays unfinished then, so running setup again is the retry.
-function DefaultArchiveToKeelBase()
-    local state, stateError = MigrationState()
-    if state == nil then return false, stateError .. _strResource.MIGRATION_AFTER_START end
-    if state ~= "1" then return true end
+-- After retiring the built-in KeelBase on an in-place upgrade, clear fs01's archive_uri ONLY when
+-- it still points at this FrontAPC KeelHost's own retired kbase01 (kbase://127.0.0.1:<port>/kbase01).
+-- Triggered only by the persisted RETIRE_ARCHIVE_MARK (written before deleting Host\modules\KeelBase
+-- or 030-kbase.xml) or the obsolete KeelBaseArchivePending value; Data\kbase01 alone never triggers it.
+-- Any site-configured external archive URI (e.g. a separately installed KeelBase on 7820 or another
+-- host, or PostgreSQL/TSDB) is left untouched. Removes both marks once checked. Best-effort: logs
+-- a warning and never fails setup.
+function CleanupRetiredKeelBaseArchive()
+    local hklm = HRootKey.HKEY_LOCAL_MACHINE
+    local retireMark = ProductValue(RETIRE_ARCHIVE_MARK)
+    local hasLegacyMark = installx.RegGetValue(hklm, PRODUCT_KEY, ARCHIVE_PENDING) ~= nil
+    if retireMark == nil and not hasLegacyMark then
+        return
+    end
     local ctl = Join(_dirTools, FS_CTL)
-    if not installx.FilePathExists(ctl) then
-        installx.LogPrint("No " .. ctl .. ": fs01's archive is left as it is until Tools are installed")
-        return true
-    end
     local port = ControlPort()
-    local uri = "kbase://127.0.0.1:" .. tostring(port) .. "/" .. KB_INSTANCE
-    local by_hand = '"' .. ctl .. '" ' .. FS_INSTANCE .. ' project str archive-uri "' .. uri .. '" --host 127.0.0.1:' .. tostring(port)
-    local function fail(why)
-        return false, string.format(_strResource.ARCHIVE_DEFAULT_FAILED, FS_INSTANCE, uri, why, by_hand)
+    local ctlOk, ctlKind, ctlErr = ProbeRetiredPath(ctl)
+    if not ctlOk then
+        installx.LogPrint("[Warning] " .. tostring(ctlErr))
+        return
     end
-    if port == nil then return fail("no vmport in " .. Join(_dirHost, HOST_CONFIG)) end
+    if ctlKind ~= "file" or port == nil then
+        installx.LogPrint("[Warning] Retired built-in KeelBase removed, but could not check fs01 archive_uri "
+                          .. "(frontsensorctrl or control port unavailable)")
+        return
+    end
     local host = "127.0.0.1:" .. port
+    local retiredPort = ValidPortString(retireMark) and retireMark or port
+    local retiredUri = "kbase://127.0.0.1:" .. retiredPort .. "/" .. KB_INSTANCE
     local current, why = ArchiveUriOf(ctl, host)
-    if current == nil then return fail(why) end
-    if current == "" then
-        local code, output = installx.ProcessCaptureOutput(by_hand, 60)
-        if code ~= 0 then
-            return fail("exit " .. tostring(code) .. (type(output) == "string" and (": " .. output:sub(1, 200)) or ""))
-        end
-        current, why = ArchiveUriOf(ctl, host)
-        if current ~= uri then return fail(current == nil and why or ("archive_uri is now " .. current)) end
-        installx.LogPrint("fs01 archives to " .. uri)
-    else
-        installx.LogPrint("Keep fs01's archive_uri " .. current)
+    if current == nil then
+        installx.LogPrint("[Warning] Retired built-in KeelBase removed, but could not query fs01 archive_uri: " .. tostring(why))
+        return
     end
-    local done, problem = SetChecked(PRODUCT_KEY, ARCHIVE_PENDING, "0")
-    if not done then return false, problem end
-    return true
+    if current:lower() == retiredUri:lower() then
+        local cmd = '"' .. ctl .. '" ' .. FS_INSTANCE .. ' project str archive-uri "" --host ' .. host
+        local code, output = installx.ProcessCaptureOutput(cmd, 60)
+        if code == 0 then
+            installx.LogPrint("Cleared fs01's retired built-in KeelBase archive_uri (" .. current .. ")")
+        else
+            installx.LogPrint("[Warning] Could not clear fs01's retired archive_uri (" .. current .. "): exit "
+                              .. tostring(code) .. (type(output) == "string" and (": " .. output:sub(1, 200)) or ""))
+            return
+        end
+    elseif current ~= "" then
+        installx.LogPrint("Keep fs01's external archive_uri: " .. current)
+    end
+    if retireMark ~= nil then
+        installx.RegDeleteValue(hklm, PRODUCT_KEY, RETIRE_ARCHIVE_MARK)
+    end
+    if hasLegacyMark then
+        installx.RegDeleteValue(hklm, PRODUCT_KEY, ARCHIVE_PENDING)
+    end
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -2786,14 +2827,13 @@ function FileFingerprint(path)
     return string.format("%d:%08x", size, hash)
 end
 
--- KeelDeck's branding.ini ([KeelCon] AccountButton=false) keeps the KeelCon sign-in inside the KBase
--- project, and only the keeldeck_core.dll packed with it honours that. StopSelectedComponents closes
--- KeelDeck before extraction (and fails setup with nothing changed when it cannot), but a file can
--- still be held by another program and skipped (Ignore). After everything else is done, compare the
--- installed two with the packed ones and, if one differs or is missing, log it and show a reminder
--- on the finish page. This never fails setup and never keeps the service from starting: a check
--- that cannot tell (the file cannot be read) only logs (review round 2 of #43). Returns the stale
--- paths.
+-- FrontAPC ships keeldeck_core.dll without KeelCon sign-in and branding.ini with SoftSensorPlugin
+-- only and [KeelCon] AccountButton=false. StopSelectedComponents closes KeelDeck before extraction
+-- (and fails setup with nothing changed when it cannot), but a file can still be held by another
+-- program and skipped (Ignore). After everything else is done, compare the installed two with the
+-- packed ones and, if one differs or is missing, log it and show a reminder on the finish page.
+-- This never fails setup and never keeps the service from starting: a check that cannot tell (the
+-- file cannot be read) only logs. Returns the stale paths.
 function CheckDeckFiles()
     local stale = {}
     if not ComponentSelected("FrontAPC.KeelDeck") then
@@ -2838,9 +2878,11 @@ function PostSetup()
     if server and (not InstallHostConfig() or not InstallFrontSensorFragment()) then
         return false
     end
-    -- FrontAPC's own KeelBase (kbase01): its fragment and database ports; fs01 is pointed at it
-    -- once the service runs (DefaultArchiveToKeelBase).
-    if server and not InstallKeelBase() then
+    -- Clean up built-in KeelBase files left by earlier FrontAPC builds (while keeping Data\kbase01).
+    if server and not RemoveRetiredKeelBaseHost() then
+        return false
+    end
+    if ComponentSelected("FrontAPC.KeelDeck") and not RemoveRetiredKeelBaseDeck() then
         return false
     end
 
@@ -2899,17 +2941,13 @@ function PostSetup()
         -- claim a working install.
         if not ServiceStaysRunning(_serviceName) then
             installx.LogPrint("Service " .. _serviceName .. " did not stay running; FrontAPC uses TCP ports "
-                              .. "7840-7845 (control 7840, events 7841, kbase01 7842-7844, fs01 " .. FS_PORT
+                              .. "7840, 7841 and " .. FS_PORT .. " (control 7840, events 7841, fs01 " .. FS_PORT
                               .. "), check whether another program holds one of them")
             ErrorHint(string.format(_strResource.SERVICE_NOT_STARTED, _serviceName,
                                     tostring(installx.ServiceState(_serviceName)), Join(_dirHost, "log")))
             return false
         end
-        local archived, archiveError = DefaultArchiveToKeelBase()
-        if not archived then
-            ErrorHint(archiveError)
-            return false
-        end
+        CleanupRetiredKeelBaseArchive()
     end
 
     InstallShortcuts()

@@ -218,8 +218,8 @@ local CLIENT_PROGRAMS = {
     {"FrontAPC.KeelDeck", "Deck\\KeelDeck.exe"}, {"FrontAPC.Modeler", "Modeler\\FrontSensor.exe"},
     {"FrontAPC.Tools", "Tools\\frontsensorctrl.exe"}, {"FrontAPC.Tools", "Tools\\frontsensor_paracmp.exe"},
 }
--- The protected KeelBase worker runs from modules\KeelBase\guarded\release\ (its launcher and a
--- KeelHost copy of its own).
+-- Also stop legacy KeelBase guarded worker processes in case an installation predates the removal
+-- of the built-in KeelBase bundle.
 local HOST_PROGRAMS = {"KeelHost.exe", "HostVM.exe", "modules\\FrontSensor\\frontsensor_scripthost.exe",
                        "modules\\KeelBase\\guarded\\release\\keelbaseguard.exe",
                        "modules\\KeelBase\\guarded\\release\\KeelHost.exe"}
