@@ -560,7 +560,10 @@ for _, components in ipairs({"TaijiMPC.KeelHost", "Tool.RUS"}) do
 end
 scenario({args = {s = true, components = "Tool.RUS"}, installed = {"Common.Runtime"}})
 StartSetup()
-check(indexOf(OPENED) == nil and unzipped ~= nil, "not created without TaijiHost6")
+check(indexOf(OPENED) == nil and unzipped ~= nil, "not created without TaijiHost6 and the client")
+scenario({args = {s = true, components = "TaijiMPC.TaijiMPC6"}, rootExists = false})
+StartSetup()
+check(count_of(OPENED) == 1 and not ComponentSelected("TaijiMPC.KeelHost"), "created for the client alone")
 -- On a fresh install a site's projects directory is refused in PostSetup: setup fails before the
 -- service is installed.
 scenario({rootExists = false, unsafe = {ROOT .. "\\MyProjects"}, info = {projects_dir = "../MyProjects"}})

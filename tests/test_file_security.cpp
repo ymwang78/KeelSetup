@@ -612,8 +612,11 @@ TEST_F(SecureDirectoryFixture, HardenedProjectsBecomeModifiable) {
     ASSERT_TRUE(makeJunction(dir + L"\\p1\\junction", secret));
     const auto siteBefore = daclSddl(site), keepBefore = daclSddl(site + L"\\keep.txt"), secretBefore = daclSddl(secret + L"\\file");
     EXPECT_EQ(restoreInheritance(dir).restored, 1);
-    for (int run = 0; run < 2; ++run)
-        ASSERT_TRUE(allowUsersModify(dir, true).ok);
+    ASSERT_TRUE(CreateHardLinkW((dir + L"\\p1\\hard").c_str(), (secret + L"\\file").c_str(), nullptr));
+    ASSERT_TRUE(allowUsersModify(dir, true).ok);
+    const auto once = daclSddl(dir + L"\\p1") + daclSddl(dir + L"\\p1\\py\\main.py");
+    ASSERT_TRUE(allowUsersModify(dir, true).ok);
+    EXPECT_EQ(daclSddl(dir + L"\\p1") + daclSddl(dir + L"\\p1\\py\\main.py"), once);
     EXPECT_FALSE(summarize(dir).isProtected);
     HANDLE user = ordinaryUser();
     auto canOpen = [&](const std::wstring& path, DWORD access, DWORD disposition) {
@@ -635,8 +638,11 @@ TEST_F(SecureDirectoryFixture, HardenedProjectsBecomeModifiable) {
     EXPECT_EQ(daclSddl(site + L"\\keep.txt"), keepBefore);
     EXPECT_EQ(daclSddl(secret + L"\\file"), secretBefore);
     // One an ordinary user made first is taken as it is.
-    setSecurity(dir, L"O:BU", OWNER_SECURITY_INFORMATION);
-    EXPECT_TRUE(allowUsersModify(dir, true).ok);
+    const auto theirs = base + L"\\theirs";
+    ASSERT_TRUE(CreateDirectoryW(theirs.c_str(), nullptr));
+    setSecurity(theirs, L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_TRUE(allowUsersModify(theirs, true).ok);
+    EXPECT_EQ(summarize(theirs).users & file_security::kUsersModify, file_security::kUsersModify);
 }
 
 TEST_F(SecureDirectoryFixture, RestrictedUserAfterRestore) {

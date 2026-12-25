@@ -2062,7 +2062,7 @@ function PrepareInstall()
     end
     -- Selected or not: an earlier version hardened every one it installed.
     RestoreVendorDirectories(_dirCompany)
-    OpenProjectsDirectory(_dirCompany, ComponentSelected("TaijiMPC.KeelHost"))
+    OpenProjectsDirectory(_dirCompany, ComponentSelected("TaijiMPC.KeelHost") or ComponentSelected("TaijiMPC.TaijiMPC6"))
 
     installx.DuiProgress("installprogress", 4, _strResource.STOPPING_SERVICES)
     local stopOk, stopErr = StopSelectedComponents()
