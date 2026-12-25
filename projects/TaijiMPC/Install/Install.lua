@@ -414,11 +414,7 @@ local function StartHostSetup()
         ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
         return false
     end
-    local ready, problem, code = installx.PrepareDataClientLogs(_dirCompany)
-    if not ready then
-        ErrorHint("TaiJiDataClient: " .. tostring(problem) .. " (" .. tostring(code) .. ")")
-        return false
-    end
+    RestoreVendorDirectories(_dirCompany)
     local old, new = _dirCompany .. "\\HostVM5", _dirCompany .. "\\TaijiHost5"
     local migrating = installx.FilePathExists(old) and not installx.FilePathExists(current)
     if migrating and not installx.FilePathSecure(old, true, {"keelhost.d", "hostvm.d"}) then

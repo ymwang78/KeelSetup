@@ -89,6 +89,30 @@ function RunDataCollectorBatch(root, remove)
     return false
 end
 
+-- Components packed unchanged from the Taiji release server; others maintain them. Setup never sets
+-- permissions on their directories, which keep what they inherit from the install root. Earlier
+-- installers did harden them, and the listed subdirectories (parents first): undo that, and only
+-- that. Permissions the site set itself stay. A failure is logged and does not stop the setup.
+VENDOR_DIRECTORIES = {
+    {name = "TaiJiDataSvc", subdirs = {"data"}},
+    {name = "TaiJiDataClient", subdirs = {"log", "log\\datacollector", "log\\dataviewer"}},
+    {name = "TaiJiPYSim"},
+    {name = "Tools"},
+}
+
+function RestoreVendorDirectories(root)
+    for _, dir in ipairs(VENDOR_DIRECTORIES) do
+        local path = root .. "\\" .. dir.name
+        local restored, problem, code = installx.FilePathRestoreInheritance(path, dir.subdirs)
+        if restored > 0 then
+            installx.LogPrint("Inherited permissions restored: " .. path .. " (" .. restored .. " directories)")
+        end
+        if problem then
+            installx.LogPrint("WARNING: cannot restore inherited permissions of " .. problem .. ", error " .. tostring(code))
+        end
+    end
+end
+
 function RunBatchFile(batchPath, waitSeconds)
     if not installx.FilePathExists(batchPath) then
         installx.LogPrint("Skip missing batch file: " .. batchPath)

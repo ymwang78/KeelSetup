@@ -340,57 +340,103 @@ TEST_F(SecureDirectoryFixture, SystemOwnedRootBypassesFastPathAndNormalizesOwner
     EXPECT_TRUE(file_security::isDirectoryAlreadySecured(dir, true, {}));
 }
 
-TEST_F(SecureDirectoryFixture, CollectorCanRotateFilesButCannotReplaceDirectoriesOrCode) {
-    const auto client = base + L"\\TaiJiDataClient";
-    const auto log = client + L"\\log";
-    const auto sink = log + L"\\datacollector";
-    writeFile(client + L"\\config.ini");
-    writeFile(sink + L"\\existing.log");
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        auto result = prepareDataClientLogs(base);
-        ASSERT_TRUE(result.ok) << result.error;
-        EXPECT_TRUE(file_security::isPathAlreadySecured(client, true));
-        EXPECT_TRUE(file_security::isPathAlreadySecured(log, true));
-        for (const auto& dir : {sink, log + L"\\dataviewer"}) {
-            const auto mask = summarize(dir).users;
-            EXPECT_TRUE(mask & FILE_ADD_FILE);
-            EXPECT_EQ(mask & (FILE_ADD_SUBDIRECTORY | DELETE | WRITE_DAC | WRITE_OWNER), 0u);
+namespace {
+
+// What earlier installers gave TaiJiDataClient\log\datacollector and log\dataviewer.
+const wchar_t* const kLogSinkSddl =
+    L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OIIO;0x1301bf;;;BU)";
+
+std::wstring daclSddl(const std::wstring& path)
+{
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    EXPECT_EQ(GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                    nullptr, nullptr, &descriptor), (DWORD)ERROR_SUCCESS);
+    LPWSTR text = nullptr;
+    EXPECT_TRUE(ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1,
+                                                                    DACL_SECURITY_INFORMATION, &text, nullptr));
+    std::wstring result = text ? text : L"";
+    LocalFree(text);
+    LocalFree(descriptor);
+    return result;
+}
+
+}  // namespace
+
+// The trees earlier installers hardened end up with exactly the permissions of a tree that was
+// never touched, files and private subdirectories included.
+TEST_F(SecureDirectoryFixture, RestoredTreesMatchUntouchedOnes) {
+    // C:\ as Windows sets it up: Users read, and may add files and directories.
+    // (Without CREATOR OWNER: the hardening made Administrators the owner, which stays.)
+    setSecurity(base, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    const std::vector<std::wstring> dirs = {L"", L"\\data", L"\\data\\base", L"\\log", L"\\log\\datacollector"};
+    const std::vector<std::wstring> files = {L"\\config.ini", L"\\data\\base\\1", L"\\log\\datacollector\\a.log"};
+    const auto plain = base + L"\\plain", client = base + L"\\client";
+    for (const auto& root : {plain, client})
+        for (const auto& file : files) writeFile(root + file);
+    ASSERT_TRUE(secureDirectory(client, true, {L"data"}).ok);
+    ASSERT_TRUE(secureDirectory(client + L"\\log", true).ok);
+    ASSERT_TRUE(secureDirectory(client + L"\\log\\datacollector", true).ok);
+    setSecurity(client + L"\\log\\datacollector", kLogSinkSddl,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    EXPECT_EQ(summarize(client + L"\\data\\base\\1").users, 0u);
+
+    auto result = restoreInheritance(client, {L"data", L"log", L"log\\datacollector", L"log\\missing"});
+    EXPECT_EQ(result.error, (DWORD)ERROR_SUCCESS);
+    EXPECT_EQ(result.restored, 4);
+    for (const auto& list : {dirs, files})
+        for (const auto& item : list) {
+            EXPECT_FALSE(summarize(client + item).isProtected);
+            EXPECT_EQ(daclSddl(client + item), daclSddl(plain + item)) << std::filesystem::path(item).string();
         }
-        writeFile(sink + L"\\new.log");
-        for (const auto* name : {L"\\existing.log", L"\\new.log"}) {
-            auto mask = summarize(sink + name).users;
-            EXPECT_TRUE(mask & FILE_WRITE_DATA);
-            EXPECT_TRUE(mask & DELETE);
-        }
+    EXPECT_TRUE(summarize(client).users & FILE_ADD_FILE);
+    EXPECT_EQ(restoreInheritance(client, {L"data", L"log", L"log\\datacollector"}).restored, 0);  // nothing left to do
+}
+
+// A run the installer did not finish left its staging DACL.
+TEST_F(SecureDirectoryFixture, InterruptedHardeningIsRestored) {
+    for (bool users : {true, false}) {
+        const auto dir = base + (users ? L"\\staged1" : L"\\staged0");
+        writeFile(dir + L"\\file");
+        setSecurity(dir, file_security::stagingSecurityDescriptorSddl(users).c_str(),
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+        EXPECT_EQ(restoreInheritance(dir).restored, 1);
+        EXPECT_FALSE(summarize(dir).isProtected);
     }
 }
 
-TEST_F(SecureDirectoryFixture, RestrictedUserCanWriteLogsOnlyAndSetupCanRunAgain) {
-    const auto client = base + L"\\TaiJiDataClient";
-    ASSERT_TRUE(prepareDataClientLogs(base).ok);
-    HANDLE original = nullptr, restricted = nullptr;
-    ASSERT_TRUE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &original));
-    BYTE buffer[SECURITY_MAX_SID_SIZE];
-    DWORD size = sizeof(buffer);
-    ASSERT_TRUE(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, buffer, &size));
-    SID_AND_ATTRIBUTES disable{buffer, 0};
-    BOOL created = CreateRestrictedToken(original, DISABLE_MAX_PRIVILEGE, 1, &disable, 0, nullptr,
-                                         0, nullptr, &restricted);
-    CloseHandle(original);
-    ASSERT_TRUE(created);
-    BOOL impersonated = ImpersonateLoggedOnUser(restricted);
-    CloseHandle(restricted);
-    ASSERT_TRUE(impersonated);
-    for (const auto* name : {L"datacollector", L"dataviewer"}) {
-        const auto file = client + L"\\log\\" + name + L"\\ordinary.log";
-        std::ofstream output(file);
-        EXPECT_TRUE(output.good()) << GetLastError();
-        output << "test";
+// Permissions the site chose, protected or not, are not an installer's and stay as they are.
+TEST_F(SecureDirectoryFixture, SitePermissionsAreNotRestored) {
+    const auto custom = base + L"\\custom", granted = base + L"\\granted", missing = base + L"\\missing";
+    writeFile(custom + L"\\file");
+    writeFile(granted + L"\\file");
+    setSecurity(custom, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    setSecurity(granted, L"D:(A;OICI;0x1301bf;;;BU)", DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION);
+    for (const auto& dir : {custom, granted}) {
+        const auto before = daclSddl(dir), file = daclSddl(dir + L"\\file");
+        auto result = restoreInheritance(dir);
+        EXPECT_EQ(result.restored, 0);
+        EXPECT_EQ(result.error, (DWORD)ERROR_SUCCESS);
+        EXPECT_EQ(daclSddl(dir), before);
+        EXPECT_EQ(daclSddl(dir + L"\\file"), file);
     }
-    EXPECT_FALSE(std::ofstream(client + L"\\code.dll").good());
-    EXPECT_FALSE(CreateDirectoryW((client + L"\\log\\datacollector\\other").c_str(), nullptr));
-    ASSERT_TRUE(RevertToSelf());
-    ASSERT_TRUE(prepareDataClientLogs(base).ok);
+    EXPECT_EQ(restoreInheritance(missing).error, (DWORD)ERROR_SUCCESS);
+    EXPECT_EQ(GetFileAttributesW(missing.c_str()), INVALID_FILE_ATTRIBUTES);
+}
+
+// A hardened directory next to a restored one, and one behind a junction, keep their protection.
+TEST_F(SecureDirectoryFixture, RestoreLeavesOwnComponentsAndLinkTargets) {
+    const auto own = base + L"\\TaijiHost6", vendor = base + L"\\Tools", link = base + L"\\link";
+    writeFile(own + L"\\TaijiHost.exe");
+    writeFile(vendor + L"\\RUS_TJC.exe");
+    ASSERT_TRUE(secureDirectory(own, true).ok);
+    ASSERT_TRUE(secureDirectory(vendor, true).ok);
+    ASSERT_TRUE(makeJunction(link, own));
+    EXPECT_EQ(restoreInheritance(link).restored, 0);
+    EXPECT_EQ(restoreInheritance(vendor).restored, 1);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(own, true));
+    EXPECT_FALSE(summarize(vendor).isProtected);
 }
 
 #ifndef USE_GTEST_MAIN

@@ -192,6 +192,7 @@ local function makeState(opts)
     end
 
     local env = setmetatable({}, {__index = _G})
+    assert(loadfile("libsrc/InstallXpress/install_base.lua", "t", env))()
     env.HRootKey = {
         HKEY_CLASSES_ROOT = HKCR,
         HKEY_LOCAL_MACHINE = HKLM,
@@ -314,7 +315,7 @@ local function makeState(opts)
             end
             return regGet(root, path, name)
         end,
-        PrepareDataClientLogs = function() return true end,
+        FilePathRestoreInheritance = function() return 0, nil, 0 end,
         FilePathSecure = function() return true end,
         RegGetDefaultValue = function() return nil end,
         RegSetValue = regSet,
@@ -333,6 +334,25 @@ local function loadScript(path, opts)
 end
 
 local count = 0
+
+-- The third-party directories are never secured; earlier installers' hardening of them is undone.
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {"C:\\TaijiControl"}})
+    local restored = {}
+    env.installx.FilePathSecure = function(path)
+        assert(path:find("^C:\\TaijiControl\\TaijiHost5"), path)
+        return true
+    end
+    env.installx.FilePathRestoreInheritance = function(path, subdirs)
+        table.insert(restored, path:match("[^\\]+$") .. "[" .. table.concat(subdirs or {}, ";") .. "]")
+        return 0, path, 5  -- a failure is logged, not fatal
+    end
+    env.StartSetup()
+    assert(#state.unzipCalls == 1)
+    assert(table.concat(restored, ",") ==
+        "TaiJiDataSvc[data],TaiJiDataClient[log;log\\datacollector;log\\dataviewer],TaiJiPYSim[],Tools[]")
+    count = count + 1
+end
 
 for _, prior in ipairs({"running", "stopped"}) do
     local exe = "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe"

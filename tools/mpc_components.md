@@ -15,3 +15,17 @@
     python KeelSetup/tools/mpc_components.py TaiJiMPC5/bin/Win32 KeelSetup/projects/TaijiMPC/Install/res
     python KeelSetup/tools/mpc_components.py KeelDeck/bin/x64 KeelSetup/projects/TaijiMPC6/Install/res
     python KeelSetup/tests/test_mpc_components.py
+
+## 安装目录权限
+
+| 目录 | 归类 | 安装包的处理 |
+|---|---|---|
+| TaiJiDataSvc（含 data）、TaiJiDataClient（含 log）、TaiJiPYSim、Tools | 第三方：发布服务器官方包 | 不设置权限，继承安装根目录 |
+| Common、Uninstall、WinPy313、TaijiHost6、TaijiMPC6、迁移中的 HostVM / KeelHost、宿主的工程目录 | 自研，或自研与第三方混装 | MPC6 安装包加固：关闭继承，SYSTEM / Administrators 完全控制，Users 只读；keelhost.d、hostvm.d 不给 Users 任何权限 |
+| TaijiHost5、迁移中的 HostVM5 | 自研 | MPC5 安装包按同样方式加固 |
+| 安装根目录 | 共用 | 不加固，新建时也保留 Windows 默认权限 |
+
+第三方目录清单是 libsrc/InstallXpress/install_base.lua 的 VENDOR_DIRECTORIES。旧版安装包加固过这些目录，两个安装包每次运行（不论这次选了哪些组件）都会恢复继承：只处理清单中的目录及列出的子目录，并且只在其权限与旧安装包写入的完全一致时处理；现场自己设置的权限不动，所有者仍是 Administrators，失败只记日志。
+
+- 旧版 MPC6 安装包新建安装根目录时也加固了根目录。升级不改根目录，这类现场的第三方目录恢复继承后仍只得到 Users 只读，需要管理员自行决定是否对根目录本身（不加 /T）执行 icacls C:\TaijiControl /reset。
+- Windows Server 默认不允许普通用户修改管理员创建的文件，因此恢复继承后，普通权限的 DataCollector 可以在目录里新建文件，但仍不能改写安装包解压出来的 config.ini。

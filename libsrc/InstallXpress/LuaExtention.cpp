@@ -858,11 +858,29 @@ static int l_FilePathSecure(lua_State* L)
     return 3;
 }
 
-static int l_PrepareDataClientLogs(lua_State* L)
+// FilePathRestoreInheritance(path[, subdirs]): undoes FilePathSecure on path and the listed
+// subdirectories where their permissions are still exactly an installer's; anything else is left as
+// it is. See restoreInheritance() in FileSecurity.h. Returns how many directories inherit again, and
+// the first path that failed with its Win32 error (nil, 0 when none did).
+static int l_FilePathRestoreInheritance(lua_State* L)
 {
-    auto result = prepareDataClientLogs(Utf82Unicode(luaL_checkstring(L, 1)));
-    lua_pushboolean(L, result.ok);
-    lua_pushstring(L, UnicodeToUtf8(result.problem).c_str());
+    const char* path = luaL_checkstring(L, 1);
+    std::vector<std::wstring> subdirs;
+    if (lua_istable(L, 2)) {
+        const lua_Integer count = luaL_len(L, 2);
+        for (lua_Integer i = 1; i <= count; ++i) {
+            lua_rawgeti(L, 2, i);
+            if (lua_isstring(L, -1))
+                subdirs.push_back(Utf82Unicode(lua_tostring(L, -1)));
+            lua_pop(L, 1);
+        }
+    }
+    RestoreInheritanceResult result = restoreInheritance(Utf82Unicode(path), subdirs);
+    lua_pushinteger(L, result.restored);
+    if (result.error == ERROR_SUCCESS)
+        lua_pushnil(L);
+    else
+        lua_pushstring(L, UnicodeToUtf8(result.problem).c_str());
     lua_pushinteger(L, result.error);
     return 3;
 }
@@ -2099,6 +2117,30 @@ function RunDataCollectorBatch(root, remove)
     return false
 end
 
+-- Components packed unchanged from the Taiji release server; others maintain them. Setup never sets
+-- permissions on their directories, which keep what they inherit from the install root. Earlier
+-- installers did harden them, and the listed subdirectories (parents first): undo that, and only
+-- that. Permissions the site set itself stay. A failure is logged and does not stop the setup.
+VENDOR_DIRECTORIES = {
+    {name = "TaiJiDataSvc", subdirs = {"data"}},
+    {name = "TaiJiDataClient", subdirs = {"log", "log\\datacollector", "log\\dataviewer"}},
+    {name = "TaiJiPYSim"},
+    {name = "Tools"},
+}
+
+function RestoreVendorDirectories(root)
+    for _, dir in ipairs(VENDOR_DIRECTORIES) do
+        local path = root .. "\\" .. dir.name
+        local restored, problem, code = installx.FilePathRestoreInheritance(path, dir.subdirs)
+        if restored > 0 then
+            installx.LogPrint("Inherited permissions restored: " .. path .. " (" .. restored .. " directories)")
+        end
+        if problem then
+            installx.LogPrint("WARNING: cannot restore inherited permissions of " .. problem .. ", error " .. tostring(code))
+        end
+    end
+end
+
 function RunBatchFile(batchPath, waitSeconds)
     if not installx.FilePathExists(batchPath) then
         installx.LogPrint("Skip missing batch file: " .. batchPath)
@@ -2146,7 +2188,7 @@ static const luaL_Reg reglib[] = {
     {"HostVMInfoAttribute", l_HostVMInfoAttribute},
     {"FilePathCreateDirectory", l_FilePathCreateDirectory},
     {"FilePathSecure", l_FilePathSecure},
-    {"PrepareDataClientLogs", l_PrepareDataClientLogs},
+    {"FilePathRestoreInheritance", l_FilePathRestoreInheritance},
     {"FilePathGetSpecialLocation", l_FilePathGetSpecialLocation},
     {"FilePathMkdir", l_FilePathMakeDir},
     {"FilePathSaveResource", l_FilePathSaveResource},

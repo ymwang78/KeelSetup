@@ -488,60 +488,108 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
     return result;
 }
 
-// Keep all executable and configuration directories read-only. Only the two fixed
-// sinks may create files. No create-directory, delete-directory or ACL rights.
-// Repeated installs must not walk user-created files once this DACL is in place.
-inline SecureDirectoryResult prepareDataClientLogs(const std::wstring& root)
+struct RestoreInheritanceResult {
+    int restored = 0;       // directories that inherit their permissions again
+    std::wstring problem;   // the first directory that could not be restored
+    DWORD error = ERROR_SUCCESS;
+};
+
+namespace file_security {
+
+// True when the directory's DACL is protected and is, entry by entry, one that an earlier installer
+// wrote: secureDirectory()'s final or staging DACL (the latter left by an interrupted run), or the
+// one the former log hardening of TaiJiDataClient gave log\datacollector and log\dataviewer.
+inline DWORD hasInstallerDacl(const std::wstring& path, bool& matches)
+{
+    matches = false;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR current = nullptr;
+    DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                                         nullptr, nullptr, &dacl, nullptr, &current);
+    if (status != ERROR_SUCCESS)
+        return status;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    if (dacl != nullptr && GetSecurityDescriptorControl(current, &control, &revision) && (control & SE_DACL_PROTECTED)) {
+        for (const auto& sddl : {securityDescriptorSddl(true), securityDescriptorSddl(false),
+                                 stagingSecurityDescriptorSddl(true), stagingSecurityDescriptorSddl(false),
+                                 std::wstring(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OIIO;0x1301bf;;;BU)")}) {
+            PSECURITY_DESCRIPTOR descriptor = nullptr;
+            if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
+                status = GetLastError();
+                break;
+            }
+            PACL known = nullptr;
+            BOOL present = FALSE, defaulted = FALSE;
+            GetSecurityDescriptorDacl(descriptor, &present, &known, &defaulted);
+            bool same = known->AceCount == dacl->AceCount;
+            for (DWORD i = 0; same && i < known->AceCount; ++i) {
+                ACE_HEADER *a = nullptr, *b = nullptr;
+                same = GetAce(known, i, reinterpret_cast<void**>(&a)) && GetAce(dacl, i, reinterpret_cast<void**>(&b))
+                    && a->AceSize == b->AceSize && memcmp(a, b, a->AceSize) == 0;
+            }
+            LocalFree(descriptor);
+            if (same) {
+                matches = true;
+                break;
+            }
+        }
+    }
+    LocalFree(current);
+    return status;
+}
+
+}  // namespace file_security
+
+// Undoes, for a directory of a third-party component, the hardening earlier installers gave it: path
+// and each of subdirs (paths relative to it, parents before children) whose DACL is one of theirs
+// inherits from its parent again, as does everything below it that is not protected itself. Every
+// other directory keeps its permissions as they are, inherited or set by the site; so do explicit
+// entries of the files and directories below. The owner stays Administrators. A path that is, or
+// leads through, a reparse point is left alone: secureDirectory() never accepted one.
+inline RestoreInheritanceResult restoreInheritance(const std::wstring& path, const std::vector<std::wstring>& subdirs = {})
 {
     using namespace file_security;
-    const std::wstring client = root + L"\\TaiJiDataClient";
-    const std::wstring logs = client + L"\\log";
-    for (const auto& path : {client, logs}) {
-        auto secured = secureDirectory(path, true);
-        if (!secured.ok)
-            return secured;
-    }
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OIIO;0x1301bf;;;BU)",
-            SDDL_REVISION_1, &sd, nullptr))
-        return fail(logs, GetLastError());
-    struct FreeDescriptor {
-        PSECURITY_DESCRIPTOR value;
-        ~FreeDescriptor() { LocalFree(value); }
-    } release{sd};
-    PACL wanted = nullptr;
-    BOOL present = FALSE, defaulted = FALSE;
-    GetSecurityDescriptorDacl(sd, &present, &wanted, &defaulted);
-    for (const auto* name : {L"datacollector", L"dataviewer"}) {
-        const std::wstring path = logs + L"\\" + name;
-        DWORD flags = GetFileAttributesW(path.c_str());
-        if (flags != INVALID_FILE_ATTRIBUTES) {
-            if (!(flags & FILE_ATTRIBUTE_DIRECTORY) || (flags & FILE_ATTRIBUTE_REPARSE_POINT))
-                return fail(path, ERROR_INVALID_DATA);
-            PSECURITY_DESCRIPTOR current = nullptr;
-            PACL acl = nullptr;
-            PSID owner = nullptr;
-            DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, nullptr, &acl, nullptr, &current);
-            if (status != ERROR_SUCCESS)
-                return fail(path, status);
-            FreeDescriptor freeCurrent{current};
-            SECURITY_DESCRIPTOR_CONTROL control = 0;
-            DWORD revision = 0;
-            if (owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) && acl &&
-                GetSecurityDescriptorControl(current, &control, &revision) && (control & SE_DACL_PROTECTED) &&
-                acl->AclSize == wanted->AclSize && memcmp(acl, wanted, wanted->AclSize) == 0)
-                continue;
+    RestoreInheritanceResult result;
+    // Children first: while path itself is still protected, no user can put a link in the way.
+    std::vector<std::wstring> targets(subdirs.rbegin(), subdirs.rend());
+    for (auto& sub : targets)
+        sub = path + L"\\" + sub;
+    targets.push_back(path);
+    for (const auto& candidate : targets) {
+        std::wstring target;
+        std::vector<std::wstring> prefixes;
+        DWORD status = splitDrivePath(candidate, target, prefixes) ? ERROR_SUCCESS : ERROR_BAD_PATHNAME;
+        bool matches = status == ERROR_SUCCESS;
+        for (const auto& prefix : prefixes) {
+            DWORD flags = GetFileAttributesW(prefix.c_str());
+            if (flags == INVALID_FILE_ATTRIBUTES) {
+                DWORD error = GetLastError();
+                if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+                    status = error;
+                matches = false;
+                break;
+            }
+            if (!(flags & FILE_ATTRIBUTE_DIRECTORY) || (flags & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                matches = false;
+                break;
+            }
         }
-        auto secured = secureDirectory(path, true);
-        if (!secured.ok)
-            return secured;
-        // Update pre-existing, trusted log files on first migration as well.
-        DWORD status = SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, wanted, nullptr);
-        if (status != ERROR_SUCCESS)
-            return fail(path, status);
+        if (matches)
+            status = hasInstallerDacl(target, matches);
+        if (status == ERROR_SUCCESS && matches) {
+            ACL empty{};  // no explicit entry; only what the parent passes on
+            InitializeAcl(&empty, sizeof(empty), ACL_REVISION);
+            status = SetNamedSecurityInfoW(const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
+                                           DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                           nullptr, nullptr, &empty, nullptr);
+            if (status == ERROR_SUCCESS)
+                ++result.restored;
+        }
+        if (status != ERROR_SUCCESS && result.error == ERROR_SUCCESS) {
+            result.problem = candidate;
+            result.error = status;
+        }
     }
-    return {true, {}, ERROR_SUCCESS};
+    return result;
 }
