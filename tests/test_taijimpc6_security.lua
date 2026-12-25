@@ -24,7 +24,7 @@ local DEFAULT_INFO = {projects_dir = "../TaiJiMPC_Projects", metadb_path = "../T
 
 local root, installed, missing, args, files, registry, commands, logs, errors, failed, unzipped, unzipDir
 local rootExists, unsafe, hostInfo, chosenPath
-local createWorks, restoreFails = true, false
+local createWorks, restoreFails, rootHardened, dataShell = true, false, false, false
 -- The state of each service this setup started or stopped (nil: never; read as no such service).
 -- PostSetup confirms a host service it switched to TaijiHost.exe runs before the legacy files go.
 local serviceStates = {}
@@ -169,7 +169,7 @@ installx = {
     ProcessKill = function(name) table.insert(commands, "kill " .. name) return true end,
     ProcessStopAtPath = function(path) table.insert(commands, "stoppath " .. path) return true, 0 end,
     FilePathMkdir = function() return true end,
-    FilePathIsHardened = function() return false end,
+    FilePathIsHardened = function(path) return path == root and rootHardened end,
     FilePathCreateInheriting = function(path)
         table.insert(commands, "create " .. path)
         if not createWorks then return false, path, 5 end
@@ -188,6 +188,10 @@ installx = {
     FileReadText = function() return nil, 2 end,
     FileWriteText = function() return true, 0 end,
     HostVMPyVmPaths = function() return {} end,
+    FilePathListDirs = function(dir)
+        if lower(dir) == lower(root .. "\\TaiJiDataSvc") and not dataShell then return {"bin", "data"} end
+        return {}
+    end,
     FilePathListFiles = function(dir)
         if lower(dir) == lower(root .. "\\TaijiHost6\\keelhost.d") then return {"100-tjsysid.xml"} end
         return {}
@@ -347,6 +351,26 @@ scenario()
 StartSetup()
 check(unzipped ~= nil and failed == nil and table.concat(logs, "\n"):find("WARNING: cannot restore", 1, true) ~= nil, "failed restore logged")
 restoreFails = false
+
+-- A root an earlier version hardened is opened after our installed directories, selected or not, and
+-- the data directory are secured, and before the third-party ones are restored.
+rootHardened = true
+scenario({installed = {"Common.Runtime", "Common.WinPy313", "DataService.Svr"}, args = {components = "Tool.RUS"}})
+StartSetup()
+local opened = indexOf("restore " .. ROOT .. "[]")
+check(opened ~= nil and indexOf("secure " .. ROOT .. "\\WinPy313") < opened
+      and indexOf("secure " .. ROOT .. "\\TaiJiDataSvc\\data private") < opened
+      and opened < indexOf("restore " .. ROOT .. "\\TaiJiDataSvc[]") and securedFirst(), "hardened root opened: " .. secured())
+rootHardened = false
+
+-- The empty TaiJiDataSvc a failed setup left does not count as installed.
+dataShell = true
+scenario({installed = {"Common.Runtime", "DataService.Svr"}, args = {components = "DataService.Svr"}})
+StartSetup()
+local withData = false
+for _, id in ipairs(unzipped or {}) do withData = withData or id == 170 end
+check(withData and count_of("secure " .. ROOT .. "\\TaiJiDataSvc\\data private") == 1, "data service installed on retry")
+dataShell = false
 
 -- A drive as the install root is never secured itself.
 scenario({root = "E:", args = {path = "E:\\", components = "Tool.RUS"}})

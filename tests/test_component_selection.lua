@@ -351,6 +351,7 @@ installx = {
         return {}
     end,
     FilePathListDirs = function(dir)
+        if lower(dir) == lower(ROOT .. "\\TaiJiDataSvc") then return {"bin", "data"} end
         return dirSubdirs[lower(dir)] or {}
     end,
     FilePathGetSpecialLocation = function(id)
@@ -1056,6 +1057,12 @@ do
           and not called, "do not run uninstall script for a foreign collector")
     check(runUninstall({serviceSpecs = {[name] = {"running"}}}) == false and called
           and not hasCommand("uninstall_TaiJiDataSvc"), "failed collector removal stops cleanup")
+    -- The uninstaller leaves the collector's directory permissions alone: a file an ordinary user
+    -- created there would make FilePathSecure refuse and the removal fail.
+    RunDataCollectorBatch = function() called = true return true end
+    called = false
+    check(runUninstall({serviceSpecs = {[name] = {"running"}}}) ~= false and called and not hasCommand("secure "),
+          "uninstall does not secure TaiJiDataClient")
     RunDataCollectorBatch = original
 end
 

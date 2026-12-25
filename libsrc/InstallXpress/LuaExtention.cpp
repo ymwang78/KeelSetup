@@ -2174,15 +2174,28 @@ function RestoreVendorDirectories(root)
     end
 end
 
--- A new TaiJiDataSvc: data gives Users no access before the archive fills it. An existing one is
+-- True when TaiJiDataSvc is there, except for the empty directory a setup that failed before
+-- extracting it left (PrepareDataServiceDirectory). One that cannot be listed counts as installed:
+-- it may hold a database.
+function DataServiceInstalled(root)
+    local path = root .. "\\TaiJiDataSvc"
+    if not installx.FilePathExists(path) then return false end
+    local files, dirs = installx.FilePathListFiles(path), installx.FilePathListDirs(path)
+    if not files or not dirs or #files > 0 or #dirs > 1 then return true end
+    if #dirs == 0 then return false end
+    if dirs[1]:lower() ~= "data" then return true end
+    files, dirs = installx.FilePathListFiles(path .. "\\data"), installx.FilePathListDirs(path .. "\\data")
+    return not files or not dirs or #files > 0 or #dirs > 0
+end
+
+-- A new TaiJiDataSvc: data gives Users no access before the archive fills it. An installed one is
 -- left as it is. Returns true, or false, the refused path and the Win32 error.
 function PrepareDataServiceDirectory(root)
+    if DataServiceInstalled(root) then return true end
     local path = root .. "\\TaiJiDataSvc"
-    if installx.FilePathExists(path) then return true end
     local ok, problem, code = installx.FilePathCreateInheriting(path)
     if ok then ok, problem, code = installx.FilePathSecure(path .. "\\data", false) end
     if ok then return true end
-    installx.FilePathDelete(path)  -- else the next run takes it for an installed data service
     return false, problem, code
 end
 
@@ -2201,37 +2214,37 @@ local OWN_DIRECTORIES = {
 -- The install root keeps (or, created here, gets) the permissions Windows gives it, so that the
 -- vendor directories inherit those. Earlier installers hardened a root they created; that is undone
 -- when its permissions are still exactly theirs. Our own directories may have been protected by
--- such a root alone: each that exists, or is named in create (those this run fills), is secured
--- itself first, and if one cannot be, an existing root stays hardened.
+-- such a root alone: each that exists is secured itself first, and if one cannot be, the root stays
+-- hardened. Below any root, those named in create (the ones this run fills) that do not exist yet are
+-- created secured; existing ones below a root that is not hardened stay as they are.
 -- Returns true, or false, the refused path and the Win32 error.
 function PrepareInstallRoot(root, create)
-    local fresh = not installx.FilePathExists(root)
-    if fresh then
+    local hardened, code = false, nil
+    if not installx.FilePathExists(root) then
         installx.LogPrint("Makedir " .. root .. " ...")
         local ok, problem, code = installx.FilePathCreateInheriting(root)
         if not ok then return false, problem, code end
-    else
-        if not root:find("\\", 1, true) then return true end  -- a drive
-        local hardened, code = installx.FilePathIsHardened(root)
+    elseif root:find("\\", 1, true) then  -- not a drive
+        hardened, code = installx.FilePathIsHardened(root)
         if hardened == nil then
             installx.LogPrint("WARNING: cannot read the permissions of " .. root .. ", error " .. tostring(code))
         end
-        if not hardened then return true end
     end
     local wanted = {}
     for _, name in ipairs(create or {}) do wanted[name:lower()] = true end
     for _, dir in ipairs(OWN_DIRECTORIES) do
         local path = root .. "\\" .. dir.name
-        if wanted[dir.name:lower()] or (not fresh and installx.FilePathExists(path)) then
-            local ok, problem, code = installx.FilePathSecure(path, not dir.closed, dir.private)
+        local exists = installx.FilePathExists(path)
+        if (exists and hardened) or (not exists and wanted[dir.name:lower()]) then
+            local ok, problem, err = installx.FilePathSecure(path, not dir.closed, dir.private)
+            if not ok and not exists then return false, problem, err end
             if not ok then
-                if fresh then return false, problem, code end
-                installx.LogPrint("WARNING: " .. root .. " stays hardened, cannot secure " .. tostring(problem) .. ", error " .. tostring(code))
-                return true
+                installx.LogPrint("WARNING: " .. root .. " stays hardened, cannot secure " .. tostring(problem) .. ", error " .. tostring(err))
+                hardened = false
             end
         end
     end
-    if not fresh then RestoreInheritedPermissions(root) end
+    if hardened then RestoreInheritedPermissions(root) end
     return true
 end
 
@@ -2244,6 +2257,9 @@ function RunBatchFile(batchPath, waitSeconds)
     installx.LogPrint("RunBatchFile: " .. command)
     return installx.ProcessExecute(command, false, waitSeconds or 30)
 end
+
+-- Show an error message in the UI error label.
+-- Projects may override this function.
 function ErrorHint(msg)
     installx.LogPrint("[Error] " .. tostring(msg))
     installx.DuiText("errortiplab", tostring(msg))

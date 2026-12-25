@@ -250,6 +250,7 @@ local function makeState(opts)
             return state.dirFiles[norm(path)] or {}
         end,
         FilePathListDirs = function(path)
+            if path:match("[^\\]+$") == "TaiJiDataSvc" then return {"bin", "data"} end
             return state.dirSubdirs[norm(path)] or {}
         end,
         FileReadText = function(path)
@@ -343,7 +344,8 @@ do
     local env, state = loadScript(INSTALL_SCRIPT, {files = {"C:\\TaijiControl"}})
     local restored = {}
     env.installx.FilePathSecure = function(path)
-        assert(path:find("^C:\\TaijiControl\\TaijiHost5") or path == "C:\\TaijiControl\\TaiJiDataSvc\\data", path)
+        assert(path == "C:\\TaijiControl\\TaiJiDataSvc\\data" or not (path == "C:\\TaijiControl"
+            or path:find("TaiJiData", 1, true) or path:find("TaiJiPYSim", 1, true)), path)
         return true
     end
     env.installx.FilePathRestoreInheritance = function(path, subdirs)

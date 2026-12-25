@@ -530,7 +530,8 @@ struct RestoreInheritanceResult {
 
 namespace file_security {
 
-// An open directory. While it is open nobody can rename or delete it or a directory above it.
+// An open directory. While one opened with WRITE_DAC is open nobody can rename or delete it or a
+// directory above it.
 struct PinnedDirectory {
     HANDLE handle = INVALID_HANDLE_VALUE;
     PinnedDirectory() = default;
@@ -540,11 +541,15 @@ struct PinnedDirectory {
 };
 
 // Opens path itself, never what a link there or on the way points at. Leaves pin closed when there
-// is no such directory, or a file or link instead. ERROR_REPARSE_POINT_ENCOUNTERED: a link above it.
+// is no such directory, or a file or link instead. ERROR_REPARSE_POINT_ENCOUNTERED: a link above it,
+// or a SUBST drive, whose directories Windows reports under their real path. Only a handle that may
+// write the DACL keeps others from renaming; a mere look must not fail because someone else can.
 inline DWORD pinDirectory(const std::wstring& path, DWORD access, PinnedDirectory& pin)
 {
     // Without FILE_SHARE_DELETE; that counts only for a handle with a data access right.
-    HANDLE handle = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    const bool exclusive = (access & WRITE_DAC) != 0;
+    HANDLE handle = CreateFileW(path.c_str(), exclusive ? access | FILE_LIST_DIRECTORY : access,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | (exclusive ? 0 : FILE_SHARE_DELETE), nullptr,
                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
@@ -641,7 +646,8 @@ inline bool isRelativeSubpath(const std::wstring& path)
 
 }  // namespace file_security
 
-// True when path is a directory with exactly the DACL secureDirectory(path, true) gives.
+// True when path is a directory with exactly the DACL secureDirectory(path, true) gives, or gave
+// before it was interrupted.
 inline DWORD isHardenedDirectory(const std::wstring& path, bool& hardened)
 {
     using namespace file_security;
@@ -654,7 +660,7 @@ inline DWORD isHardenedDirectory(const std::wstring& path, bool& hardened)
     DWORD status = pinDirectory(target, READ_CONTROL, pin);
     if (status != ERROR_SUCCESS || pin.handle == INVALID_HANDLE_VALUE)
         return status;
-    return hasDacl(pin.handle, {securityDescriptorSddl(true)}, hardened);
+    return hasDacl(pin.handle, {securityDescriptorSddl(true), stagingSecurityDescriptorSddl(true)}, hardened);
 }
 
 // Undoes the hardening earlier installers gave a directory that should not have it: path and each of
@@ -666,12 +672,18 @@ inline RestoreInheritanceResult restoreInheritance(const std::wstring& path, con
 {
     using namespace file_security;
     RestoreInheritanceResult result;
+    std::wstring root;
+    std::vector<std::wstring> prefixes;
+    if (!splitDrivePath(path, root, prefixes)) {
+        result.problem = path;
+        result.error = ERROR_BAD_PATHNAME;
+        return result;
+    }
     std::vector<std::wstring> targets(subdirs.rbegin(), subdirs.rend());
     targets.push_back(L"");
     for (const auto& sub : targets) {
-        const std::wstring candidate = sub.empty() ? path : path + L"\\" + sub;
+        const std::wstring candidate = sub.empty() ? root : root + L"\\" + sub;
         std::wstring target;
-        std::vector<std::wstring> prefixes;
         const bool isRoot = &sub == &targets.back();
         DWORD status = (isRoot || isRelativeSubpath(sub)) && splitDrivePath(candidate, target, prefixes)
             ? ERROR_SUCCESS : ERROR_BAD_PATHNAME;

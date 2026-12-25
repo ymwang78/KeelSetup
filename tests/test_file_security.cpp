@@ -380,7 +380,7 @@ TEST_F(SecureDirectoryFixture, RestoredTreesMatchUntouchedOnes) {
     setSecurity(client + L"\\log\\datacollector", kLogSinkSddl,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
 
-    auto result = restoreInheritance(client, {L"log", L"log\\datacollector", L"log\\missing"});
+    auto result = restoreInheritance(client + L"\\", {L"log", L"log\\datacollector", L"log\\missing"});
     EXPECT_EQ(result.error, (DWORD)ERROR_SUCCESS);
     EXPECT_EQ(result.restored, 3);
     for (const auto& list : {dirs, files})
@@ -399,6 +399,9 @@ TEST_F(SecureDirectoryFixture, InterruptedHardeningIsRestored) {
         writeFile(dir + L"\\file");
         setSecurity(dir, (L"O:BA" + file_security::stagingSecurityDescriptorSddl(users).substr(4)).c_str(),
                     OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+        bool hardened = false;
+        EXPECT_EQ(isHardenedDirectory(dir, hardened), (DWORD)ERROR_SUCCESS);
+        EXPECT_EQ(hardened, users);
         // Without Users it may be all that hides a data directory: left closed.
         EXPECT_EQ(restoreInheritance(dir).restored, users ? 1 : 0);
         EXPECT_EQ(summarize(dir).isProtected, !users);
@@ -484,6 +487,41 @@ TEST_F(SecureDirectoryFixture, RestoredRootKeepsProtectedDirectories) {
     EXPECT_EQ(daclSddl(own + L"\\a.dll"), ownBefore);
     EXPECT_TRUE(file_security::isPathAlreadySecured(svc + L"\\data", false));
     EXPECT_EQ(summarize(svc + L"\\data\\pg_hba.conf").users, 0u);
+}
+
+// What that means for an ordinary user: they can add files to a restored vendor directory, but
+// neither read the data directory nor, as on Windows Server, change what the installer extracted.
+TEST_F(SecureDirectoryFixture, RestrictedUserAfterRestore) {
+    setSecurity(base, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    const auto svc = base + L"\\TaiJiDataSvc";
+    writeFile(svc + L"\\config.ini");
+    writeFile(svc + L"\\data\\pg_hba.conf");
+    ASSERT_TRUE(secureDirectory(svc, true, {L"data"}).ok);
+    HANDLE original = nullptr, restricted = nullptr;
+    ASSERT_TRUE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &original));
+    BYTE buffer[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(buffer);
+    ASSERT_TRUE(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, buffer, &size));
+    SID_AND_ATTRIBUTES disable{buffer, 0};
+    BOOL created = CreateRestrictedToken(original, DISABLE_MAX_PRIVILEGE, 1, &disable, 0, nullptr, 0, nullptr, &restricted);
+    CloseHandle(original);
+    ASSERT_TRUE(created);
+    auto canOpen = [&](const std::wstring& path, DWORD access, DWORD disposition) {
+        if (!ImpersonateLoggedOnUser(restricted)) return false;
+        HANDLE file = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr, disposition, 0, nullptr);
+        RevertToSelf();
+        if (file == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(file);
+        return true;
+    };
+    EXPECT_FALSE(canOpen(svc + L"\\before.txt", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_EQ(restoreInheritance(svc).restored, 1);
+    EXPECT_TRUE(canOpen(svc + L"\\after.txt", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_TRUE(canOpen(svc + L"\\config.ini", GENERIC_READ, OPEN_EXISTING));
+    EXPECT_FALSE(canOpen(svc + L"\\config.ini", GENERIC_WRITE, OPEN_EXISTING));
+    EXPECT_FALSE(canOpen(svc + L"\\data\\pg_hba.conf", GENERIC_READ, OPEN_EXISTING));
+    CloseHandle(restricted);
 }
 
 // A user can copy the DACL onto a directory of their own, but not its owner.

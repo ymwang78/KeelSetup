@@ -436,6 +436,7 @@ local COMPONENT_ALIASES = {
 function RefreshInstalledComponents()
     for _, item in ipairs(_order) do
         local present = installx.FilePathExists(_dirCompany .. "\\" .. item.marker) == true
+        if present and item.key == "DataService.Svr" then present = DataServiceInstalled(_dirCompany) end
         if not present and item.key == "TaijiMPC.KeelHost" then
             present = IsLegacyHostVMSite() or installx.FilePathExists(_dirCompany .. "\\KeelHost\\KeelHost.exe")
         end

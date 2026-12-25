@@ -410,6 +410,7 @@ local function StartHostSetup()
         ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(registered), current))
         return false
     end
+    local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
     -- Before the first FilePathSecure, which would create a missing root hardened.
     local rootOk, problem, code = PrepareInstallRoot(_dirCompany,
         {"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim"})
@@ -458,7 +459,7 @@ local function StartHostSetup()
         end
     end
 
-    _installTaiJiDataSvc = not installx.FilePathExists(_dirTaiJiDataSvc)
+    _installTaiJiDataSvc = not DataServiceInstalled(_dirCompany)
     if _installTaiJiDataSvc then
         local dataOk, dataProblem, dataCode = PrepareDataServiceDirectory(_dirCompany)
         if not dataOk then
@@ -476,7 +477,6 @@ local function StartHostSetup()
     installx.DuiVisible("sureportlayout", false)
     installx.DuiVisible("installprogress", true)
 
-	local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
 	local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
 	local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
 	_installWinPy313 = not skipWinPy313

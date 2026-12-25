@@ -7,21 +7,25 @@ local function read(path)
     file:close()
     return text
 end
+-- From the first function on; only the constants before them are laid out differently.
 local function section(text)
-    local first = assert(text:find("-- Components packed unchanged", 1, true))
-    return text:sub(first, assert(text:find("function RunBatchFile", first, true)) - 1)
+    local first = assert(text:find("function DataCollectorRegistration", 1, true))
+    return (text:sub(first):gsub("\n%)LUA\".*", "\n"))
 end
 assert(section(read("libsrc/InstallXpress/install_base.lua")) == section(read("libsrc/InstallXpress/LuaExtention.cpp")),
        "embedded base library differs from install_base.lua")
 
 local ROOT = "C:\\TaijiControl"
 local present, hardened, refused, calls
+local listing = {}  -- directory -> {files, dirs}; false: cannot be listed
 installx = {
     LogPrint = function(text) if text:find("WARNING", 1, true) then table.insert(calls, "warning") end end,
     FilePathExists = function(path) return present[path] == true end,
     FilePathIsHardened = function() if hardened == nil then return nil, 5 end return hardened end,
     FilePathCreateInheriting = function(path) table.insert(calls, "create " .. path) return true end,
-    FilePathDelete = function(path) table.insert(calls, "delete " .. path) return true end,
+    FilePathDelete = function(path) error("deleted " .. path) end,
+    FilePathListFiles = function(path) if listing[path] == false then return nil, 5 end return (listing[path] or {{}})[1] end,
+    FilePathListDirs = function(path) if listing[path] == false then return nil, 5 end return (listing[path] or {{}, {}})[2] end,
     FilePathSecure = function(path, users, private)
         table.insert(calls, "secure " .. path:sub(#ROOT + 2) .. (private and "{" .. table.concat(private, ";") .. "}" or "")
             .. (users and "" or " private"))
@@ -47,24 +51,38 @@ expect(false, "create " .. ROOT .. ",secure Common", run(nil, false, ROOT .. "\\
 -- A root with other permissions, or unreadable ones, is not touched, nor is anything in it.
 expect(true, "", run({"Common", "TaiJiDataSvc\\data"}, false))
 expect(true, "warning", run({"Common"}, nil))
+-- But what the run creates there is secured, and a refusal of that stops the setup.
+expect(true, "secure WinPy313", run({"Common"}, false, nil, {"Common", "WinPy313"}))
+expect(false, "secure WinPy313", run({"Common"}, false, ROOT .. "\\WinPy313", {"Common", "WinPy313", "Tools"}))
 -- A hardened one: what it alone may have protected is secured before it is opened.
 expect(true, "secure Common,secure TaiJiMPC5,secure TaijiHost5{keelhost.d;hostvm.d},secure TaiJiDataSvc\\data private,restore " .. ROOT,
        run({"TaiJiDataSvc\\data", "TaijiHost5", "TaiJiMPC5", "Common", "TaiJiPYSim", "KeelBase"}, true))
 -- It stays hardened when one of them cannot be, and the setup goes on.
 expect(true, "secure Common,warning", run({"Common", "Tools"}, true, ROOT .. "\\Common"))
 -- A drive has no permissions of ours.
-present, calls = {["E:"] = true}, {}
+present, hardened, calls = {["E:"] = true}, true, {}
 assert(PrepareInstallRoot("E:") == true and #calls == 0)
 
--- A new data service; an existing one is left alone; a refused one leaves nothing behind.
+-- A new data service; an installed one is left alone. The empty directory a failed setup left is not
+-- an installed one, so that the next run installs it.
 local SVC = ROOT .. "\\TaiJiDataSvc"
 present, refused, calls = {}, nil, {}
 assert(PrepareDataServiceDirectory(ROOT) == true)
 assert(table.concat(calls, ",") == "create " .. SVC .. ",secure TaiJiDataSvc\\data private")
-present, calls = {[SVC] = true}, {}
-assert(PrepareDataServiceDirectory(ROOT) == true and #calls == 0)
+for _, installed in ipairs({{[SVC] = {{}, {"bin", "data"}}}, {[SVC] = {{"x.bat"}, {}}}, {[SVC] = {{}, {"bin"}}}, {[SVC] = false},
+                            {[SVC] = {{}, {"data"}}, [SVC .. "\\data"] = {{"PG_VERSION"}, {}}},
+                            {[SVC] = {{}, {"data"}}, [SVC .. "\\data"] = {{}, {"base"}}},
+                            {[SVC] = {{}, {"data"}}, [SVC .. "\\data"] = false}}) do
+    present, listing, calls = {[SVC] = true}, installed, {}
+    assert(DataServiceInstalled(ROOT) and PrepareDataServiceDirectory(ROOT) == true and #calls == 0)
+end
+for _, shell in ipairs({{}, {[SVC] = {{}, {"data"}}}}) do
+    present, listing, calls = {[SVC] = true}, shell, {}
+    assert(not DataServiceInstalled(ROOT) and PrepareDataServiceDirectory(ROOT) == true)
+    assert(table.concat(calls, ",") == "create " .. SVC .. ",secure TaiJiDataSvc\\data private")
+end
 present, refused, calls = {}, SVC .. "\\data", {}
-assert(PrepareDataServiceDirectory(ROOT) == false and calls[#calls] == "delete " .. SVC)
+assert(PrepareDataServiceDirectory(ROOT) == false)
 
 calls = {}
 RestoreVendorDirectories(ROOT)
