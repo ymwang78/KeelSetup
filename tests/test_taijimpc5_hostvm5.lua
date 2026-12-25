@@ -320,6 +320,12 @@ local function makeState(opts)
         FilePathIsHardened = function() return false end,
         FilePathRestoreInheritance = function() return 0, nil, 0 end,
         FilePathSecure = function() return true end,
+        FilePathAllowUsersModify = function(path, directory)
+            state.allowed = state.allowed or {}
+            table.insert(state.allowed, path .. (directory and " dir" or " file"))
+            if state.denyAllow then return false, path, 5 end
+            return true
+        end,
         RegGetDefaultValue = function() return nil end,
         RegSetValue = regSet,
         RegDeleteKey = regDeleteKey,
@@ -337,6 +343,19 @@ local function loadScript(path, opts)
 end
 
 local count = 0
+
+-- The client writes its .ini and log as an ordinary user: PostSetup, after the archive was unpacked,
+-- opens exactly these two. A failure is logged and does not stop the setup.
+for _, denied in ipairs({false, true}) do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {"C:\\TaijiControl"}})
+    state.denyAllow = denied
+    env.OnInitialize()
+    pcall(env.PostSetup)
+    local dir = "C:\\TaijiControl\\TaiJiMPC5\\"
+    assert(#state.allowed == 2 and state.allowed[1] == dir .. "TaiJiMPC.ini file" and state.allowed[2] == dir .. "log dir",
+           table.concat(state.allowed, "; "))
+    count = count + 1
+end
 
 -- The third-party directories are never secured (but for a new TaiJiDataSvc\data); earlier
 -- installers' hardening of them is undone.

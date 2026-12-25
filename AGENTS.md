@@ -87,6 +87,7 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 | `FilePathCreateInheriting(path)` | Create `path` and missing parents with inherited permissions; refuses a junction or a directory another user owns on the way: `false, path, win32Error` |
 | `FilePathIsHardened(path)` | Whether `path` has exactly the permissions `FilePathSecure(path, true)` gives, or gave before it was interrupted; `nil, win32Error` when they cannot be read |
 | `FilePathRestoreInheritance(path[, subdirs])` | Undo `FilePathSecure` on `path` and the listed subdirectories (relative, parents first): each whose DACL is still exactly one an installer wrote inherits from its parent again; any other is left as it is. Returns `count, failedPath, win32Error` (`nil, 0` when none failed). For third-party components, see `RestoreVendorDirectories` in `install_base.lua` |
+| `FilePathAllowUsersModify(path, isDirectory)` | Let Users modify that file, or that directory and the files in it, creating it when missing; its parent stays as it is. For what a program writes beside its executable; refuses links, hard linked files and parents another user owns: `false, path, win32Error` |
 | `FilePathCopy(src, dst, overwrite)` | Copy file (returns `ok, win32Error`) |
 | `FilePathMove(src, dst)` | Move/rename a file or directory without following symlinks (returns `ok, win32Error`) |
 | `FilePathListFiles(dir)` | List immediate file names in `dir` (excluding subdirectories) |

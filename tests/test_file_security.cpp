@@ -491,6 +491,88 @@ TEST_F(SecureDirectoryFixture, RestoredRootKeepsProtectedDirectories) {
 
 // What that means for an ordinary user: they can add files to a restored vendor directory, but
 // neither read the data directory nor, as on Windows Server, change what the installer extracted.
+HANDLE ordinaryUser()
+{
+    HANDLE original = nullptr, restricted = nullptr;
+    EXPECT_TRUE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &original));
+    BYTE buffer[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(buffer);
+    EXPECT_TRUE(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, buffer, &size));
+    SID_AND_ATTRIBUTES disable{buffer, 0};
+    EXPECT_TRUE(CreateRestrictedToken(original, DISABLE_MAX_PRIVILEGE, 1, &disable, 0, nullptr, 0, nullptr, &restricted));
+    CloseHandle(original);
+    return restricted;
+}
+
+// TaiJiMPC5 of a hardened installation: its user may save the .ini and write logs, nothing else.
+TEST_F(SecureDirectoryFixture, UsersModifyOnlyWhatIsAllowed) {
+    const auto dir = base + L"\\TaiJiMPC5";
+    writeFile(dir + L"\\TaiJiMPC.exe");
+    writeFile(dir + L"\\TaiJiMPC.ini");
+    writeFile(dir + L"\\log\\old.log");
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    const auto before = daclSddl(dir);
+    for (int run = 0; run < 2; ++run) {
+        ASSERT_TRUE(allowUsersModify(dir + L"\\TaiJiMPC.ini", false).ok);
+        ASSERT_TRUE(allowUsersModify(dir + L"\\log", true).ok);
+    }
+    EXPECT_EQ(daclSddl(dir), before);
+    EXPECT_EQ(summarize(dir + L"\\TaiJiMPC.ini").total, 4);  // the second run adds nothing
+    EXPECT_EQ(summarize(dir + L"\\log").total, 4);
+    HANDLE user = ordinaryUser();
+    auto canOpen = [&](const std::wstring& name, DWORD access, DWORD disposition) {
+        if (!ImpersonateLoggedOnUser(user)) return false;
+        HANDLE file = CreateFileW((dir + name).c_str(), access, FILE_SHARE_READ, nullptr, disposition, 0, nullptr);
+        BOOL saved = TRUE;
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (name == L"\\TaiJiMPC.ini")
+            saved = WritePrivateProfileStringW(L"Multi-Language", L"Language", L"CHINESE", (dir + name).c_str());
+        RevertToSelf();
+        return file != INVALID_HANDLE_VALUE && saved;
+    };
+    EXPECT_TRUE(canOpen(L"\\TaiJiMPC.ini", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
+    EXPECT_TRUE(canOpen(L"\\log\\new.log", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_TRUE(canOpen(L"\\log\\old.log", GENERIC_WRITE | DELETE, OPEN_EXISTING));
+    EXPECT_FALSE(canOpen(L"\\version.dll", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_FALSE(canOpen(L"\\TaiJiMPC.exe", GENERIC_WRITE, OPEN_EXISTING));
+    CloseHandle(user);
+    // Hardening again keeps it: the directory itself is unchanged.
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    EXPECT_NE(summarize(dir + L"\\TaiJiMPC.ini").users & FILE_WRITE_DATA, 0u);
+}
+
+TEST_F(SecureDirectoryFixture, MissingWritableItemsAreCreated) {
+    const auto dir = base + L"\\TaiJiMPC5";
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    ASSERT_TRUE(allowUsersModify(dir + L"\\TaiJiMPC.ini", false).ok);
+    ASSERT_TRUE(allowUsersModify(dir + L"\\log", true).ok);
+    for (const wchar_t* name : {L"\\TaiJiMPC.ini", L"\\log"}) {
+        AceSummary summary = summarize(dir + name);
+        EXPECT_EQ(summary.users, file_security::kUsersModify);
+        EXPECT_EQ(summary.system, (ACCESS_MASK)FILE_ALL_ACCESS);
+        EXPECT_EQ(summary.others, 0u);
+        EXPECT_FALSE(summary.isProtected);
+    }
+}
+
+// Users can put links into a directory they may modify; no permissions reach what those point at.
+TEST_F(SecureDirectoryFixture, AllowingUsersNeverFollowsLinks) {
+    const auto secret = base + L"\\secret", log = base + L"\\inside";
+    writeFile(secret + L"\\file");
+    ASSERT_TRUE(secureDirectory(secret, true).ok);
+    const auto before = daclSddl(secret), fileBefore = daclSddl(secret + L"\\file");
+    ASSERT_TRUE(CreateDirectoryW(log.c_str(), nullptr));
+    ASSERT_TRUE(makeJunction(log + L"\\junction", secret));
+    ASSERT_TRUE(CreateHardLinkW((log + L"\\hard").c_str(), (secret + L"\\file").c_str(), nullptr));
+    EXPECT_TRUE(allowUsersModify(log, true).ok);
+    EXPECT_EQ(allowUsersModify(log + L"\\hard", false).error, (DWORD)ERROR_TOO_MANY_LINKS);
+    EXPECT_EQ(allowUsersModify(log + L"\\junction", true).error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    EXPECT_EQ(allowUsersModify(log + L"\\junction\\file", false).error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    EXPECT_EQ(allowUsersModify(secret + L"\\file", true).error, (DWORD)ERROR_DIRECTORY);
+    EXPECT_EQ(daclSddl(secret), before);
+    EXPECT_EQ(daclSddl(secret + L"\\file"), fileBefore);
+}
+
 TEST_F(SecureDirectoryFixture, RestrictedUserAfterRestore) {
     setSecurity(base, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU)",
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);

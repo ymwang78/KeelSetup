@@ -734,3 +734,127 @@ inline RestoreInheritanceResult restoreInheritance(const std::wstring& path, con
     }
     return result;
 }
+
+namespace file_security {
+
+// Users: Modify, "(M)" of icacls. On a directory for everything below it as well.
+constexpr ACCESS_MASK kUsersModify = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+
+inline DWORD grantUsersModify(HANDLE object, bool directory)
+{
+    const BYTE inherit = directory ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR current = nullptr;
+    DWORD status = GetSecurityInfo(object, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &current);
+    if (status != ERROR_SUCCESS)
+        return status;
+    struct Releaser {
+        void* memory;
+        ~Releaser() { if (memory) LocalFree(memory); }
+    } currentReleaser{current};
+    if (dacl == nullptr)
+        return ERROR_SUCCESS;  // no DACL: everybody may do everything
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+        ACCESS_ALLOWED_ACE* ace = nullptr;
+        if (GetAce(dacl, i, reinterpret_cast<void**>(&ace)) && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE
+            && (ace->Header.AceFlags & ~INHERITED_ACE) == inherit && (ace->Mask & kUsersModify) == kUsersModify
+            && IsWellKnownSid(&ace->SidStart, WinBuiltinUsersSid))
+            return ERROR_SUCCESS;
+    }
+    BYTE users[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(users);
+    if (!CreateWellKnownSid(WinBuiltinUsersSid, nullptr, users, &size))
+        return GetLastError();
+    EXPLICIT_ACCESSW entry{};
+    entry.grfAccessPermissions = kUsersModify;
+    entry.grfAccessMode = GRANT_ACCESS;
+    entry.grfInheritance = inherit;
+    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    entry.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    entry.Trustee.ptstrName = reinterpret_cast<LPWSTR>(users);
+    PACL merged = nullptr;
+    status = SetEntriesInAclW(1, &entry, dacl, &merged);
+    if (status != ERROR_SUCCESS)
+        return status;
+    Releaser mergedReleaser{merged};
+    if (!directory)
+        return SetSecurityInfo(object, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, merged, nullptr);
+    // This directory alone: SetSecurityInfo would walk what is below it, where users may have put links.
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    SECURITY_DESCRIPTOR descriptor;
+    const SECURITY_DESCRIPTOR_CONTROL kept = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
+    if (!GetSecurityDescriptorControl(current, &control, &revision)
+        || !InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION)
+        || !SetSecurityDescriptorDacl(&descriptor, TRUE, merged, FALSE)
+        || !SetSecurityDescriptorControl(&descriptor, kept | SE_DACL_AUTO_INHERIT_REQ, (control & kept) | SE_DACL_AUTO_INHERIT_REQ)
+        || !SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, &descriptor))
+        return GetLastError();
+    return ERROR_SUCCESS;
+}
+
+// Opens the file or directory itself to change its DACL. Refuses a link, and a file with a second
+// name (hard link) elsewhere, which would get the permissions too.
+inline DWORD openForGrant(const std::wstring& path, bool directory, bool create, PinnedDirectory& object)
+{
+    object.handle = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | (directory ? FILE_LIST_DIRECTORY : 0),
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | (directory ? 0 : FILE_SHARE_DELETE), nullptr,
+                                create ? OPEN_ALWAYS : OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (object.handle == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(object.handle, &info))
+        return GetLastError();
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        return ERROR_REPARSE_POINT_ENCOUNTERED;
+    if (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory)
+        return ERROR_DIRECTORY;
+    return directory || info.nNumberOfLinks == 1 ? ERROR_SUCCESS : ERROR_TOO_MANY_LINKS;
+}
+
+}  // namespace file_security
+
+// Adds an entry that lets Users modify one file (its directory stays as it is, so they cannot put
+// another file beside it), or one directory with the files in it. A missing one is created. Every
+// other entry stays. For what a program writes next to its executable. Refuses a link, a hard linked
+// file, and a parent directory that is a link or that another user owns.
+inline SecureDirectoryResult allowUsersModify(const std::wstring& path, bool directory)
+{
+    using namespace file_security;
+    std::wstring target;
+    std::vector<std::wstring> prefixes;
+    if (!splitDrivePath(path, target, prefixes) || prefixes.size() < 2)
+        return fail(path, ERROR_BAD_PATHNAME);
+    for (size_t i = 0; i + 1 < prefixes.size(); ++i) {
+        DWORD status = checkTrustedDirectory(prefixes[i]);
+        if (status != ERROR_SUCCESS)
+            return fail(prefixes[i], status);
+    }
+    if (directory && !CreateDirectoryW(target.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+        return fail(target, GetLastError());
+    PinnedDirectory object;
+    DWORD status = openForGrant(target, directory, !directory, object);
+    if (status == ERROR_SUCCESS)
+        status = grantUsersModify(object.handle, directory);
+    if (status != ERROR_SUCCESS)
+        return fail(target, status);
+    SecureDirectoryResult result;
+    result.ok = true;
+    if (!directory)
+        return result;
+    // Files already there, one by one. A link or hard link a user left is skipped, and so is what is
+    // in use or gone by now.
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW((target + L"\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE)
+        return result;
+    do {
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+            continue;
+        PinnedDirectory file;
+        if (openForGrant(target + L"\\" + data.cFileName, false, false, file) == ERROR_SUCCESS)
+            grantUsersModify(file.handle, false);
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    return result;
+}

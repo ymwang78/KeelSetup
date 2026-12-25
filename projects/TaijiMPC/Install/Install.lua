@@ -1141,7 +1141,20 @@ local function CheckMpc5Python()
     return true
 end
 
+-- TaiJiMPC.exe runs as an ordinary user and writes these beside itself: its settings (recent
+-- projects, language) and log\TaijiMPC-*.log. Only they are opened, after the archive has written
+-- the .ini; in the directory itself users still cannot place a DLL.
+local function AllowClientWrites()
+    for _, item in ipairs({{"TaiJiMPC.ini", false}, {"log", true}}) do
+        local ok, problem, code = installx.FilePathAllowUsersModify(_dirExeHomeDir .. "\\" .. item[1], item[2])
+        if not ok then
+            installx.LogPrint("WARNING: TaiJiMPC5 users cannot write " .. tostring(problem) .. ", error " .. tostring(code))
+        end
+    end
+end
+
 local function FinishHostSetup()
+    AllowClientWrites()
     if not _installWinPy313 and not CheckMpc5Python() then
         return false
     end

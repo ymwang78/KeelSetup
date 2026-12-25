@@ -23,6 +23,7 @@
 | TaiJiDataSvc、TaiJiDataClient（含 log）、TaiJiPYSim | 第三方：发布服务器官方包原样打包 | 不设置权限，继承安装根目录 |
 | TaiJiDataSvc\data | 数据库目录（密码哈希、pg_hba.conf） | 例外：首次安装时设为普通用户不可读；已有的保持现有权限（恢复加固过的根目录之前也会设为不可读） |
 | Common、Uninstall、WinPy313、Tools、TaijiHost6、TaijiMPC6、迁移中的 HostVM / KeelHost、宿主的工程目录 | 按自研处理（含混装目录） | MPC6 安装包加固：关闭继承，SYSTEM / Administrators 完全控制，Users 只读；keelhost.d、hostvm.d 不给 Users 任何权限 |
+| TaiJiMPC5\TaiJiMPC.ini、TaiJiMPC5\log | 客户端以当前用户身份写的配置和日志 | 例外：MPC5 安装包每次安装都给 Users 加“修改”权限，没有就新建。TaiJiMPC5 目录本身不放开，普通用户仍不能往里放 DLL |
 | TaijiHost5、迁移中的 HostVM5 | 自研 | MPC5 安装包按同样方式加固 |
 | 安装根目录 | 共用 | 不加固，新建时也保留 Windows 默认权限 |
 

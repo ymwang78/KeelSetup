@@ -914,6 +914,20 @@ static int l_FilePathRestoreInheritance(lua_State* L)
     return 3;
 }
 
+// FilePathAllowUsersModify(path, isDirectory): lets Users modify that file, or that directory and
+// the files in it, created when missing; nothing around it changes. See allowUsersModify() in
+// FileSecurity.h. Returns true, or false, the refused path and the Win32 error.
+static int l_FilePathAllowUsersModify(lua_State* L)
+{
+    SecureDirectoryResult result = allowUsersModify(Utf82Unicode(luaL_checkstring(L, 1)), lua_toboolean(L, 2) != 0);
+    lua_pushboolean(L, result.ok);
+    if (result.ok)
+        return 1;
+    lua_pushstring(L, UnicodeToUtf8(result.problem).c_str());
+    lua_pushinteger(L, result.error);
+    return 3;
+}
+
 // Unlike recursive FilePathMkdir, this fails if another initialization already owns the marker.
 static int l_FilePathCreateDirectory(lua_State* L)
 {
@@ -2318,6 +2332,7 @@ static const luaL_Reg reglib[] = {
     {"FilePathCreateInheriting", l_FilePathCreateInheriting},
     {"FilePathIsHardened", l_FilePathIsHardened},
     {"FilePathRestoreInheritance", l_FilePathRestoreInheritance},
+    {"FilePathAllowUsersModify", l_FilePathAllowUsersModify},
     {"FilePathGetSpecialLocation", l_FilePathGetSpecialLocation},
     {"FilePathMkdir", l_FilePathMakeDir},
     {"FilePathSaveResource", l_FilePathSaveResource},
