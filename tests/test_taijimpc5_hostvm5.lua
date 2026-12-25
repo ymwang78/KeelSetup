@@ -101,6 +101,7 @@ local function makeState(opts)
         unzipCalls = {},
         shortcuts = {},
         progress = {},
+        logs = {},
         regDeletedKeys = {},
         regDeletedValues = {},
         setupFailed = nil,
@@ -192,6 +193,7 @@ local function makeState(opts)
     end
 
     local env = setmetatable({}, {__index = _G})
+    assert(loadfile("libsrc/InstallXpress/install_base.lua", "t", env))()
     env.HRootKey = {
         HKEY_CLASSES_ROOT = HKCR,
         HKEY_LOCAL_MACHINE = HKLM,
@@ -210,7 +212,7 @@ local function makeState(opts)
         state.errorHint = msg
     end
     env.installx = {
-        LogPrint = function() end,
+        LogPrint = function(line) state.logs[#state.logs + 1] = line end,
         SysACP = function() return 936 end,
         SysGetArg = function(name) return state.args[name] end,
         SetupFailed = function(reason) state.setupFailed = reason return true end,
@@ -249,6 +251,7 @@ local function makeState(opts)
             return state.dirFiles[norm(path)] or {}
         end,
         FilePathListDirs = function(path)
+            if path:match("[^\\]+$") == "TaiJiDataSvc" then return {"bin", "data"} end
             return state.dirSubdirs[norm(path)] or {}
         end,
         FileReadText = function(path)
@@ -314,8 +317,16 @@ local function makeState(opts)
             end
             return regGet(root, path, name)
         end,
-        PrepareDataClientLogs = function() return true end,
+        FilePathCreateInheriting = function() return true end,
+        FilePathIsHardened = function() return false end,
+        FilePathRestoreInheritance = function() return 0, nil, 0 end,
         FilePathSecure = function() return true end,
+        FilePathAllowUsersModify = function(path, directory)
+            state.allowed = state.allowed or {}
+            table.insert(state.allowed, path .. (directory and " dir" or " file"))
+            if state.denyAllow then return false, path, 5 end
+            return true
+        end,
         RegGetDefaultValue = function() return nil end,
         RegSetValue = regSet,
         RegDeleteKey = regDeleteKey,
@@ -333,6 +344,176 @@ local function loadScript(path, opts)
 end
 
 local count = 0
+
+-- The client writes its .ini and log as an ordinary user: PostSetup, after the archive was unpacked,
+-- opens exactly these two. A failure is logged and does not stop the setup.
+for _, denied in ipairs({false, true}) do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {"C:\\TaijiControl"}})
+    state.denyAllow = denied
+    env.OnInitialize()
+    pcall(env.PostSetup)
+    local dir = "C:\\TaijiControl\\TaiJiMPC5\\"
+    assert(#state.allowed == 2 and state.allowed[1] == dir .. "TaiJiMPC.ini file" and state.allowed[2] == dir .. "log dir",
+           table.concat(state.allowed, "; "))
+    local warnings = 0
+    for _, line in ipairs(state.logs) do
+        if line:find("WARNING: TaiJiMPC5 users cannot write", 1, true) then warnings = warnings + 1 end
+    end
+    assert(warnings == (denied and 2 or 0), "warnings " .. warnings)
+    assert(#state.progress > 0 and state.progress[#state.progress].pct == 94, "setup went on")
+    count = count + 1
+end
+
+-- The third-party directories are never secured (but for a new TaiJiDataSvc\data); earlier
+-- installers' hardening of them is undone.
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {"C:\\TaijiControl"}})
+    local restored = {}
+    env.installx.FilePathSecure = function(path)
+        assert(path == "C:\\TaijiControl\\TaiJiDataSvc\\data" or not (path == "C:\\TaijiControl"
+            or path:find("TaiJiData", 1, true) or path:find("TaiJiPYSim", 1, true)), path)
+        return true
+    end
+    env.installx.FilePathRestoreInheritance = function(path, subdirs)
+        table.insert(restored, path:match("[^\\]+$") .. "[" .. table.concat(subdirs or {}, ";") .. "]")
+        return 0, path, 5  -- a failure is logged, not fatal
+    end
+    env.StartSetup()
+    assert(#state.unzipCalls == 1)
+    assert(table.concat(restored, ",") ==
+        "TaiJiDataSvc[],TaiJiDataClient[log;log\\datacollector;log\\dataviewer],TaiJiPYSim[]")
+    count = count + 1
+end
+
+-- A first install creates the root unhardened before any FilePathSecure (which would create it
+-- hardened), and still includes the data service whose directory it prepares.
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {})
+    local calls, present = {}, env.installx.FilePathExists
+    local made = {}
+    env.installx.FilePathExists = function(path) return made[path] or present(path) end
+    env.installx.FilePathCreateInheriting = function(path) table.insert(calls, "create " .. path) made[path] = true return true end
+    env.installx.FilePathSecure = function(path, users)
+        table.insert(calls, "secure " .. path .. (users and "" or " private")) made[path] = true return true
+    end
+    env.installx.FilePathAllowUsersModify = function(path, directory)
+        assert(directory == true) table.insert(calls, "open " .. path) return true
+    end
+    env.StartSetup()
+    local root = "C:\\TaijiControl"
+    local expected = {"create " .. root}
+    for _, name in ipairs({"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim",
+                           "TaiJiMPC5_Projects", "TaijiHost5"}) do
+        table.insert(expected, "secure " .. root .. "\\" .. name)
+    end
+    for _, call in ipairs({"secure " .. root .. "\\TaijiHost5\\keelhost.d private",
+                           "create " .. root .. "\\TaiJiDataClient", "create " .. root .. "\\TaiJiPYSim", "create " .. root .. "\\TaiJiDataSvc",
+                           "secure " .. root .. "\\TaiJiDataSvc\\data private",
+                           "open " .. root .. "\\TaiJiMPC_Projects"}) do table.insert(expected, call) end
+    assert(table.concat(calls, "\n") == table.concat(expected, "\n"), table.concat(calls, "\n"))
+    assert(#state.unzipCalls == 1)
+    for _, prefix in ipairs(state.unzipCalls[1].skip or {}) do assert(prefix ~= "TaiJiDataSvc") end
+    count = count + 1
+end
+
+-- Projects below an unhardened root with something of a user: TaijiHost5's are secured on every
+-- run, which refuses them, for SYSTEM loads them;
+-- TaiJiMPC_Projects, the clients' default directory, is opened to them and never stops the setup.
+for name, stops in pairs({TaiJiMPC5_Projects = true, TaiJiMPC_Projects = false}) do
+    local root = "C:\\TaijiControl"
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {root, root .. "\\" .. name}})
+    env.installx.FilePathCreateInheriting = function(path) assert(path ~= root .. "\\" .. name) return true end
+    env.installx.FilePathSecure = function(path)
+        if path ~= root .. "\\" .. name then return true end
+        assert(stops, path)
+        return false, path .. "\\a.py", 1307
+    end
+    local restoredIt, opened = false, false
+    env.installx.FilePathRestoreInheritance = function(path) restoredIt = restoredIt or path == root .. "\\" .. name return 0, nil, 0 end
+    env.installx.FilePathAllowUsersModify = function(path)
+        if path ~= root .. "\\TaiJiMPC_Projects" then return true end
+        assert(stops or restoredIt) opened = true
+        return false, path, 4390
+    end
+    env.StartSetup()
+    assert(#state.unzipCalls == (stops and 0 or 1) and opened == not stops, name)
+    count = count + 1
+end
+
+local ROOT = "C:\\TaijiControl"
+local function skips(state, name)
+    for _, prefix in ipairs(state.unzipCalls[1].skip or {}) do
+        if prefix == name then return true end
+    end
+    return false
+end
+
+-- An upgrade of a root an earlier version hardened: our directories first, then the root.
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {ROOT, ROOT .. "\\WinPy313", ROOT .. "\\TaiJiDataSvc", ROOT .. "\\TaiJiDataSvc\\data"}})
+    local calls = {}
+    env.installx.FilePathIsHardened = function(path) return path == ROOT end
+    env.installx.FilePathSecure = function(path) table.insert(calls, "secure " .. path) return true end
+    env.installx.FilePathRestoreInheritance = function(path) table.insert(calls, "restore " .. path) return 1, nil, 0 end
+    env.StartSetup()
+    local at = {}
+    for i, call in ipairs(calls) do at[call] = at[call] or i end
+    local opened = assert(at["restore " .. ROOT])
+    assert(at["secure " .. ROOT .. "\\WinPy313"] < opened and at["secure " .. ROOT .. "\\TaiJiDataSvc\\data"] < opened)
+    assert(opened < at["restore " .. ROOT .. "\\TaiJiDataSvc"] and #state.unzipCalls == 1)
+    assert(skips(state, "TaiJiDataSvc"), "installed data service kept")
+    count = count + 1
+end
+
+-- The empty TaiJiDataSvc of a failed run is installed by the next one.
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {ROOT, ROOT .. "\\TaiJiDataSvc"}})
+    env.installx.FilePathListDirs = function(path) return path:match("[^\\]+$") == "TaiJiDataSvc" and {"data"} or {} end
+    env.StartSetup()
+    assert(#state.unzipCalls == 1 and not skips(state, "TaiJiDataSvc"))
+    count = count + 1
+end
+
+-- A directory this run fills that is a link or another user's stops it before anything is stopped.
+for _, name in ipairs({"WinPy313", "TaiJiDataClient", "TaiJiPYSim"}) do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {ROOT, ROOT .. "\\" .. name}})
+    local killed = false
+    env.installx.FilePathCreateInheriting = function(path)
+        if path == ROOT .. "\\" .. name then return false, path, 1307 end
+        return true
+    end
+    env.installx.ProcessKill = function() killed = true return true end
+    assert(env.StartSetup() == false and #state.unzipCalls == 0 and not killed)
+    assert(state.errorHint:find(name, 1, true) and state.errorHint:find("1307", 1, true), state.errorHint)
+    count = count + 1
+end
+
+-- MPC6's host runs, but Common is missing: the directory just created does not count as present.
+do
+    local host = ROOT .. "\\TaijiHost6\\TaijiHost.exe"
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {ROOT, host, ROOT .. "\\WinPy313", ROOT .. "\\WinPy313\\python\\python313.dll"},
+        registry = {["SYSTEM\\CurrentControlSet\\Services\\TaijiHost6"] = {ImagePath = '"' .. host .. '" daemon TaijiHost6'}},
+        services = {TaijiHost6 = "running"},
+    })
+    local made, present = {}, env.installx.FilePathExists
+    env.installx.FilePathExists = function(path) return made[path] or present(path) end
+    env.installx.FilePathSecure = function(path) made[path] = true return true end
+    env.StartSetup()
+    assert(#state.unzipCalls == 1 and skips(state, "WinPy313") and not skips(state, "Common\\hasp"))
+    count = count + 1
+end
+
+-- The uninstaller removes the collector without touching the permissions of its directory.
+do
+    local env = loadScript(UNINSTALL_SCRIPT, {files = {ROOT, ROOT .. "\\TaiJiDataClient"}, services = {TaiJiDataCollector = "running"}})
+    local removed = false
+    env.RunDataCollectorBatch = function(_, remove) removed = remove return true end
+    env.installx.FilePathSecure = function(path) error("secured " .. path) end
+    env.OnInitialize()
+    assert(env.PreSetup() ~= false and removed == true)
+    count = count + 1
+end
 
 for _, prior in ipairs({"running", "stopped"}) do
     local exe = "C:\\TaijiControl\\TaijiHost5\\TaijiHost.exe"

@@ -281,7 +281,10 @@ installx = {
     ProcessStopAtPath = function(path) table.insert(commands, "stoppath " .. path) return true, 0 end,
     FilePathMkdir = function() return true end,
     -- Which directories get secured is tests/test_taijimpc6_security.lua's business.
-    PrepareDataClientLogs = function() return true end,
+    FilePathCreateInheriting = function() return true end,
+    FilePathIsHardened = function() return false end,
+    FilePathRestoreInheritance = function() return 0, nil, 0 end,
+    FilePathAllowUsersModify = function() return true end,
     FilePathSecure = function(path) table.insert(commands, "secure " .. path) return true end,
     HostVMInfoAttribute = function(path, name, element)
         local body = fileText[lower(path)]
@@ -349,6 +352,7 @@ installx = {
         return {}
     end,
     FilePathListDirs = function(dir)
+        if lower(dir) == lower(ROOT .. "\\TaiJiDataSvc") then return {"bin", "data"} end
         return dirSubdirs[lower(dir)] or {}
     end,
     FilePathGetSpecialLocation = function(id)
@@ -1047,6 +1051,45 @@ do
     end
     check(PostSetup() == false, "originally stopped collector failed to start")
     installx.ProcessCaptureOutput = capture
+    -- Not configured yet, its program exits and NSSM pauses: stopped for the upgrade like a running
+    -- one, and "paused" again after the start is what running means for it.
+    scenario(opts)
+    serviceStates[name] = "paused"
+    StartSetup()
+    check(unzipped and hasCommand("net.exe stop " .. name), "paused collector stopped for the upgrade")
+    installx.ProcessCaptureOutput = function(command, wait)
+        if command ~= "net.exe start " .. name then return capture(command, wait) end
+        serviceStates[name] = "paused"
+        return 2, "", false, 0, false
+    end
+    check(PostSetup() ~= false and serviceStates[name] == "paused" and #PendingPausedServices() == 0,
+          "unconfigured collector does not fail setup")
+    scenario(opts)
+    serviceStates[name] = "paused"
+    StartSetup()
+    installx.ProcessCaptureOutput = function(command, wait)
+        if command ~= "net.exe start " .. name then return capture(command, wait) end
+        serviceStates[name] = "running"
+        return nil, 258
+    end
+    check(PostSetup() == false, "collector start command timed out")
+    installx.ProcessCaptureOutput = capture
+    -- The same service paused only for a new WinPy313, or for a setup that is aborted, starts again.
+    local execute = installx.ProcessExecute
+    for _, finish in ipairs({PostSetup, OnInstallAborted}) do
+        scenario({installed = opts.installed, services = {name}, args = {components = "Common.WinPy313"}})
+        serviceStates[name] = "paused"
+        StartSetup()
+        check(serviceStates[name] == "stopped", "paused collector stopped for WinPy313")
+        installx.ProcessExecute = function(command, ...)
+            local ok = execute(command, ...)
+            if command == "net.exe start " .. name then serviceStates[name] = "paused" end
+            return ok
+        end
+        check(finish() ~= false and serviceStates[name] == "paused" and #PendingPausedServices() == 0,
+              "paused collector restored")
+        installx.ProcessExecute = execute
+    end
     local original = RunDataCollectorBatch
     local called = false
     RunDataCollectorBatch = function() called = true return false end
@@ -1054,6 +1097,12 @@ do
           and not called, "do not run uninstall script for a foreign collector")
     check(runUninstall({serviceSpecs = {[name] = {"running"}}}) == false and called
           and not hasCommand("uninstall_TaiJiDataSvc"), "failed collector removal stops cleanup")
+    -- The uninstaller leaves the collector's directory permissions alone: a file an ordinary user
+    -- created there would make FilePathSecure refuse and the removal fail.
+    RunDataCollectorBatch = function() called = true return true end
+    called = false
+    check(runUninstall({serviceSpecs = {[name] = {"running"}}}) ~= false and called and not hasCommand("secure "),
+          "uninstall does not secure TaiJiDataClient")
     RunDataCollectorBatch = original
 end
 

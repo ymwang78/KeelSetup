@@ -340,57 +340,450 @@ TEST_F(SecureDirectoryFixture, SystemOwnedRootBypassesFastPathAndNormalizesOwner
     EXPECT_TRUE(file_security::isDirectoryAlreadySecured(dir, true, {}));
 }
 
-TEST_F(SecureDirectoryFixture, CollectorCanRotateFilesButCannotReplaceDirectoriesOrCode) {
-    const auto client = base + L"\\TaiJiDataClient";
-    const auto log = client + L"\\log";
-    const auto sink = log + L"\\datacollector";
-    writeFile(client + L"\\config.ini");
-    writeFile(sink + L"\\existing.log");
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        auto result = prepareDataClientLogs(base);
-        ASSERT_TRUE(result.ok) << result.error;
-        EXPECT_TRUE(file_security::isPathAlreadySecured(client, true));
-        EXPECT_TRUE(file_security::isPathAlreadySecured(log, true));
-        for (const auto& dir : {sink, log + L"\\dataviewer"}) {
-            const auto mask = summarize(dir).users;
-            EXPECT_TRUE(mask & FILE_ADD_FILE);
-            EXPECT_EQ(mask & (FILE_ADD_SUBDIRECTORY | DELETE | WRITE_DAC | WRITE_OWNER), 0u);
+namespace {
+
+// What earlier installers gave TaiJiDataClient\log\datacollector and log\dataviewer.
+const wchar_t* const kLogSinkSddl =
+    L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OIIO;0x1301bf;;;BU)";
+
+std::wstring daclSddl(const std::wstring& path)
+{
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    EXPECT_EQ(GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                                    nullptr, nullptr, &descriptor), (DWORD)ERROR_SUCCESS);
+    LPWSTR text = nullptr;
+    EXPECT_TRUE(ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1,
+                                                                    DACL_SECURITY_INFORMATION, &text, nullptr));
+    std::wstring result = text ? text : L"";
+    LocalFree(text);
+    LocalFree(descriptor);
+    return result;
+}
+
+}  // namespace
+
+// The trees earlier installers hardened end up with exactly the permissions of a tree that was
+// never touched, files and private subdirectories included.
+TEST_F(SecureDirectoryFixture, RestoredTreesMatchUntouchedOnes) {
+    // C:\ as Windows sets it up: Users read, and may add files and directories.
+    // (Without CREATOR OWNER: the hardening made Administrators the owner, which stays.)
+    setSecurity(base, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    const std::vector<std::wstring> dirs = {L"", L"\\data", L"\\data\\base", L"\\log", L"\\log\\datacollector"};
+    const std::vector<std::wstring> files = {L"\\config.ini", L"\\data\\base\\1", L"\\log\\datacollector\\a.log"};
+    const auto plain = base + L"\\plain", client = base + L"\\client";
+    for (const auto& root : {plain, client})
+        for (const auto& file : files) writeFile(root + file);
+    ASSERT_TRUE(secureDirectory(client, true, {L"private"}).ok);
+    ASSERT_TRUE(secureDirectory(client + L"\\log", true).ok);
+    ASSERT_TRUE(secureDirectory(client + L"\\log\\datacollector", true).ok);
+    setSecurity(client + L"\\log\\datacollector", kLogSinkSddl,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+
+    auto result = restoreInheritance(client + L"\\", {L"log", L"log\\datacollector", L"log\\missing"});
+    EXPECT_EQ(result.error, (DWORD)ERROR_SUCCESS);
+    EXPECT_EQ(result.restored, 3);
+    for (const auto& list : {dirs, files})
+        for (const auto& item : list) {
+            EXPECT_FALSE(summarize(client + item).isProtected);
+            EXPECT_EQ(daclSddl(client + item), daclSddl(plain + item)) << std::filesystem::path(item).string();
         }
-        writeFile(sink + L"\\new.log");
-        for (const auto* name : {L"\\existing.log", L"\\new.log"}) {
-            auto mask = summarize(sink + name).users;
-            EXPECT_TRUE(mask & FILE_WRITE_DATA);
-            EXPECT_TRUE(mask & DELETE);
-        }
+    EXPECT_TRUE(summarize(client).users & FILE_ADD_FILE);
+    EXPECT_EQ(restoreInheritance(client, {L"log", L"log\\datacollector"}).restored, 0);  // nothing left to do
+}
+
+// A run the installer did not finish left its staging DACL.
+TEST_F(SecureDirectoryFixture, InterruptedHardeningIsRestored) {
+    for (bool users : {true, false}) {
+        const auto dir = base + (users ? L"\\staged1" : L"\\staged0");
+        writeFile(dir + L"\\file");
+        setSecurity(dir, (L"O:BA" + file_security::stagingSecurityDescriptorSddl(users).substr(4)).c_str(),
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+        bool hardened = false;
+        EXPECT_EQ(isHardenedDirectory(dir, hardened), (DWORD)ERROR_SUCCESS);
+        EXPECT_EQ(hardened, users);
+        // Without Users it may be all that hides a data directory: left closed.
+        EXPECT_EQ(restoreInheritance(dir).restored, users ? 1 : 0);
+        EXPECT_EQ(summarize(dir).isProtected, !users);
     }
 }
 
-TEST_F(SecureDirectoryFixture, RestrictedUserCanWriteLogsOnlyAndSetupCanRunAgain) {
-    const auto client = base + L"\\TaiJiDataClient";
-    ASSERT_TRUE(prepareDataClientLogs(base).ok);
+// Permissions the site chose, protected or not, are not an installer's and stay as they are.
+TEST_F(SecureDirectoryFixture, SitePermissionsAreNotRestored) {
+    const auto custom = base + L"\\custom", granted = base + L"\\granted", missing = base + L"\\missing";
+    writeFile(custom + L"\\file");
+    writeFile(granted + L"\\file");
+    setSecurity(custom, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    setSecurity(granted, L"D:(A;OICI;0x1301bf;;;BU)", DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION);
+    for (const auto& dir : {custom, granted}) {
+        const auto before = daclSddl(dir), file = daclSddl(dir + L"\\file");
+        auto result = restoreInheritance(dir);
+        EXPECT_EQ(result.restored, 0);
+        EXPECT_EQ(result.error, (DWORD)ERROR_SUCCESS);
+        EXPECT_EQ(daclSddl(dir), before);
+        EXPECT_EQ(daclSddl(dir + L"\\file"), file);
+    }
+    EXPECT_EQ(restoreInheritance(missing).error, (DWORD)ERROR_SUCCESS);
+    EXPECT_EQ(GetFileAttributesW(missing.c_str()), INVALID_FILE_ATTRIBUTES);
+}
+
+// A hardened directory next to a restored one, and one behind a junction, keep their protection.
+TEST_F(SecureDirectoryFixture, RestoreLeavesOwnComponentsAndLinkTargets) {
+    const auto own = base + L"\\TaijiHost6", vendor = base + L"\\Tools", link = base + L"\\link";
+    writeFile(own + L"\\TaijiHost.exe");
+    writeFile(vendor + L"\\RUS_TJC.exe");
+    ASSERT_TRUE(secureDirectory(own, true).ok);
+    ASSERT_TRUE(secureDirectory(vendor, true).ok);
+    ASSERT_TRUE(makeJunction(link, own));
+    EXPECT_EQ(restoreInheritance(link).restored, 0);
+    EXPECT_EQ(restoreInheritance(vendor).restored, 1);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(own, true));
+    EXPECT_FALSE(summarize(vendor).isProtected);
+    // The link as a subdirectory, and on the way to one.
+    writeFile(own + L"\\sub\\file");
+    ASSERT_TRUE(secureDirectory(own + L"\\sub", true).ok);
+    EXPECT_EQ(restoreInheritance(base, {L"link"}).restored, 0);
+    auto through = restoreInheritance(link + L"\\sub");
+    EXPECT_EQ(through.restored, 0);
+    EXPECT_EQ(through.error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(own + L"\\sub", true));
+    // Names that lead out of the directory.
+    for (const wchar_t* bad : {L"..\\TaijiHost6", L"a\\..\\..\\TaijiHost6", L"", L".", L"\\x", L"x\\", L"C:"}) {
+        auto refused = restoreInheritance(vendor, {bad});
+        EXPECT_EQ(refused.restored, 0);
+        EXPECT_EQ(refused.error, (DWORD)ERROR_BAD_PATHNAME);
+    }
+    EXPECT_TRUE(file_security::isPathAlreadySecured(own, true));
+}
+
+// Opening a hardened root to its vendor directories leaves what is protected itself protected:
+// our components, and the data directory Users cannot read. Explicit entries below stay.
+TEST_F(SecureDirectoryFixture, RestoredRootKeepsProtectedDirectories) {
+    setSecurity(base, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    const auto root = base + L"\\root", own = root + L"\\Common", svc = root + L"\\TaiJiDataSvc";
+    ASSERT_TRUE(secureDirectory(root, true).ok);
+    writeFile(own + L"\\a.dll");
+    writeFile(svc + L"\\bin\\pg_ctl.exe");
+    writeFile(svc + L"\\data\\pg_hba.conf");
+    writeFile(svc + L"\\site.txt");
+    ASSERT_TRUE(secureDirectory(own, true).ok);
+    ASSERT_TRUE(secureDirectory(svc, true, {L"data"}).ok);
+    setSecurity(svc + L"\\site.txt", L"D:(A;;FA;;;WD)", DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION);
+    bool hardened = false;
+    EXPECT_EQ(isHardenedDirectory(root, hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_TRUE(hardened);
+    EXPECT_EQ(isHardenedDirectory(svc + L"\\data", hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_FALSE(hardened);
+    const auto ownBefore = daclSddl(own + L"\\a.dll");
+    EXPECT_EQ(restoreInheritance(root).restored, 1);
+    EXPECT_EQ(restoreInheritance(svc).restored, 1);
+    EXPECT_EQ(isHardenedDirectory(root, hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_FALSE(hardened);
+    EXPECT_TRUE(summarize(svc + L"\\bin").users & FILE_ADD_FILE);
+    EXPECT_EQ(summarize(svc + L"\\site.txt").others, (ACCESS_MASK)FILE_ALL_ACCESS);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(own, true));
+    EXPECT_EQ(daclSddl(own + L"\\a.dll"), ownBefore);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(svc + L"\\data", false));
+    EXPECT_EQ(summarize(svc + L"\\data\\pg_hba.conf").users, 0u);
+}
+
+// What that means for an ordinary user: they can add files to a restored vendor directory, but
+// neither read the data directory nor, as on Windows Server, change what the installer extracted.
+HANDLE ordinaryUser()
+{
+    HANDLE original = nullptr, restricted = nullptr;
+    EXPECT_TRUE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &original));
+    BYTE buffer[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof(buffer);
+    EXPECT_TRUE(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, buffer, &size));
+    SID_AND_ATTRIBUTES disable{buffer, 0};
+    EXPECT_TRUE(CreateRestrictedToken(original, DISABLE_MAX_PRIVILEGE, 1, &disable, 0, nullptr, 0, nullptr, &restricted));
+    CloseHandle(original);
+    return restricted;
+}
+
+// TaiJiMPC5 of a hardened installation: its user may save the .ini and write logs, nothing else.
+TEST_F(SecureDirectoryFixture, UsersModifyOnlyWhatIsAllowed) {
+    const auto dir = base + L"\\TaiJiMPC5";
+    writeFile(dir + L"\\TaiJiMPC.exe");
+    writeFile(dir + L"\\TaiJiMPC.ini");
+    writeFile(dir + L"\\log\\old.log");
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    const auto before = daclSddl(dir);
+    for (int run = 0; run < 2; ++run) {
+        ASSERT_TRUE(allowUsersModify(dir + L"\\TaiJiMPC.ini", false).ok);
+        ASSERT_TRUE(allowUsersModify(dir + L"\\log", true).ok);
+    }
+    EXPECT_EQ(daclSddl(dir), before);
+    EXPECT_EQ(summarize(dir + L"\\TaiJiMPC.ini").total, 4);  // the second run adds nothing
+    EXPECT_EQ(summarize(dir + L"\\log").total, 4);
+    HANDLE user = ordinaryUser();
+    auto canOpen = [&](const std::wstring& name, DWORD access, DWORD disposition) {
+        if (!ImpersonateLoggedOnUser(user)) return false;
+        HANDLE file = CreateFileW((dir + name).c_str(), access, FILE_SHARE_READ, nullptr, disposition, 0, nullptr);
+        BOOL saved = TRUE;
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        if (name == L"\\TaiJiMPC.ini")
+            saved = WritePrivateProfileStringW(L"Multi-Language", L"Language", L"CHINESE", (dir + name).c_str());
+        RevertToSelf();
+        return file != INVALID_HANDLE_VALUE && saved;
+    };
+    EXPECT_TRUE(canOpen(L"\\TaiJiMPC.ini", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
+    EXPECT_TRUE(canOpen(L"\\log\\new.log", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_TRUE(canOpen(L"\\log\\old.log", GENERIC_WRITE | DELETE, OPEN_EXISTING));
+    EXPECT_FALSE(canOpen(L"\\version.dll", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_FALSE(canOpen(L"\\TaiJiMPC.exe", GENERIC_WRITE, OPEN_EXISTING));
+    CloseHandle(user);
+    // Hardening again keeps it: the directory itself is unchanged.
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    EXPECT_NE(summarize(dir + L"\\TaiJiMPC.ini").users & FILE_WRITE_DATA, 0u);
+}
+
+TEST_F(SecureDirectoryFixture, MissingWritableItemsAreCreated) {
+    const auto dir = base + L"\\TaiJiMPC5";
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    ASSERT_TRUE(allowUsersModify(dir + L"\\TaiJiMPC.ini", false).ok);
+    ASSERT_TRUE(allowUsersModify(dir + L"\\log", true).ok);
+    for (const wchar_t* name : {L"\\TaiJiMPC.ini", L"\\log"}) {
+        AceSummary summary = summarize(dir + name);
+        EXPECT_EQ(summary.users, file_security::kUsersModify);
+        EXPECT_EQ(summary.system, (ACCESS_MASK)FILE_ALL_ACCESS);
+        EXPECT_EQ(summary.others, 0u);
+        EXPECT_FALSE(summary.isProtected);
+    }
+}
+
+TEST_F(SecureDirectoryFixture, AllowingUsersRefusesOtherPaths) {
+    const auto dir = base + L"\\TaiJiMPC5";
+    writeFile(dir + L"\\TaiJiMPC.ini");
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    const auto before = daclSddl(dir);
+    EXPECT_EQ(allowUsersModify(dir, false).error, (DWORD)ERROR_DIRECTORY);
+    EXPECT_EQ(allowUsersModify(dir + L"\\TaiJiMPC.ini", true).error, (DWORD)ERROR_DIRECTORY);
+    for (const auto& path : {std::wstring(L"C:\\"), dir + L"\\.", dir + L"\\..\\TaiJiMPC5", dir + L"\\a:b"})
+        EXPECT_EQ(allowUsersModify(path, true).error, (DWORD)ERROR_BAD_PATHNAME);
+    EXPECT_EQ(daclSddl(dir), before);
+    setSecurity(dir, L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_EQ(allowUsersModify(dir + L"\\TaiJiMPC.ini", false).error, (DWORD)ERROR_INVALID_OWNER);
+}
+
+// The directory goes on inheriting, and the new entry stands before the inherited ones.
+TEST_F(SecureDirectoryFixture, AllowedDirectoryKeepsInheriting) {
+    const auto dir = base + L"\\TaiJiMPC5", log = dir + L"\\log";
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    ASSERT_TRUE(CreateDirectoryW(log.c_str(), nullptr));
+    setSecurity(log, L"D:", DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION);
+    const auto inherited = daclSddl(log);
+    ASSERT_EQ(inherited.find(L"D:AI("), 0u);
+    ASSERT_TRUE(allowUsersModify(log, true).ok);
+    EXPECT_EQ(daclSddl(log), L"D:AI(A;OICI;0x1301bf;;;BU)" + inherited.substr(4));
+}
+
+// Users can put links into a directory they may modify; no permissions reach what those point at.
+TEST_F(SecureDirectoryFixture, AllowingUsersNeverFollowsLinks) {
+    const auto secret = base + L"\\secret", log = base + L"\\inside";
+    writeFile(secret + L"\\file");
+    ASSERT_TRUE(secureDirectory(secret, true).ok);
+    const auto before = daclSddl(secret), fileBefore = daclSddl(secret + L"\\file");
+    ASSERT_TRUE(CreateDirectoryW(log.c_str(), nullptr));
+    ASSERT_TRUE(makeJunction(log + L"\\junction", secret));
+    ASSERT_TRUE(CreateHardLinkW((log + L"\\hard").c_str(), (secret + L"\\file").c_str(), nullptr));
+    EXPECT_TRUE(allowUsersModify(log, true).ok);
+    EXPECT_EQ(allowUsersModify(log + L"\\hard", false).error, (DWORD)ERROR_TOO_MANY_LINKS);
+    EXPECT_EQ(allowUsersModify(log + L"\\junction", true).error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    EXPECT_EQ(allowUsersModify(log + L"\\junction\\file", false).error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    EXPECT_EQ(allowUsersModify(secret + L"\\file", true).error, (DWORD)ERROR_DIRECTORY);
+    EXPECT_EQ(daclSddl(secret), before);
+    EXPECT_EQ(daclSddl(secret + L"\\file"), fileBefore);
+}
+
+// TaiJiMPC_Projects as an earlier installer hardened it, with projects an administrator made.
+TEST_F(SecureDirectoryFixture, HardenedProjectsBecomeModifiable) {
+    const auto dir = base + L"\\TaiJiMPC_Projects", secret = base + L"\\secret", site = dir + L"\\site";
+    writeFile(dir + L"\\subvm.db");
+    writeFile(dir + L"\\p1\\py\\main.py");
+    writeFile(site + L"\\keep.txt");
+    writeFile(secret + L"\\file");
+    ASSERT_TRUE(secureDirectory(secret, true).ok);
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    ASSERT_TRUE(secureDirectory(site, true).ok);  // protected itself: the site's own decision
+    ASSERT_TRUE(makeJunction(dir + L"\\p1\\junction", secret));
+    const auto siteBefore = daclSddl(site), keepBefore = daclSddl(site + L"\\keep.txt"), secretBefore = daclSddl(secret + L"\\file");
+    EXPECT_EQ(restoreInheritance(dir).restored, 1);
+    ASSERT_TRUE(CreateHardLinkW((dir + L"\\p1\\hard").c_str(), (secret + L"\\file").c_str(), nullptr));
+    ASSERT_TRUE(allowUsersModify(dir, true).ok);
+    const auto once = daclSddl(dir + L"\\p1") + daclSddl(dir + L"\\p1\\py\\main.py");
+    ASSERT_TRUE(allowUsersModify(dir, true).ok);
+    EXPECT_EQ(daclSddl(dir + L"\\p1") + daclSddl(dir + L"\\p1\\py\\main.py"), once);
+    EXPECT_FALSE(summarize(dir).isProtected);
+    HANDLE user = ordinaryUser();
+    auto canOpen = [&](const std::wstring& path, DWORD access, DWORD disposition) {
+        if (!ImpersonateLoggedOnUser(user)) return false;
+        HANDLE file = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr, disposition, 0, nullptr);
+        RevertToSelf();
+        if (file == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(file);
+        return true;
+    };
+    EXPECT_TRUE(canOpen(dir + L"\\new.tjp", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_TRUE(canOpen(dir + L"\\subvm.db", GENERIC_READ | GENERIC_WRITE | DELETE, OPEN_EXISTING));
+    EXPECT_TRUE(canOpen(dir + L"\\p1\\py\\main.py", GENERIC_WRITE, OPEN_EXISTING));
+    EXPECT_TRUE(canOpen(dir + L"\\p1\\py\\new.py", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_FALSE(canOpen(site + L"\\keep.txt", GENERIC_WRITE, OPEN_EXISTING));
+    EXPECT_FALSE(canOpen(secret + L"\\file", GENERIC_WRITE, OPEN_EXISTING));
+    CloseHandle(user);
+    EXPECT_EQ(daclSddl(site), siteBefore);
+    EXPECT_EQ(daclSddl(site + L"\\keep.txt"), keepBefore);
+    EXPECT_EQ(daclSddl(secret + L"\\file"), secretBefore);
+    // One an ordinary user made first is taken as it is.
+    const auto theirs = base + L"\\theirs";
+    ASSERT_TRUE(CreateDirectoryW(theirs.c_str(), nullptr));
+    setSecurity(theirs, L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_TRUE(allowUsersModify(theirs, true).ok);
+    EXPECT_EQ(summarize(theirs).users & file_security::kUsersModify, file_security::kUsersModify);
+}
+
+// C:\ of Windows Server 2025 comes without SE_DACL_AUTO_INHERITED, and so does everything made below
+// it. GetSecurityInfo then guesses what is inherited, and calls a directory protected when its parent
+// passes on something it lacks, as a grant on the parent alone does for the projects in it.
+TEST_F(SecureDirectoryFixture, ProjectsBelowRootWithoutAutoInherit) {
+    PSECURITY_DESCRIPTOR drive = nullptr;
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)(A;CI;DC;;;BU)(A;OICIIO;GA;;;CO)",
+        SDDL_REVISION_1, &drive, nullptr));
+    ASSERT_TRUE(SetFileSecurityW(base.c_str(), DACL_SECURITY_INFORMATION, drive));  // as it is: nothing added
+    LocalFree(drive);
+    const auto dir = base + L"\\TaiJiMPC_Projects", file = dir + L"\\p1\\py\\main.py", site = dir + L"\\site";
+    writeFile(file);
+    writeFile(site + L"\\keep.txt");
+    ASSERT_TRUE(secureDirectory(site, true).ok);  // really protected: the site's own decision
+    const auto siteBefore = daclSddl(site), keepBefore = daclSddl(site + L"\\keep.txt");
+    auto control = [](const std::wstring& path) {
+        BYTE buffer[4096];
+        DWORD size = 0, revision = 0;
+        SECURITY_DESCRIPTOR_CONTROL bits = SE_DACL_PROTECTED;
+        if (GetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, buffer, sizeof(buffer), &size))
+            GetSecurityDescriptorControl(buffer, &bits, &revision);
+        return bits & (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED);
+    };
+    ASSERT_EQ(control(dir + L"\\p1"), 0);
+    std::wstring once;
+    for (int run = 0; run < 2; ++run) {
+        ASSERT_TRUE(allowUsersModify(dir, true).ok);
+        std::wstring now;
+        for (const auto& path : {dir, dir + L"\\p1", dir + L"\\p1\\py", file}) {
+            const AceSummary summary = summarize(path);
+            EXPECT_EQ(summary.users & file_security::kUsersModify, file_security::kUsersModify) << run;
+            EXPECT_FALSE(summary.isProtected) << run;  // Windows still sees it inherit, too
+            EXPECT_EQ(control(path), 0) << run;
+            now += daclSddl(path);
+        }
+        if (run) EXPECT_EQ(now, once);
+        once = now;
+    }
+    EXPECT_EQ(daclSddl(site), siteBefore);
+    EXPECT_EQ(daclSddl(site + L"\\keep.txt"), keepBefore);
+}
+
+// The entries of our hardening without the protection, below a parent that passes on more: Windows
+// guesses "protected" again, but nothing was hardened.
+TEST_F(SecureDirectoryFixture, GuessedProtectionIsNotHardening) {
+    auto store = [](const std::wstring& path, const wchar_t* sddl) {
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        const bool ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, nullptr)
+            && SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, descriptor);
+        LocalFree(descriptor);
+        return ok;
+    };
+    const auto dir = base + L"\\Common";
+    ASSERT_TRUE(CreateDirectoryW(dir.c_str(), nullptr));
+    setSecurity(dir, L"O:BA", OWNER_SECURITY_INFORMATION);
+    ASSERT_TRUE(store(base, L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)(A;CI;DC;;;BU)"));
+    ASSERT_TRUE(store(dir, L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"));
+    ASSERT_TRUE(summarize(dir).isProtected);  // the guess
+    EXPECT_FALSE(file_security::isPathAlreadySecured(dir, true));
+    bool hardened = true;
+    EXPECT_EQ(isHardenedDirectory(dir, hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_FALSE(hardened);
+    EXPECT_EQ(restoreInheritance(dir).restored, 0);
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(dir, true));
+    EXPECT_EQ(isHardenedDirectory(dir, hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_TRUE(hardened);
+}
+
+// What denies stays in front, conditional entries too.
+TEST_F(SecureDirectoryFixture, GrantStandsBehindDenials) {
+    const auto dir = base + L"\\TaiJiMPC_Projects";
+    ASSERT_TRUE(CreateDirectoryW(dir.c_str(), nullptr));
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const std::wstring deny = L"(D;OICI;DC;;;BU)(XD;OICI;SD;;;BU;(Member_of {SID(BG)}))", rest = L"(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW((L"D:P" + deny + rest).c_str(), SDDL_REVISION_1, &descriptor, nullptr));
+    ASSERT_TRUE(SetFileSecurityW(dir.c_str(), DACL_SECURITY_INFORMATION, descriptor));
+    LocalFree(descriptor);
+    ASSERT_TRUE(allowUsersModify(dir, true).ok);
+    EXPECT_EQ(daclSddl(dir), L"D:P" + deny + L"(A;OICI;0x1301bf;;;BU)" + rest);
+}
+
+TEST_F(SecureDirectoryFixture, RestrictedUserAfterRestore) {
+    setSecurity(base, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    const auto svc = base + L"\\TaiJiDataSvc";
+    writeFile(svc + L"\\config.ini");
+    writeFile(svc + L"\\data\\pg_hba.conf");
+    ASSERT_TRUE(secureDirectory(svc, true, {L"data"}).ok);
     HANDLE original = nullptr, restricted = nullptr;
     ASSERT_TRUE(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &original));
     BYTE buffer[SECURITY_MAX_SID_SIZE];
     DWORD size = sizeof(buffer);
     ASSERT_TRUE(CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, buffer, &size));
     SID_AND_ATTRIBUTES disable{buffer, 0};
-    BOOL created = CreateRestrictedToken(original, DISABLE_MAX_PRIVILEGE, 1, &disable, 0, nullptr,
-                                         0, nullptr, &restricted);
+    BOOL created = CreateRestrictedToken(original, DISABLE_MAX_PRIVILEGE, 1, &disable, 0, nullptr, 0, nullptr, &restricted);
     CloseHandle(original);
     ASSERT_TRUE(created);
-    BOOL impersonated = ImpersonateLoggedOnUser(restricted);
+    auto canOpen = [&](const std::wstring& path, DWORD access, DWORD disposition) {
+        if (!ImpersonateLoggedOnUser(restricted)) return false;
+        HANDLE file = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr, disposition, 0, nullptr);
+        RevertToSelf();
+        if (file == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(file);
+        return true;
+    };
+    EXPECT_FALSE(canOpen(svc + L"\\before.txt", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_EQ(restoreInheritance(svc).restored, 1);
+    EXPECT_TRUE(canOpen(svc + L"\\after.txt", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_TRUE(canOpen(svc + L"\\config.ini", GENERIC_READ, OPEN_EXISTING));
+    EXPECT_FALSE(canOpen(svc + L"\\config.ini", GENERIC_WRITE, OPEN_EXISTING));
+    EXPECT_FALSE(canOpen(svc + L"\\data\\pg_hba.conf", GENERIC_READ, OPEN_EXISTING));
     CloseHandle(restricted);
-    ASSERT_TRUE(impersonated);
-    for (const auto* name : {L"datacollector", L"dataviewer"}) {
-        const auto file = client + L"\\log\\" + name + L"\\ordinary.log";
-        std::ofstream output(file);
-        EXPECT_TRUE(output.good()) << GetLastError();
-        output << "test";
-    }
-    EXPECT_FALSE(std::ofstream(client + L"\\code.dll").good());
-    EXPECT_FALSE(CreateDirectoryW((client + L"\\log\\datacollector\\other").c_str(), nullptr));
-    ASSERT_TRUE(RevertToSelf());
-    ASSERT_TRUE(prepareDataClientLogs(base).ok);
+}
+
+// A user can copy the DACL onto a directory of their own, but not its owner.
+TEST_F(SecureDirectoryFixture, HardenedLookalikeOfAnotherUserIsLeftAlone) {
+    const auto dir = base + L"\\lookalike";
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    setSecurity(dir, L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_EQ(restoreInheritance(dir).restored, 0);
+    EXPECT_TRUE(summarize(dir).isProtected);
+}
+
+TEST_F(SecureDirectoryFixture, InheritingDirectoryIsCreatedOnlyBelowTrustedOnes) {
+    ASSERT_TRUE(createInheritingDirectory(base + L"\\new\\root").ok);
+    EXPECT_FALSE(summarize(base + L"\\new").isProtected);
+    EXPECT_FALSE(summarize(base + L"\\new\\root").isProtected);
+    EXPECT_TRUE(createInheritingDirectory(base + L"\\new\\root").ok);
+    ASSERT_TRUE(makeJunction(base + L"\\link", base + L"\\new"));
+    EXPECT_EQ(createInheritingDirectory(base + L"\\link\\x").error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    EXPECT_EQ(GetFileAttributesW((base + L"\\new\\x").c_str()), INVALID_FILE_ATTRIBUTES);
+    EXPECT_EQ(createInheritingDirectory(base + L"\\link").error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    writeFile(base + L"\\file");
+    EXPECT_EQ(createInheritingDirectory(base + L"\\file").error, (DWORD)ERROR_DIRECTORY);
+    setSecurity(base + L"\\new", L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_EQ(createInheritingDirectory(base + L"\\new\\x").error, (DWORD)ERROR_INVALID_OWNER);
+    EXPECT_EQ(createInheritingDirectory(base + L"\\new").error, (DWORD)ERROR_INVALID_OWNER);
+    EXPECT_EQ(createInheritingDirectory(L"relative").error, (DWORD)ERROR_BAD_PATHNAME);
 }
 
 #ifndef USE_GTEST_MAIN

@@ -323,6 +323,9 @@ end
 --   keepIfInstalled  never extracted over an existing installation (TaiJiDataSvc keeps its database)
 --   dirs             directories under the install root its archive fills; SecureInstallDirectories
 --                    lets only SYSTEM and Administrators change them, Users may read
+--   vendor           packed unchanged from the Taiji release server: its dirs (VENDOR_DIRECTORIES in
+--                    install_base.lua) are not secured and keep their inherited permissions, except
+--                    TaiJiDataSvc\data (PrepareDataServiceDirectory)
 --   privateSubdirs   {[dir] = {names}}: directories directly below one of dirs that give Users no
 --                    access at all, at no point: they hold secrets
 -- An item whose archive this installer does not carry (installx.PackageInfo returns nil) is hidden.
@@ -351,15 +354,14 @@ local COMPONENTS = {
           desc = {"TaijiMPC6 组态与监控客户端", "TaijiMPC6 configuration and monitoring client"} },
     }},
     { id = "DataService", name = {"DataService", "DataService"}, items = {
-        -- data\ is the PostgreSQL cluster (password hashes, pg_hba.conf); PostgreSQL runs as SYSTEM.
         { id = "Svr", res = 170, marker = "TaiJiDataSvc", keepIfInstalled = true,
-          dirs = {"TaiJiDataSvc"}, privateSubdirs = {TaiJiDataSvc = {"data"}},
+          vendor = true, dirs = {"TaiJiDataSvc"},
           name = {"数据服务 Svr", "Data server"},
           desc = {"TaiJiDataSvc 数据库服务（PostgreSQL）", "TaiJiDataSvc database service (PostgreSQL)"} },
         -- DataCollector.exe (like DataViewer.exe and tsdbAdmin.exe) only launches its .py: it loads
         -- python3.dll from Software\TaijiControl\PythonEnv and calls Py_Main.
         { id = "Client", res = 171, marker = "TaiJiDataClient\\DataCollector.exe", deps = {"Common.WinPy313"},
-          dirs = {"TaiJiDataClient"},
+          vendor = true, dirs = {"TaiJiDataClient"},
           name = {"数据采集 Client", "Data collector"},
           desc = {"TaiJiDataCollector 采集服务", "TaiJiDataCollector service"} },
     }},
@@ -367,7 +369,7 @@ local COMPONENTS = {
         -- The OPC server taiji-opcsim-server.exe is self-contained, but pySim.exe, which runs the
         -- simulation model, is a pySim.py launcher like DataCollector.exe.
         { id = "PYSim", res = 181, marker = "TaiJiPYSim\\opcserver_win_i386\\taiji-opcsim-server.exe", deps = {"Common.WinPy313"},
-          dirs = {"TaiJiPYSim"},
+          vendor = true, dirs = {"TaiJiPYSim"},
           name = {"Python 仿真 PYSim", "Python simulator"},
           desc = {"TaiJiPYSim 仿真服务", "TaiJiPYSim simulation service"} },
     }},
@@ -434,6 +436,7 @@ local COMPONENT_ALIASES = {
 function RefreshInstalledComponents()
     for _, item in ipairs(_order) do
         local present = installx.FilePathExists(_dirCompany .. "\\" .. item.marker) == true
+        if present and item.key == "DataService.Svr" then present = DataServiceInstalled(_dirCompany) end
         if not present and item.key == "TaijiMPC.KeelHost" then
             present = IsLegacyHostVMSite() or installx.FilePathExists(_dirCompany .. "\\KeelHost\\KeelHost.exe")
         end
@@ -1138,8 +1141,12 @@ end
 
 -- installx.ServiceState: the state's name; nil when there is no such service; "unknown" and a
 -- Win32 error when the service control manager cannot tell, which is neither stopped nor absent.
+-- A paused data collector is running: NSSM waits to start it again (DataCollectorState).
 local function QueryServiceState(name)
     local state, err = installx.ServiceState(name)
+    if name == "TaiJiDataCollector" and state == "paused" then
+        return "running"
+    end
     return state, err
 end
 
@@ -1694,8 +1701,10 @@ local function SetupComponentService(key, waitSec)
         if state == "absent" then
             commandOk = RunDataCollectorBatch(_dirCompany, false)
         elseif state == "stopped" then
+            -- The state below decides, not the exit code: net.exe also reports failure when NSSM is
+            -- already waiting to start an unconfigured collector again. nil: not run, or timed out.
             local exit, _, _, _, timeout = installx.ProcessCaptureOutput("net.exe start TaiJiDataCollector", waitSec)
-            commandOk = exit == 0 and not timeout
+            commandOk = exit ~= nil and not timeout
         elseif state == "running" then
             commandOk = true
         else
@@ -1734,10 +1743,12 @@ end
 -- full control, Users read & execute, or no access in the private subdirectories, which Users can
 -- read at no point.
 --
--- Only the components' own directories are secured, never the whole install root: other products
--- live there too (KeelBase's C:\TaijiControl\KeelBase keeps Users out of its Data\), and resetting the
--- root would reset them. A root this run creates is secured itself, so nobody can create what
--- KeelHost or a later component creates in it.
+-- Only the directories of the components we build are secured. The third-party ones (vendor) keep the
+-- permissions they inherit from the install root, by the owner's decision (2026-12-25): their programs
+-- write next to themselves when run without elevation. TaiJiDataSvc\data alone gives Users no access.
+-- So the root is never secured either, not even one this run creates (PrepareInstallRoot); other
+-- products live there too (KeelBase's C:\TaijiControl\KeelBase keeps Users out of its Data\). A
+-- directory another user creates there first is refused by FilePathSecure.
 
 local _projectsSecured = false  -- KeelHost's projects directories are secured in this run
 
@@ -1820,8 +1831,10 @@ end
 -- KeelHost\ (or legacy HostVM\), where the service runs. Returns the directories below the install
 -- root. Left out, and logged: one elsewhere, which belongs to the site; one that is, holds or lies
 -- in a component's directory, which is secured with that component (securing it again would undo
--- keelhost.d\'s or data\'s DACL); and one that overlaps another product's install path, which that
--- product's installer secures (giving Users read there would undo KeelBase's Data\ DACL).
+-- keelhost.d\'s DACL) or, a third-party one, never; the default TaiJiMPC_Projects or one in it,
+-- which stays open to Users (OpenProjectsDirectory); and one that overlaps another product's
+-- install path, which that product's installer secures (giving Users read there would undo
+-- KeelBase's Data\ DACL).
 function HostProjectDirs()
     local config, hostDir = ResolveHostConfigPath()
     if config == nil then
@@ -1846,7 +1859,9 @@ function HostProjectDirs()
             if path == nil or not IsBelow(path, _dirCompany) then
                 installx.LogPrint("KeelHost " .. name .. " " .. value .. " is outside " .. _dirCompany .. ", not secured")
             elseif componentDir then
-                installx.LogPrint("KeelHost " .. name .. " " .. value .. " overlaps " .. componentDir .. ", secured as that component")
+                installx.LogPrint("KeelHost " .. name .. " " .. value .. " overlaps component directory " .. componentDir .. ", not secured as projects")
+            elseif Overlaps(path, _dirCompany .. "\\TaiJiMPC_Projects") then
+                installx.LogPrint("KeelHost " .. name .. " " .. value .. " is open to Users, not secured")
             elseif productDir then
                 installx.LogPrint("KeelHost " .. name .. " " .. value .. " overlaps " .. productDir .. ", which its own setup secures; not secured")
             elseif not seen[path:lower()] then
@@ -1875,7 +1890,7 @@ function SecureHostProjects()
     return true
 end
 
--- Secures only the directories of components selected for this run (unselected installed
+-- Secures only the directories of our own components selected for this run (unselected installed
 -- components are left untouched so upgrading one component never scans tens of thousands of
 -- unrelated files). When KeelHost is selected on a legacy HostVM site, also audits/locks HostVM\
 -- before migration and secures KeelHost's projects directories when config already exists; else
@@ -1883,12 +1898,9 @@ end
 -- Returns true, or false, the path FilePathSecure refused and the Win32 error.
 function SecureInstallDirectories()
     _projectsSecured = false
-    if not installx.FilePathExists(_dirCompany) then
-        installx.LogPrint("Secure new " .. _dirCompany .. " ...")
-        local secured, problem, code = installx.FilePathSecure(_dirCompany, true)
-        if not secured then
-            return false, problem, code
-        end
+    local rootOk, rootProblem, rootCode = PrepareInstallRoot(_dirCompany)
+    if not rootOk then
+        return false, rootProblem, rootCode
     end
     -- Each directory once (two items fill Common\), with the private subdirectories of every item.
     local dirs, private, createPrivate = {}, {}, {}
@@ -1904,7 +1916,7 @@ function SecureInstallDirectories()
         end
     end
     for _, item in ipairs(_order) do
-        if ComponentSelected(item.key) then
+        if ComponentSelected(item.key) and not item.vendor then
             if item.key == "TaijiMPC.KeelHost" then
                 addDir("TaijiHost6", {"keelhost.d"}, true)
                 if installx.FilePathExists(_dirCompany .. "\\KeelHost\\KeelHost.exe") then
@@ -1946,7 +1958,21 @@ function SecureInstallDirectories()
         end
     end
     if ComponentSelected("TaijiMPC.KeelHost") and ResolveHostConfigPath() ~= nil then
-        return SecureHostProjects()
+        local secured, problem, code = SecureHostProjects()
+        if not secured then
+            return false, problem, code
+        end
+    end
+    for _, item in ipairs(_order) do
+        if item.vendor and ComponentSelected(item.key) then
+            local ok, problem, code
+            if item.key == "DataService.Svr" then
+                ok, problem, code = PrepareDataServiceDirectory(_dirCompany)
+            else
+                ok, problem, code = PrepareVendorDirectories(_dirCompany, item.dirs)
+            end
+            if not ok then return false, problem, code end
+        end
     end
     return true
 end
@@ -2030,13 +2056,13 @@ function PrepareInstall()
     end
 
     local secured, problem, code = SecureInstallDirectories()
-    if secured and ComponentSelected("DataService.Client") then
-        secured, problem, code = installx.PrepareDataClientLogs(_dirCompany)
-    end
     if not secured then
         FailSetup(string.format(_strResource.UNSAFE_PATH, tostring(problem), tostring(code)))
         return false
     end
+    -- Selected or not: an earlier version hardened every one it installed.
+    RestoreVendorDirectories(_dirCompany)
+    OpenProjectsDirectory(_dirCompany, ComponentSelected("TaijiMPC.KeelHost") or ComponentSelected("TaijiMPC.TaijiMPC6"))
 
     installx.DuiProgress("installprogress", 4, _strResource.STOPPING_SERVICES)
     local stopOk, stopErr = StopSelectedComponents()

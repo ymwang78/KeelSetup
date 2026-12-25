@@ -410,13 +410,24 @@ local function StartHostSetup()
         ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(registered), current))
         return false
     end
-    if not installx.FilePathSecure(_dirCompany .. "\\TaijiHost5", true, {"keelhost.d", "hostvm.d"}) then
-        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
+    local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
+    local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
+    local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
+    -- Before the first FilePathSecure, which would create a missing root hardened.
+    local own = {"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim"}
+    local rootOk, problem, code = PrepareInstallRoot(_dirCompany, own)
+    if not rootOk then
+        ErrorHint(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
         return false
     end
-    local ready, problem, code = installx.PrepareDataClientLogs(_dirCompany)
-    if not ready then
-        ErrorHint("TaiJiDataClient: " .. tostring(problem) .. " (" .. tostring(code) .. ")")
+    -- What TaijiHost5 loads and runs as SYSTEM: secured on every run, its content checked.
+    rootOk, problem, code = installx.FilePathSecure(_dirCompany .. "\\TaiJiMPC5_Projects", true)
+    if not rootOk then
+        ErrorHint(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
+        return false
+    end
+    if not installx.FilePathSecure(_dirCompany .. "\\TaijiHost5", true, {"keelhost.d", "hostvm.d"}) then
+        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
         return false
     end
     local old, new = _dirCompany .. "\\HostVM5", _dirCompany .. "\\TaijiHost5"
@@ -432,6 +443,20 @@ local function StartHostSetup()
         ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. new)
         return false
     end
+    _installTaiJiDataSvc = not DataServiceInstalled(_dirCompany)
+    local filled = {}
+    if not skipDataClient then table.insert(filled, "TaiJiDataClient") end
+    if not skipPYSim then table.insert(filled, "TaiJiPYSim") end
+    local vendorOk, vendorProblem, vendorCode = PrepareVendorDirectories(_dirCompany, filled)
+    if vendorOk then
+        vendorOk, vendorProblem, vendorCode = PrepareDataServiceDirectory(_dirCompany)
+    end
+    if not vendorOk then
+        ErrorHint(_strResource.MKDIR_FAILED .. tostring(vendorProblem) .. " (" .. tostring(vendorCode) .. ")")
+        return false
+    end
+    RestoreVendorDirectories(_dirCompany)
+    OpenProjectsDirectory(_dirCompany, true)
     pausedHost5 = nil
     local name = registered and installx.ServiceState("TaijiHost5") == "running" and "TaijiHost5"
         or (HostVM5ServiceIsOurs() and installx.ServiceState("HostVM5") == "running" and "HostVM5")
@@ -455,15 +480,6 @@ local function StartHostSetup()
         end
     end
 
-	installx.LogPrint("Check Exists " .. _dirCompany .. " ...")
-	if not installx.FilePathExists(_dirCompany) then
-		installx.LogPrint("Makedir " .. _dirCompany .. " ...")
-		if (not installx.FilePathMkdir(_dirCompany)) then
-			ErrorHint(_strResource.MKDIR_FAILED .. _dirCompany)
-			return false
-		end
-	end
-
     CustomLayeroutHide()
     installx.DuiVisible("custombtn", false)
     installx.DuiVisible("errortiplab", false)
@@ -473,10 +489,6 @@ local function StartHostSetup()
     installx.DuiVisible("sureportlayout", false)
     installx.DuiVisible("installprogress", true)
 
-	_installTaiJiDataSvc = not installx.FilePathExists(_dirTaiJiDataSvc)
-	local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
-	local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
-	local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
 	_installWinPy313 = not skipWinPy313
 
 	-- The package carries only keelhost.default.xml. Existing site configuration wins.
@@ -1136,7 +1148,20 @@ local function CheckMpc5Python()
     return true
 end
 
+-- TaiJiMPC.exe runs as an ordinary user and writes these beside itself: its settings (recent
+-- projects, language) and log\TaijiMPC-*.log. Only they are opened, after the archive has written
+-- the .ini; in the directory itself users still cannot place a DLL.
+local function AllowClientWrites()
+    for _, item in ipairs({{"TaiJiMPC.ini", false}, {"log", true}}) do
+        local ok, problem, code = installx.FilePathAllowUsersModify(_dirExeHomeDir .. "\\" .. item[1], item[2])
+        if not ok then
+            installx.LogPrint("WARNING: TaiJiMPC5 users cannot write " .. tostring(problem) .. ", error " .. tostring(code))
+        end
+    end
+end
+
 local function FinishHostSetup()
+    AllowClientWrites()
     if not _installWinPy313 and not CheckMpc5Python() then
         return false
     end

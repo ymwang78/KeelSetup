@@ -15,3 +15,30 @@
     python KeelSetup/tools/mpc_components.py TaiJiMPC5/bin/Win32 KeelSetup/projects/TaijiMPC/Install/res
     python KeelSetup/tools/mpc_components.py KeelDeck/bin/x64 KeelSetup/projects/TaijiMPC6/Install/res
     python KeelSetup/tests/test_mpc_components.py
+
+## 安装目录权限
+
+| 目录 | 归类 | 安装包的处理 |
+|---|---|---|
+| TaiJiDataSvc、TaiJiDataClient（含 log）、TaiJiPYSim | 第三方：发布服务器官方包原样打包 | 不设置权限，继承安装根目录 |
+| TaiJiDataSvc\data | 数据库目录（密码哈希、pg_hba.conf） | 例外：首次安装时设为普通用户不可读；已有的保持现有权限（恢复加固过的根目录之前也会设为不可读） |
+| Common、Uninstall、WinPy313、Tools、TaijiHost6、TaijiMPC6、迁移中的 HostVM / KeelHost、现场在 keelhost.xml 里改到安装根目录下其他位置的宿主工程目录 | 按自研处理（含混装目录） | MPC6 安装包加固：关闭继承，SYSTEM / Administrators 完全控制，Users 只读；keelhost.d、hostvm.d 不给 Users 任何权限 |
+| TaiJiMPC5\TaiJiMPC.ini、TaiJiMPC5\log | 客户端以当前用户身份写的配置和日志 | 例外：MPC5 安装包每次安装都给 Users 加“修改”权限，没有就新建。TaiJiMPC5 目录本身不放开，普通用户仍不能往里放 DLL |
+| TaijiHost5、迁移中的 HostVM5 | 自研 | MPC5 安装包按同样方式加固 |
+| TaiJiMPC5_Projects | TaijiHost5 以 SYSTEM 身份加载的工程 | MPC5 安装包每次安装时加固，里面有普通用户的文件就拒绝安装 |
+| TaiJiMPC_Projects | 客户端默认的工程目录，TaijiHost6 以 SYSTEM 身份加载 | 例外：继承安装根目录，再给 Users 加“修改”权限（含已有的文件和子目录）。普通用户因此可以让 TaijiHost6 以 SYSTEM 身份加载自己的工程，这个风险主人已接受（2026-12-25） |
+| 安装根目录 | 共用 | 不加固，新建时也保留 Windows 默认权限 |
+
+实现在 libsrc/InstallXpress/install_base.lua。旧版安装包留下的加固，两个安装包每次运行（不论选了哪些组件）都会这样处理：
+
+- 第三方目录（VENDOR_DIRECTORIES 及列出的子目录）：权限与旧安装包写入的完全一致、且所有者可信时，恢复继承。现场自己设置的权限不动，所有者仍是 Administrators，失败只记日志。
+- 安装根目录：旧版 MPC5、MPC6 安装包新建它时都会加固。权限与之完全一致时恢复继承。恢复前先逐个加固已有的自研程序目录，并把 TaiJiDataSvc\data 设为普通用户不可读，因为它们可能只靠根目录保护；有一个加固失败，根目录就保持原样并记日志。
+- 根目录下的其他目录（例如现场自建的目录），如果原来只靠根目录变成只读，会随根目录恢复为 Windows 默认权限。
+- MPC5 安装包新建自己带的 Common、WinPy313、Tools、TaiJiMPC5、TaiJiOPCSim 时会逐个加固。未加固的根目录下已有的这些目录保持原样，因为现场的普通用户可能在里面建过文件。
+- 根目录不加固后，普通用户可以抢先在里面建同名目录。因此本次要写入的目录（自研和第三方）如果是链接，或所有者不是管理员、SYSTEM，两个安装包都会拒绝安装，不改动它。TaiJiMPC_Projects 例外：两个安装包都不检查所有者，也不会因为它停止安装。
+- TaiJiMPC_Projects：旧安装包留下的加固先恢复为继承，再放开给 Users；不存在时，MPC5 安装包和选了 TaijiHost6 或 TaijiMPC6 客户端的 MPC6 安装包会新建它。它是链接时不改权限，里面的链接、硬链接和现场单独关闭了继承的子项也不改；失败只记日志。
+- 旧安装包加固 TaiJiDataSvc 中途中断、连 Users 只读都没有恢复的，保持原样，以免露出 data。
+
+Windows Server 默认不允许普通用户修改管理员创建的文件，因此恢复继承后，普通权限的 DataCollector 仍不能改写安装包解压出来的 config.ini。在 Windows Server 上请以管理员身份运行 DataCollector。
+
+官方 config.ini 没有填写 tag_csv_path，TaiJiDataCollector 服务注册后采集程序会立即退出，NSSM 随后把服务置为“已暂停”并定时重试。安装程序把这种状态视为服务已注册并运行，只在日志里提示；现场填好 tag_csv_path 并重启服务后即开始采集。
