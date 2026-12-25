@@ -64,8 +64,8 @@ for _, isHardened in ipairs({false, true}) do
     expect(false, "create " .. ROOT .. "\\WinPy313", run({"WinPy313"}, isHardened, ROOT .. "\\WinPy313", {"WinPy313"}))
 end
 -- A hardened one: what it alone may have protected is secured before it is opened.
-expect(true, "secure Common,secure TaiJiMPC5,secure TaijiHost5{keelhost.d;hostvm.d},secure TaiJiMPC5_Projects,secure TaiJiDataSvc\\data private,restore " .. ROOT,
-       run({"TaiJiDataSvc\\data", "TaiJiMPC5_Projects", "TaijiHost5", "TaiJiMPC5", "Common", "TaiJiPYSim", "KeelBase"}, true))
+expect(true, "secure Common,secure TaiJiMPC5,secure TaijiHost5{keelhost.d;hostvm.d},secure TaiJiMPC5_Projects,secure TaiJiMPC_Projects,secure TaiJiDataSvc\\data private,restore " .. ROOT,
+       run({"TaiJiDataSvc\\data", "TaiJiMPC_Projects", "TaiJiMPC5_Projects", "TaijiHost5", "TaiJiMPC5", "Common", "TaiJiPYSim", "KeelBase"}, true))
 -- It stays hardened when one of them cannot be, and the setup goes on.
 expect(true, "secure Common,warning", run({"Common", "Tools"}, true, ROOT .. "\\Common"))
 -- A drive has no permissions of ours.

@@ -399,8 +399,8 @@ do
     env.StartSetup()
     local root = "C:\\TaijiControl"
     local expected = {"create " .. root}
-    for _, name in ipairs({"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim", "TaiJiMPC5_Projects",
-                           "TaiJiMPC_Projects", "TaijiHost5"}) do
+    for _, name in ipairs({"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim", "TaiJiMPC_Projects",
+                           "TaiJiMPC5_Projects", "TaijiHost5"}) do
         table.insert(expected, "secure " .. root .. "\\" .. name)
     end
     for _, call in ipairs({"secure " .. root .. "\\TaijiHost5\\keelhost.d private",
@@ -412,16 +412,18 @@ do
     count = count + 1
 end
 
--- Projects a user created below an unhardened root: TaijiHost5's are refused, for SYSTEM loads them;
+-- Projects below an unhardened root with something of a user: TaijiHost5's are secured on every
+-- run, which refuses them, for SYSTEM loads them;
 -- TaiJiMPC_Projects, the client's default directory, neither stops the upgrade nor is changed.
 for name, stops in pairs({TaiJiMPC5_Projects = true, TaiJiMPC_Projects = false}) do
     local root = "C:\\TaijiControl"
     local env, state = loadScript(INSTALL_SCRIPT, {files = {root, root .. "\\" .. name}})
-    env.installx.FilePathCreateInheriting = function(path)
-        if path == root .. "\\" .. name then return false, path, 1307 end
-        return true
+    env.installx.FilePathCreateInheriting = function(path) assert(path ~= root .. "\\" .. name) return true end
+    env.installx.FilePathSecure = function(path)
+        if path ~= root .. "\\" .. name then return true end
+        assert(stops, path)
+        return false, path .. "\\a.py", 1307
     end
-    env.installx.FilePathSecure = function(path) assert(path ~= root .. "\\" .. name) return true end
     env.StartSetup()
     assert(#state.unzipCalls == (stops and 0 or 1), name)
     count = count + 1

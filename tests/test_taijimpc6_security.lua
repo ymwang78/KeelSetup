@@ -532,6 +532,19 @@ scenario({args = {s = true}, installed = {"Common.Runtime", "TaijiMPC.KeelHost"}
 StartSetup()
 check(failed ~= nil and failed:find("TaiJiMPC_Projects", 1, true) ~= nil and indexOf("service stop") == nil
       and unzipped == nil, "refused projects directory stops before TaijiHost6")
+-- Beside TaijiMPC5, whose client would create it as its user, TaiJiMPC_Projects is created secured
+-- even when TaijiHost6 is not installed.
+for _, client in ipairs({true, false}) do
+    scenario({args = {s = true, components = "Tool.RUS"}, installed = {"Common.Runtime"}})
+    local present = installx.FilePathExists
+    installx.FilePathExists = function(path)
+        if path == ROOT .. "\\TaiJiMPC5\\TaiJiMPC.exe" then return client end
+        return present(path)
+    end
+    StartSetup()
+    installx.FilePathExists = present
+    check((indexOf("secure " .. ROOT .. "\\TaiJiMPC_Projects") ~= nil) == client, "projects beside TaijiMPC5: " .. secured())
+end
 -- On a fresh install the projects directory is refused in PostSetup: setup fails before the service
 -- is installed.
 scenario({rootExists = false, unsafe = {ROOT .. "\\TaiJiMPC_Projects"}})

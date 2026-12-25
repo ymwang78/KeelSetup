@@ -1895,7 +1895,14 @@ end
 -- Returns true, or false, the path FilePathSecure refused and the Win32 error.
 function SecureInstallDirectories()
     _projectsSecured = false
-    local rootOk, rootProblem, rootCode = PrepareInstallRoot(_dirCompany)
+    -- TaijiMPC5's client, run by an ordinary user, would create TaiJiMPC_Projects in a root that is
+    -- no longer hardened, and SecureHostProjects would refuse it when KeelHost is installed later.
+    local create = {}
+    if installx.FilePathExists(_dirCompany .. "\\TaiJiMPC5\\TaiJiMPC.exe")
+        and not installx.FilePathExists(_dirCompany .. "\\TaiJiMPC_Projects") then
+        create = {"TaiJiMPC_Projects"}
+    end
+    local rootOk, rootProblem, rootCode = PrepareInstallRoot(_dirCompany, create)
     if not rootOk then
         return false, rootProblem, rootCode
     end
