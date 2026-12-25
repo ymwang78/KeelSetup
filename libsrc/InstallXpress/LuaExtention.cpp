@@ -858,6 +858,34 @@ static int l_FilePathSecure(lua_State* L)
     return 3;
 }
 
+// FilePathCreateInheriting(path): creates path (and missing parents) with inherited permissions,
+// refusing what FilePathSecure refuses on the way. Returns true, or false, path, Win32 error.
+static int l_FilePathCreateInheriting(lua_State* L)
+{
+    SecureDirectoryResult result = createInheritingDirectory(Utf82Unicode(luaL_checkstring(L, 1)));
+    lua_pushboolean(L, result.ok);
+    if (result.ok)
+        return 1;
+    lua_pushstring(L, UnicodeToUtf8(result.problem).c_str());
+    lua_pushinteger(L, result.error);
+    return 3;
+}
+
+// FilePathIsHardened(path): whether path has exactly the permissions FilePathSecure(path, true)
+// gives; nil plus a Win32 error when they cannot be read.
+static int l_FilePathIsHardened(lua_State* L)
+{
+    bool hardened = false;
+    DWORD error = isHardenedDirectory(Utf82Unicode(luaL_checkstring(L, 1)), hardened);
+    if (error != ERROR_SUCCESS) {
+        lua_pushnil(L);
+        lua_pushinteger(L, error);
+        return 2;
+    }
+    lua_pushboolean(L, hardened);
+    return 1;
+}
+
 // FilePathRestoreInheritance(path[, subdirs]): undoes FilePathSecure on path and the listed
 // subdirectories where their permissions are still exactly an installer's; anything else is left as
 // it is. See restoreInheritance() in FileSecurity.h. Returns how many directories inherit again, and
@@ -866,7 +894,8 @@ static int l_FilePathRestoreInheritance(lua_State* L)
 {
     const char* path = luaL_checkstring(L, 1);
     std::vector<std::wstring> subdirs;
-    if (lua_istable(L, 2)) {
+    if (!lua_isnoneornil(L, 2)) {
+        luaL_checktype(L, 2, LUA_TTABLE);
         const lua_Integer count = luaL_len(L, 2);
         for (lua_Integer i = 1; i <= count; ++i) {
             lua_rawgeti(L, 2, i);
@@ -2117,28 +2146,93 @@ function RunDataCollectorBatch(root, remove)
     return false
 end
 
--- Components packed unchanged from the Taiji release server; others maintain them. Setup never sets
--- permissions on their directories, which keep what they inherit from the install root. Earlier
+-- Components packed unchanged from the Taiji release server; others maintain them. Setup does not
+-- set permissions on their directories, which keep what they inherit from the install root. Earlier
 -- installers did harden them, and the listed subdirectories (parents first): undo that, and only
 -- that. Permissions the site set itself stay. A failure is logged and does not stop the setup.
+-- TaiJiDataSvc\\data, the PostgreSQL cluster (password hashes, pg_hba.conf), is the exception: Users
+-- get no access, so it is not listed and keeps the permissions it has.
 VENDOR_DIRECTORIES = {
-    {name = "TaiJiDataSvc", subdirs = {"data"}},
+    {name = "TaiJiDataSvc"},
     {name = "TaiJiDataClient", subdirs = {"log", "log\\datacollector", "log\\dataviewer"}},
     {name = "TaiJiPYSim"},
-    {name = "Tools"},
 }
+
+local function RestoreInheritedPermissions(path, subdirs)
+    local restored, problem, code = installx.FilePathRestoreInheritance(path, subdirs)
+    if restored > 0 then
+        installx.LogPrint("Inherited permissions restored: " .. path .. " (" .. restored .. " directories)")
+    end
+    if problem then
+        installx.LogPrint("WARNING: cannot restore inherited permissions of " .. problem .. ", error " .. tostring(code))
+    end
+end
 
 function RestoreVendorDirectories(root)
     for _, dir in ipairs(VENDOR_DIRECTORIES) do
-        local path = root .. "\\" .. dir.name
-        local restored, problem, code = installx.FilePathRestoreInheritance(path, dir.subdirs)
-        if restored > 0 then
-            installx.LogPrint("Inherited permissions restored: " .. path .. " (" .. restored .. " directories)")
+        RestoreInheritedPermissions(root .. "\\" .. dir.name, dir.subdirs)
+    end
+end
+
+-- A new TaiJiDataSvc: data gives Users no access before the archive fills it. An existing one is
+-- left as it is. Returns true, or false, the refused path and the Win32 error.
+function PrepareDataServiceDirectory(root)
+    local path = root .. "\\TaiJiDataSvc"
+    if installx.FilePathExists(path) then return true end
+    local ok, problem, code = installx.FilePathCreateInheriting(path)
+    if ok then ok, problem, code = installx.FilePathSecure(path .. "\\data", false) end
+    if ok then return true end
+    installx.FilePathDelete(path)  -- else the next run takes it for an installed data service
+    return false, problem, code
+end
+
+-- Our own program directories below the install root, with the subdirectories Users cannot read,
+-- and the vendor data directory they cannot read either.
+local HOST_PRIVATE = {"keelhost.d", "hostvm.d"}
+local OWN_DIRECTORIES = {
+    {name = "Common"}, {name = "Uninstall"}, {name = "WinPy313"}, {name = "Tools"},
+    {name = "TaiJiMPC5"}, {name = "TaiJiMPC6"}, {name = "TaiJiOPCSim"},
+    {name = "TaijiHost5", private = HOST_PRIVATE}, {name = "TaijiHost6", private = HOST_PRIVATE},
+    {name = "HostVM", private = HOST_PRIVATE}, {name = "HostVM5", private = HOST_PRIVATE},
+    {name = "KeelHost", private = HOST_PRIVATE},
+    {name = "TaiJiDataSvc\\data", closed = true},
+}
+
+-- The install root keeps (or, created here, gets) the permissions Windows gives it, so that the
+-- vendor directories inherit those. Earlier installers hardened a root they created; that is undone
+-- when its permissions are still exactly theirs. Our own directories may have been protected by
+-- such a root alone: each that exists, or is named in create (those this run fills), is secured
+-- itself first, and if one cannot be, an existing root stays hardened.
+-- Returns true, or false, the refused path and the Win32 error.
+function PrepareInstallRoot(root, create)
+    local fresh = not installx.FilePathExists(root)
+    if fresh then
+        installx.LogPrint("Makedir " .. root .. " ...")
+        local ok, problem, code = installx.FilePathCreateInheriting(root)
+        if not ok then return false, problem, code end
+    else
+        if not root:find("\\", 1, true) then return true end  -- a drive
+        local hardened, code = installx.FilePathIsHardened(root)
+        if hardened == nil then
+            installx.LogPrint("WARNING: cannot read the permissions of " .. root .. ", error " .. tostring(code))
         end
-        if problem then
-            installx.LogPrint("WARNING: cannot restore inherited permissions of " .. problem .. ", error " .. tostring(code))
+        if not hardened then return true end
+    end
+    local wanted = {}
+    for _, name in ipairs(create or {}) do wanted[name:lower()] = true end
+    for _, dir in ipairs(OWN_DIRECTORIES) do
+        local path = root .. "\\" .. dir.name
+        if wanted[dir.name:lower()] or (not fresh and installx.FilePathExists(path)) then
+            local ok, problem, code = installx.FilePathSecure(path, not dir.closed, dir.private)
+            if not ok then
+                if fresh then return false, problem, code end
+                installx.LogPrint("WARNING: " .. root .. " stays hardened, cannot secure " .. tostring(problem) .. ", error " .. tostring(code))
+                return true
+            end
         end
     end
+    if not fresh then RestoreInheritedPermissions(root) end
+    return true
 end
 
 function RunBatchFile(batchPath, waitSeconds)
@@ -2188,6 +2282,8 @@ static const luaL_Reg reglib[] = {
     {"HostVMInfoAttribute", l_HostVMInfoAttribute},
     {"FilePathCreateDirectory", l_FilePathCreateDirectory},
     {"FilePathSecure", l_FilePathSecure},
+    {"FilePathCreateInheriting", l_FilePathCreateInheriting},
+    {"FilePathIsHardened", l_FilePathIsHardened},
     {"FilePathRestoreInheritance", l_FilePathRestoreInheritance},
     {"FilePathGetSpecialLocation", l_FilePathGetSpecialLocation},
     {"FilePathMkdir", l_FilePathMakeDir},

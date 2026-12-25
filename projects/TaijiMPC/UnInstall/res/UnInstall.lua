@@ -193,9 +193,7 @@ function PreSetup()
     local keepShared = HasTaijiMPC6()
     if not keepShared then
         local state = DataCollectorState(_dirCompany)
-        if state == "conflict" or (state ~= "absent" and
-            (not installx.FilePathSecure(_dirCompany .. "\\TaiJiDataClient", true)
-             or not RunDataCollectorBatch(_dirCompany, true))) then
+        if state == "conflict" or (state ~= "absent" and not RunDataCollectorBatch(_dirCompany, true)) then
             installx.LogPrint("TaiJiDataCollector: removal or ownership verification failed")
             return false
         end

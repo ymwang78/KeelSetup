@@ -324,7 +324,8 @@ end
 --   dirs             directories under the install root its archive fills; SecureInstallDirectories
 --                    lets only SYSTEM and Administrators change them, Users may read
 --   vendor           packed unchanged from the Taiji release server: its dirs (VENDOR_DIRECTORIES in
---                    install_base.lua) are never secured and keep their inherited permissions
+--                    install_base.lua) are not secured and keep their inherited permissions, except
+--                    TaiJiDataSvc\data (PrepareDataServiceDirectory)
 --   privateSubdirs   {[dir] = {names}}: directories directly below one of dirs that give Users no
 --                    access at all, at no point: they hold secrets
 -- An item whose archive this installer does not carry (installx.PackageInfo returns nil) is hidden.
@@ -373,7 +374,7 @@ local COMPONENTS = {
           desc = {"TaiJiPYSim 仿真服务", "TaiJiPYSim simulation service"} },
     }},
     { id = "Tool", name = {"Tool", "Tools"}, items = {
-        { id = "RUS", res = 190, marker = "Tools\\RUS_TJC.exe", vendor = true, dirs = {"Tools"},
+        { id = "RUS", res = 190, marker = "Tools\\RUS_TJC.exe", dirs = {"Tools"},
           name = {"RUS_TJC 授权工具", "RUS_TJC license tool"},
           desc = {"加密狗授权更新工具", "Sentinel license update tool"} },
     }},
@@ -1737,9 +1738,10 @@ end
 --
 -- Only the directories of the components we build are secured. The third-party ones (vendor) keep the
 -- permissions they inherit from the install root, by the owner's decision (2026-12-25): their programs
--- write next to themselves when run without elevation. So the root is never secured either, not even
--- one this run creates; other products live there too (KeelBase's C:\TaijiControl\KeelBase keeps Users
--- out of its Data\). A directory another user creates there first is refused by FilePathSecure.
+-- write next to themselves when run without elevation. TaiJiDataSvc\data alone gives Users no access.
+-- So the root is never secured either, not even one this run creates (PrepareInstallRoot); other
+-- products live there too (KeelBase's C:\TaijiControl\KeelBase keeps Users out of its Data\). A
+-- directory another user creates there first is refused by FilePathSecure.
 
 local _projectsSecured = false  -- KeelHost's projects directories are secured in this run
 
@@ -1886,11 +1888,9 @@ end
 -- Returns true, or false, the path FilePathSecure refused and the Win32 error.
 function SecureInstallDirectories()
     _projectsSecured = false
-    if not installx.FilePathExists(_dirCompany) then
-        installx.LogPrint("Makedir " .. _dirCompany .. " ...")
-        if not installx.FilePathMkdir(_dirCompany) then
-            return false, _dirCompany, "mkdir"
-        end
+    local rootOk, rootProblem, rootCode = PrepareInstallRoot(_dirCompany)
+    if not rootOk then
+        return false, rootProblem, rootCode
     end
     -- Each directory once (two items fill Common\), with the private subdirectories of every item.
     local dirs, private, createPrivate = {}, {}, {}
@@ -1948,7 +1948,13 @@ function SecureInstallDirectories()
         end
     end
     if ComponentSelected("TaijiMPC.KeelHost") and ResolveHostConfigPath() ~= nil then
-        return SecureHostProjects()
+        local secured, problem, code = SecureHostProjects()
+        if not secured then
+            return false, problem, code
+        end
+    end
+    if ComponentSelected("DataService.Svr") then
+        return PrepareDataServiceDirectory(_dirCompany)
     end
     return true
 end

@@ -315,7 +315,9 @@ local function makeState(opts)
             end
             return regGet(root, path, name)
         end,
-        FilePathRestoreInheritance = function() return 0, nil, 0 end,
+        FilePathCreateInheriting = function() return true end,
+    FilePathIsHardened = function() return false end,
+    FilePathRestoreInheritance = function() return 0, nil, 0 end,
         FilePathSecure = function() return true end,
         RegGetDefaultValue = function() return nil end,
         RegSetValue = regSet,
@@ -335,12 +337,13 @@ end
 
 local count = 0
 
--- The third-party directories are never secured; earlier installers' hardening of them is undone.
+-- The third-party directories are never secured (but for a new TaiJiDataSvc\\data); earlier
+-- installers' hardening of them is undone.
 do
     local env, state = loadScript(INSTALL_SCRIPT, {files = {"C:\\TaijiControl"}})
     local restored = {}
     env.installx.FilePathSecure = function(path)
-        assert(path:find("^C:\\TaijiControl\\TaijiHost5"), path)
+        assert(path:find("^C:\\TaijiControl\\TaijiHost5") or path == "C:\\TaijiControl\\TaiJiDataSvc\\data", path)
         return true
     end
     env.installx.FilePathRestoreInheritance = function(path, subdirs)
@@ -350,7 +353,32 @@ do
     env.StartSetup()
     assert(#state.unzipCalls == 1)
     assert(table.concat(restored, ",") ==
-        "TaiJiDataSvc[data],TaiJiDataClient[log;log\\datacollector;log\\dataviewer],TaiJiPYSim[],Tools[]")
+        "TaiJiDataSvc[],TaiJiDataClient[log;log\\datacollector;log\\dataviewer],TaiJiPYSim[]")
+    count = count + 1
+end
+
+-- A first install creates the root unhardened before any FilePathSecure (which would create it
+-- hardened), and still includes the data service whose directory it prepares.
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {})
+    local calls, present = {}, env.installx.FilePathExists
+    local made = {}
+    env.installx.FilePathExists = function(path) return made[path] or present(path) end
+    env.installx.FilePathCreateInheriting = function(path) table.insert(calls, "create " .. path) made[path] = true return true end
+    env.installx.FilePathSecure = function(path, users)
+        table.insert(calls, "secure " .. path .. (users and "" or " private")) made[path] = true return true
+    end
+    env.StartSetup()
+    local root = "C:\\TaijiControl"
+    local expected = {"create " .. root}
+    for _, name in ipairs({"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim", "TaijiHost5"}) do
+        table.insert(expected, "secure " .. root .. "\\" .. name)
+    end
+    for _, call in ipairs({"secure " .. root .. "\\TaijiHost5\\keelhost.d private", "create " .. root .. "\\TaiJiDataSvc",
+                           "secure " .. root .. "\\TaiJiDataSvc\\data private"}) do table.insert(expected, call) end
+    assert(table.concat(calls, "\n") == table.concat(expected, "\n"), table.concat(calls, "\n"))
+    assert(#state.unzipCalls == 1)
+    for _, prefix in ipairs(state.unzipCalls[1].skip or {}) do assert(prefix ~= "TaiJiDataSvc") end
     count = count + 1
 end
 

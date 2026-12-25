@@ -84,6 +84,8 @@ Demo installers are under `projects/` and need their binary `.7z` resources pres
 | `FilePathMkdir(path)` | Create directories recursively |
 | `FilePathDelete(path)` | Delete file or directory; read-only files are deleted too; a junction or link in the tree is removed itself, never followed |
 | `FilePathSecure(path, usersCanRead[, privateSubdirs])` | Create `path` as needed and make it a directory only SYSTEM and Administrators can change (owner Administrators, protected DACL, Users read & execute when `usersCanRead`), for a LocalSystem service to run from; the names in `privateSubdirs` (e.g. `{"Data"}`) give Users no access at any point; refuses a junction on the way or inside, a directory another user owns, and in an existing path any file or directory another user owns: `false, path, win32Error` |
+| `FilePathCreateInheriting(path)` | Create `path` and missing parents with inherited permissions; refuses a junction or a directory another user owns on the way: `false, path, win32Error` |
+| `FilePathIsHardened(path)` | Whether `path` has exactly the permissions `FilePathSecure(path, true)` gives; `nil, win32Error` when they cannot be read |
 | `FilePathRestoreInheritance(path[, subdirs])` | Undo `FilePathSecure` on `path` and the listed subdirectories (relative, parents first): each whose DACL is still exactly one an installer wrote inherits from its parent again; any other is left as it is. Returns `count, failedPath, win32Error` (`nil, 0` when none failed). For third-party components, see `RestoreVendorDirectories` in `install_base.lua` |
 | `FilePathCopy(src, dst, overwrite)` | Copy file (returns `ok, win32Error`) |
 | `FilePathMove(src, dst)` | Move/rename a file or directory without following symlinks (returns `ok, win32Error`) |

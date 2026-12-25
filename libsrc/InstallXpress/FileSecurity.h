@@ -488,6 +488,40 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
     return result;
 }
 
+// Creates path, and missing parents, with the permissions Windows gives a new directory (inherited).
+// Refuses the same existing directories on the way as secureDirectory(), before creating anything.
+inline SecureDirectoryResult createInheritingDirectory(const std::wstring& path)
+{
+    using namespace file_security;
+    std::wstring target;
+    std::vector<std::wstring> prefixes;
+    if (!splitDrivePath(path, target, prefixes))
+        return fail(path, ERROR_BAD_PATHNAME);
+    for (const auto& prefix : prefixes) {
+        DWORD flags = GetFileAttributesW(prefix.c_str());
+        if (flags == INVALID_FILE_ATTRIBUTES) {
+            if (CreateDirectoryW(prefix.c_str(), nullptr))
+                continue;
+            if (GetLastError() != ERROR_ALREADY_EXISTS)
+                return fail(prefix, GetLastError());
+            flags = GetFileAttributesW(prefix.c_str());  // someone else was faster
+            if (flags == INVALID_FILE_ATTRIBUTES)
+                return fail(prefix, GetLastError());
+        }
+        if (flags & FILE_ATTRIBUTE_REPARSE_POINT)
+            return fail(prefix, ERROR_REPARSE_POINT_ENCOUNTERED);
+        if (!(flags & FILE_ATTRIBUTE_DIRECTORY))
+            return fail(prefix, ERROR_DIRECTORY);
+        bool trusted = false;
+        DWORD status = ownerIsTrusted(prefix, trusted);
+        if (status != ERROR_SUCCESS || !trusted)
+            return fail(prefix, status != ERROR_SUCCESS ? status : ERROR_INVALID_OWNER);
+    }
+    SecureDirectoryResult result;
+    result.ok = true;
+    return result;
+}
+
 struct RestoreInheritanceResult {
     int restored = 0;       // directories that inherit their permissions again
     std::wstring problem;   // the first directory that could not be restored
@@ -496,24 +530,65 @@ struct RestoreInheritanceResult {
 
 namespace file_security {
 
-// True when the directory's DACL is protected and is, entry by entry, one that an earlier installer
-// wrote: secureDirectory()'s final or staging DACL (the latter left by an interrupted run), or the
-// one the former log hardening of TaiJiDataClient gave log\datacollector and log\dataviewer.
-inline DWORD hasInstallerDacl(const std::wstring& path, bool& matches)
+// An open directory. While it is open nobody can rename or delete it or a directory above it.
+struct PinnedDirectory {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    PinnedDirectory() = default;
+    PinnedDirectory(const PinnedDirectory&) = delete;
+    PinnedDirectory& operator=(const PinnedDirectory&) = delete;
+    ~PinnedDirectory() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+};
+
+// Opens path itself, never what a link there or on the way points at. Leaves pin closed when there
+// is no such directory, or a file or link instead. ERROR_REPARSE_POINT_ENCOUNTERED: a link above it.
+inline DWORD pinDirectory(const std::wstring& path, DWORD access, PinnedDirectory& pin)
+{
+    // Without FILE_SHARE_DELETE; that counts only for a handle with a data access right.
+    HANDLE handle = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : error;
+    }
+    PinnedDirectory opened;
+    opened.handle = handle;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle, &info))
+        return GetLastError();
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        return ERROR_SUCCESS;
+    std::vector<wchar_t> actual(32768), expected(32768);
+    DWORD length = GetFinalPathNameByHandleW(handle, actual.data(), (DWORD)actual.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length == 0 || length >= actual.size())
+        return length == 0 ? GetLastError() : ERROR_FILENAME_EXCED_RANGE;
+    length = GetLongPathNameW(path.c_str(), expected.data(), (DWORD)expected.size());
+    if (length == 0 || length >= expected.size())
+        return length == 0 ? GetLastError() : ERROR_FILENAME_EXCED_RANGE;
+    if (_wcsicmp(actual.data(), (std::wstring(L"\\\\?\\") + expected.data()).c_str()) != 0)
+        return ERROR_REPARSE_POINT_ENCOUNTERED;
+    pin.handle = handle;
+    opened.handle = INVALID_HANDLE_VALUE;
+    return ERROR_SUCCESS;
+}
+
+// True when a trusted owner has the directory and its DACL is protected and, entry by entry, one of
+// sddls. A user could give a directory of their own any DACL, hence the owner.
+inline DWORD hasDacl(HANDLE dir, const std::vector<std::wstring>& sddls, bool& matches)
 {
     matches = false;
+    PSID owner = nullptr;
     PACL dacl = nullptr;
     PSECURITY_DESCRIPTOR current = nullptr;
-    DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
-                                         nullptr, nullptr, &dacl, nullptr, &current);
+    DWORD status = GetSecurityInfo(dir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                   &owner, nullptr, &dacl, nullptr, &current);
     if (status != ERROR_SUCCESS)
         return status;
     SECURITY_DESCRIPTOR_CONTROL control = 0;
     DWORD revision = 0;
-    if (dacl != nullptr && GetSecurityDescriptorControl(current, &control, &revision) && (control & SE_DACL_PROTECTED)) {
-        for (const auto& sddl : {securityDescriptorSddl(true), securityDescriptorSddl(false),
-                                 stagingSecurityDescriptorSddl(true), stagingSecurityDescriptorSddl(false),
-                                 std::wstring(L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OIIO;0x1301bf;;;BU)")}) {
+    if (!GetSecurityDescriptorControl(current, &control, &revision))
+        status = GetLastError();
+    else if (dacl != nullptr && (control & SE_DACL_PROTECTED) && owner != nullptr && isTrustedOwner(owner)) {
+        for (const auto& sddl : sddls) {
             PSECURITY_DESCRIPTOR descriptor = nullptr;
             if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
                 status = GetLastError();
@@ -521,8 +596,8 @@ inline DWORD hasInstallerDacl(const std::wstring& path, bool& matches)
             }
             PACL known = nullptr;
             BOOL present = FALSE, defaulted = FALSE;
-            GetSecurityDescriptorDacl(descriptor, &present, &known, &defaulted);
-            bool same = known->AceCount == dacl->AceCount;
+            bool same = GetSecurityDescriptorDacl(descriptor, &present, &known, &defaulted) && present && known != nullptr
+                && known->AceCount == dacl->AceCount;
             for (DWORD i = 0; same && i < known->AceCount; ++i) {
                 ACE_HEADER *a = nullptr, *b = nullptr;
                 same = GetAce(known, i, reinterpret_cast<void**>(&a)) && GetAce(dacl, i, reinterpret_cast<void**>(&b))
@@ -539,50 +614,79 @@ inline DWORD hasInstallerDacl(const std::wstring& path, bool& matches)
     return status;
 }
 
+// What earlier installers gave the directories restoreInheritance() is for: secureDirectory()'s
+// final DACL, its staging one (left by an interrupted run), and the one of the former log hardening
+// of TaiJiDataClient (log\datacollector, log\dataviewer). Not the DACLs without Users: those protect
+// TaiJiDataSvc\data, or, on an interrupted TaiJiDataSvc, a data directory that only inherits it.
+inline std::vector<std::wstring> restorableSddls()
+{
+    return {securityDescriptorSddl(true), stagingSecurityDescriptorSddl(true),
+            L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OIIO;0x1301bf;;;BU)"};
+}
+
+// "log\\datacollector": names below a directory, never out of it.
+inline bool isRelativeSubpath(const std::wstring& path)
+{
+    size_t start = 0;
+    for (;;) {
+        size_t end = path.find_first_of(L"\\/", start);
+        std::wstring part = path.substr(start, end == std::wstring::npos ? end : end - start);
+        if (part.empty() || part == L"." || part == L".." || part.find(L':') != std::wstring::npos)
+            return false;
+        if (end == std::wstring::npos)
+            return true;
+        start = end + 1;
+    }
+}
+
 }  // namespace file_security
 
-// Undoes, for a directory of a third-party component, the hardening earlier installers gave it: path
-// and each of subdirs (paths relative to it, parents before children) whose DACL is one of theirs
-// inherits from its parent again, as does everything below it that is not protected itself. Every
-// other directory keeps its permissions as they are, inherited or set by the site; so do explicit
-// entries of the files and directories below. The owner stays Administrators. A path that is, or
-// leads through, a reparse point is left alone: secureDirectory() never accepted one.
+// True when path is a directory with exactly the DACL secureDirectory(path, true) gives.
+inline DWORD isHardenedDirectory(const std::wstring& path, bool& hardened)
+{
+    using namespace file_security;
+    hardened = false;
+    std::wstring target;
+    std::vector<std::wstring> prefixes;
+    if (!splitDrivePath(path, target, prefixes))
+        return ERROR_BAD_PATHNAME;
+    PinnedDirectory pin;
+    DWORD status = pinDirectory(target, READ_CONTROL, pin);
+    if (status != ERROR_SUCCESS || pin.handle == INVALID_HANDLE_VALUE)
+        return status;
+    return hasDacl(pin.handle, {securityDescriptorSddl(true)}, hardened);
+}
+
+// Undoes the hardening earlier installers gave a directory that should not have it: path and each of
+// subdirs (relative to it, parents before children) whose DACL is one of theirs inherits from its
+// parent again, as does everything below it that is not protected itself. Every other directory
+// keeps its permissions as they are, inherited or set by the site; so do explicit entries of the
+// files and directories below. The owner stays Administrators. Links are never followed.
 inline RestoreInheritanceResult restoreInheritance(const std::wstring& path, const std::vector<std::wstring>& subdirs = {})
 {
     using namespace file_security;
     RestoreInheritanceResult result;
-    // Children first: while path itself is still protected, no user can put a link in the way.
     std::vector<std::wstring> targets(subdirs.rbegin(), subdirs.rend());
-    for (auto& sub : targets)
-        sub = path + L"\\" + sub;
-    targets.push_back(path);
-    for (const auto& candidate : targets) {
+    targets.push_back(L"");
+    for (const auto& sub : targets) {
+        const std::wstring candidate = sub.empty() ? path : path + L"\\" + sub;
         std::wstring target;
         std::vector<std::wstring> prefixes;
-        DWORD status = splitDrivePath(candidate, target, prefixes) ? ERROR_SUCCESS : ERROR_BAD_PATHNAME;
-        bool matches = status == ERROR_SUCCESS;
-        for (const auto& prefix : prefixes) {
-            DWORD flags = GetFileAttributesW(prefix.c_str());
-            if (flags == INVALID_FILE_ATTRIBUTES) {
-                DWORD error = GetLastError();
-                if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
-                    status = error;
-                matches = false;
-                break;
-            }
-            if (!(flags & FILE_ATTRIBUTE_DIRECTORY) || (flags & FILE_ATTRIBUTE_REPARSE_POINT)) {
-                matches = false;
-                break;
-            }
-        }
-        if (matches)
-            status = hasInstallerDacl(target, matches);
+        const bool isRoot = &sub == &targets.back();
+        DWORD status = (isRoot || isRelativeSubpath(sub)) && splitDrivePath(candidate, target, prefixes)
+            ? ERROR_SUCCESS : ERROR_BAD_PATHNAME;
+        PinnedDirectory pin;
+        if (status == ERROR_SUCCESS)
+            status = pinDirectory(target, READ_CONTROL | WRITE_DAC, pin);
+        bool matches = false;
+        if (status == ERROR_SUCCESS && pin.handle != INVALID_HANDLE_VALUE)
+            status = hasDacl(pin.handle, restorableSddls(), matches);
         if (status == ERROR_SUCCESS && matches) {
             ACL empty{};  // no explicit entry; only what the parent passes on
             InitializeAcl(&empty, sizeof(empty), ACL_REVISION);
-            status = SetNamedSecurityInfoW(const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT,
-                                           DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
-                                           nullptr, nullptr, &empty, nullptr);
+            status = SetSecurityInfo(pin.handle, SE_FILE_OBJECT,
+                                     DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION,
+                                     nullptr, nullptr, &empty, nullptr);
             if (status == ERROR_SUCCESS)
                 ++result.restored;
         }

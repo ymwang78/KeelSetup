@@ -281,6 +281,8 @@ installx = {
     ProcessStopAtPath = function(path) table.insert(commands, "stoppath " .. path) return true, 0 end,
     FilePathMkdir = function() return true end,
     -- Which directories get secured is tests/test_taijimpc6_security.lua's business.
+    FilePathCreateInheriting = function() return true end,
+    FilePathIsHardened = function() return false end,
     FilePathRestoreInheritance = function() return 0, nil, 0 end,
     FilePathSecure = function(path) table.insert(commands, "secure " .. path) return true end,
     HostVMInfoAttribute = function(path, name, element)

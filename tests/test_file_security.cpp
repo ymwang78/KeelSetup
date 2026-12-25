@@ -374,23 +374,22 @@ TEST_F(SecureDirectoryFixture, RestoredTreesMatchUntouchedOnes) {
     const auto plain = base + L"\\plain", client = base + L"\\client";
     for (const auto& root : {plain, client})
         for (const auto& file : files) writeFile(root + file);
-    ASSERT_TRUE(secureDirectory(client, true, {L"data"}).ok);
+    ASSERT_TRUE(secureDirectory(client, true, {L"private"}).ok);
     ASSERT_TRUE(secureDirectory(client + L"\\log", true).ok);
     ASSERT_TRUE(secureDirectory(client + L"\\log\\datacollector", true).ok);
     setSecurity(client + L"\\log\\datacollector", kLogSinkSddl,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
-    EXPECT_EQ(summarize(client + L"\\data\\base\\1").users, 0u);
 
-    auto result = restoreInheritance(client, {L"data", L"log", L"log\\datacollector", L"log\\missing"});
+    auto result = restoreInheritance(client, {L"log", L"log\\datacollector", L"log\\missing"});
     EXPECT_EQ(result.error, (DWORD)ERROR_SUCCESS);
-    EXPECT_EQ(result.restored, 4);
+    EXPECT_EQ(result.restored, 3);
     for (const auto& list : {dirs, files})
         for (const auto& item : list) {
             EXPECT_FALSE(summarize(client + item).isProtected);
             EXPECT_EQ(daclSddl(client + item), daclSddl(plain + item)) << std::filesystem::path(item).string();
         }
     EXPECT_TRUE(summarize(client).users & FILE_ADD_FILE);
-    EXPECT_EQ(restoreInheritance(client, {L"data", L"log", L"log\\datacollector"}).restored, 0);  // nothing left to do
+    EXPECT_EQ(restoreInheritance(client, {L"log", L"log\\datacollector"}).restored, 0);  // nothing left to do
 }
 
 // A run the installer did not finish left its staging DACL.
@@ -398,10 +397,11 @@ TEST_F(SecureDirectoryFixture, InterruptedHardeningIsRestored) {
     for (bool users : {true, false}) {
         const auto dir = base + (users ? L"\\staged1" : L"\\staged0");
         writeFile(dir + L"\\file");
-        setSecurity(dir, file_security::stagingSecurityDescriptorSddl(users).c_str(),
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
-        EXPECT_EQ(restoreInheritance(dir).restored, 1);
-        EXPECT_FALSE(summarize(dir).isProtected);
+        setSecurity(dir, (L"O:BA" + file_security::stagingSecurityDescriptorSddl(users).substr(4)).c_str(),
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+        // Without Users it may be all that hides a data directory: left closed.
+        EXPECT_EQ(restoreInheritance(dir).restored, users ? 1 : 0);
+        EXPECT_EQ(summarize(dir).isProtected, !users);
     }
 }
 
@@ -437,6 +437,75 @@ TEST_F(SecureDirectoryFixture, RestoreLeavesOwnComponentsAndLinkTargets) {
     EXPECT_EQ(restoreInheritance(vendor).restored, 1);
     EXPECT_TRUE(file_security::isPathAlreadySecured(own, true));
     EXPECT_FALSE(summarize(vendor).isProtected);
+    // The link as a subdirectory, and on the way to one.
+    writeFile(own + L"\\sub\\file");
+    ASSERT_TRUE(secureDirectory(own + L"\\sub", true).ok);
+    EXPECT_EQ(restoreInheritance(base, {L"link"}).restored, 0);
+    auto through = restoreInheritance(link + L"\\sub");
+    EXPECT_EQ(through.restored, 0);
+    EXPECT_EQ(through.error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(own + L"\\sub", true));
+    // Names that lead out of the directory.
+    for (const wchar_t* bad : {L"..\\TaijiHost6", L"a\\..\\..\\TaijiHost6", L"", L".", L"\\x", L"x\\", L"C:"}) {
+        auto refused = restoreInheritance(vendor, {bad});
+        EXPECT_EQ(refused.restored, 0);
+        EXPECT_EQ(refused.error, (DWORD)ERROR_BAD_PATHNAME);
+    }
+    EXPECT_TRUE(file_security::isPathAlreadySecured(own, true));
+}
+
+// Opening a hardened root to its vendor directories leaves what is protected itself protected:
+// our components, and the data directory Users cannot read. Explicit entries below stay.
+TEST_F(SecureDirectoryFixture, RestoredRootKeepsProtectedDirectories) {
+    setSecurity(base, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    const auto root = base + L"\\root", own = root + L"\\Common", svc = root + L"\\TaiJiDataSvc";
+    ASSERT_TRUE(secureDirectory(root, true).ok);
+    writeFile(own + L"\\a.dll");
+    writeFile(svc + L"\\bin\\pg_ctl.exe");
+    writeFile(svc + L"\\data\\pg_hba.conf");
+    writeFile(svc + L"\\site.txt");
+    ASSERT_TRUE(secureDirectory(own, true).ok);
+    ASSERT_TRUE(secureDirectory(svc, true, {L"data"}).ok);
+    setSecurity(svc + L"\\site.txt", L"D:(A;;FA;;;WD)", DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION);
+    bool hardened = false;
+    EXPECT_EQ(isHardenedDirectory(root, hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_TRUE(hardened);
+    EXPECT_EQ(isHardenedDirectory(svc + L"\\data", hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_FALSE(hardened);
+    const auto ownBefore = daclSddl(own + L"\\a.dll");
+    EXPECT_EQ(restoreInheritance(root).restored, 1);
+    EXPECT_EQ(restoreInheritance(svc).restored, 1);
+    EXPECT_EQ(isHardenedDirectory(root, hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_FALSE(hardened);
+    EXPECT_TRUE(summarize(svc + L"\\bin").users & FILE_ADD_FILE);
+    EXPECT_EQ(summarize(svc + L"\\site.txt").others, (ACCESS_MASK)FILE_ALL_ACCESS);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(own, true));
+    EXPECT_EQ(daclSddl(own + L"\\a.dll"), ownBefore);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(svc + L"\\data", false));
+    EXPECT_EQ(summarize(svc + L"\\data\\pg_hba.conf").users, 0u);
+}
+
+// A user can copy the DACL onto a directory of their own, but not its owner.
+TEST_F(SecureDirectoryFixture, HardenedLookalikeOfAnotherUserIsLeftAlone) {
+    const auto dir = base + L"\\lookalike";
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    setSecurity(dir, L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_EQ(restoreInheritance(dir).restored, 0);
+    EXPECT_TRUE(summarize(dir).isProtected);
+}
+
+TEST_F(SecureDirectoryFixture, InheritingDirectoryIsCreatedOnlyBelowTrustedOnes) {
+    ASSERT_TRUE(createInheritingDirectory(base + L"\\new\\root").ok);
+    EXPECT_FALSE(summarize(base + L"\\new").isProtected);
+    EXPECT_FALSE(summarize(base + L"\\new\\root").isProtected);
+    EXPECT_TRUE(createInheritingDirectory(base + L"\\new\\root").ok);
+    ASSERT_TRUE(makeJunction(base + L"\\link", base + L"\\new"));
+    EXPECT_EQ(createInheritingDirectory(base + L"\\link\\x").error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    EXPECT_EQ(GetFileAttributesW((base + L"\\new\\x").c_str()), INVALID_FILE_ATTRIBUTES);
+    setSecurity(base + L"\\new", L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_EQ(createInheritingDirectory(base + L"\\new\\x").error, (DWORD)ERROR_INVALID_OWNER);
+    EXPECT_EQ(createInheritingDirectory(L"relative").error, (DWORD)ERROR_BAD_PATHNAME);
 }
 
 #ifndef USE_GTEST_MAIN

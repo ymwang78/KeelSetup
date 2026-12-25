@@ -410,11 +410,17 @@ local function StartHostSetup()
         ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(registered), current))
         return false
     end
+    -- Before the first FilePathSecure, which would create a missing root hardened.
+    local rootOk, problem, code = PrepareInstallRoot(_dirCompany,
+        {"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim"})
+    if not rootOk then
+        ErrorHint(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
+        return false
+    end
     if not installx.FilePathSecure(_dirCompany .. "\\TaijiHost5", true, {"keelhost.d", "hostvm.d"}) then
         ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
         return false
     end
-    RestoreVendorDirectories(_dirCompany)
     local old, new = _dirCompany .. "\\HostVM5", _dirCompany .. "\\TaijiHost5"
     local migrating = installx.FilePathExists(old) and not installx.FilePathExists(current)
     if migrating and not installx.FilePathSecure(old, true, {"keelhost.d", "hostvm.d"}) then
@@ -428,6 +434,7 @@ local function StartHostSetup()
         ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. new)
         return false
     end
+    RestoreVendorDirectories(_dirCompany)
     pausedHost5 = nil
     local name = registered and installx.ServiceState("TaijiHost5") == "running" and "TaijiHost5"
         or (HostVM5ServiceIsOurs() and installx.ServiceState("HostVM5") == "running" and "HostVM5")
@@ -451,14 +458,14 @@ local function StartHostSetup()
         end
     end
 
-	installx.LogPrint("Check Exists " .. _dirCompany .. " ...")
-	if not installx.FilePathExists(_dirCompany) then
-		installx.LogPrint("Makedir " .. _dirCompany .. " ...")
-		if (not installx.FilePathMkdir(_dirCompany)) then
-			ErrorHint(_strResource.MKDIR_FAILED .. _dirCompany)
-			return false
-		end
-	end
+    _installTaiJiDataSvc = not installx.FilePathExists(_dirTaiJiDataSvc)
+    if _installTaiJiDataSvc then
+        local dataOk, dataProblem, dataCode = PrepareDataServiceDirectory(_dirCompany)
+        if not dataOk then
+            ErrorHint(_strResource.MKDIR_FAILED .. tostring(dataProblem) .. " (" .. tostring(dataCode) .. ")")
+            return false
+        end
+    end
 
     CustomLayeroutHide()
     installx.DuiVisible("custombtn", false)
@@ -469,7 +476,6 @@ local function StartHostSetup()
     installx.DuiVisible("sureportlayout", false)
     installx.DuiVisible("installprogress", true)
 
-	_installTaiJiDataSvc = not installx.FilePathExists(_dirTaiJiDataSvc)
 	local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
 	local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
 	local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)

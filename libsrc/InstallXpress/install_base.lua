@@ -89,28 +89,93 @@ function RunDataCollectorBatch(root, remove)
     return false
 end
 
--- Components packed unchanged from the Taiji release server; others maintain them. Setup never sets
--- permissions on their directories, which keep what they inherit from the install root. Earlier
+-- Components packed unchanged from the Taiji release server; others maintain them. Setup does not
+-- set permissions on their directories, which keep what they inherit from the install root. Earlier
 -- installers did harden them, and the listed subdirectories (parents first): undo that, and only
 -- that. Permissions the site set itself stay. A failure is logged and does not stop the setup.
+-- TaiJiDataSvc\\data, the PostgreSQL cluster (password hashes, pg_hba.conf), is the exception: Users
+-- get no access, so it is not listed and keeps the permissions it has.
 VENDOR_DIRECTORIES = {
-    {name = "TaiJiDataSvc", subdirs = {"data"}},
+    {name = "TaiJiDataSvc"},
     {name = "TaiJiDataClient", subdirs = {"log", "log\\datacollector", "log\\dataviewer"}},
     {name = "TaiJiPYSim"},
-    {name = "Tools"},
 }
+
+local function RestoreInheritedPermissions(path, subdirs)
+    local restored, problem, code = installx.FilePathRestoreInheritance(path, subdirs)
+    if restored > 0 then
+        installx.LogPrint("Inherited permissions restored: " .. path .. " (" .. restored .. " directories)")
+    end
+    if problem then
+        installx.LogPrint("WARNING: cannot restore inherited permissions of " .. problem .. ", error " .. tostring(code))
+    end
+end
 
 function RestoreVendorDirectories(root)
     for _, dir in ipairs(VENDOR_DIRECTORIES) do
-        local path = root .. "\\" .. dir.name
-        local restored, problem, code = installx.FilePathRestoreInheritance(path, dir.subdirs)
-        if restored > 0 then
-            installx.LogPrint("Inherited permissions restored: " .. path .. " (" .. restored .. " directories)")
+        RestoreInheritedPermissions(root .. "\\" .. dir.name, dir.subdirs)
+    end
+end
+
+-- A new TaiJiDataSvc: data gives Users no access before the archive fills it. An existing one is
+-- left as it is. Returns true, or false, the refused path and the Win32 error.
+function PrepareDataServiceDirectory(root)
+    local path = root .. "\\TaiJiDataSvc"
+    if installx.FilePathExists(path) then return true end
+    local ok, problem, code = installx.FilePathCreateInheriting(path)
+    if ok then ok, problem, code = installx.FilePathSecure(path .. "\\data", false) end
+    if ok then return true end
+    installx.FilePathDelete(path)  -- else the next run takes it for an installed data service
+    return false, problem, code
+end
+
+-- Our own program directories below the install root, with the subdirectories Users cannot read,
+-- and the vendor data directory they cannot read either.
+local HOST_PRIVATE = {"keelhost.d", "hostvm.d"}
+local OWN_DIRECTORIES = {
+    {name = "Common"}, {name = "Uninstall"}, {name = "WinPy313"}, {name = "Tools"},
+    {name = "TaiJiMPC5"}, {name = "TaiJiMPC6"}, {name = "TaiJiOPCSim"},
+    {name = "TaijiHost5", private = HOST_PRIVATE}, {name = "TaijiHost6", private = HOST_PRIVATE},
+    {name = "HostVM", private = HOST_PRIVATE}, {name = "HostVM5", private = HOST_PRIVATE},
+    {name = "KeelHost", private = HOST_PRIVATE},
+    {name = "TaiJiDataSvc\\data", closed = true},
+}
+
+-- The install root keeps (or, created here, gets) the permissions Windows gives it, so that the
+-- vendor directories inherit those. Earlier installers hardened a root they created; that is undone
+-- when its permissions are still exactly theirs. Our own directories may have been protected by
+-- such a root alone: each that exists, or is named in create (those this run fills), is secured
+-- itself first, and if one cannot be, an existing root stays hardened.
+-- Returns true, or false, the refused path and the Win32 error.
+function PrepareInstallRoot(root, create)
+    local fresh = not installx.FilePathExists(root)
+    if fresh then
+        installx.LogPrint("Makedir " .. root .. " ...")
+        local ok, problem, code = installx.FilePathCreateInheriting(root)
+        if not ok then return false, problem, code end
+    else
+        if not root:find("\\", 1, true) then return true end  -- a drive
+        local hardened, code = installx.FilePathIsHardened(root)
+        if hardened == nil then
+            installx.LogPrint("WARNING: cannot read the permissions of " .. root .. ", error " .. tostring(code))
         end
-        if problem then
-            installx.LogPrint("WARNING: cannot restore inherited permissions of " .. problem .. ", error " .. tostring(code))
+        if not hardened then return true end
+    end
+    local wanted = {}
+    for _, name in ipairs(create or {}) do wanted[name:lower()] = true end
+    for _, dir in ipairs(OWN_DIRECTORIES) do
+        local path = root .. "\\" .. dir.name
+        if wanted[dir.name:lower()] or (not fresh and installx.FilePathExists(path)) then
+            local ok, problem, code = installx.FilePathSecure(path, not dir.closed, dir.private)
+            if not ok then
+                if fresh then return false, problem, code end
+                installx.LogPrint("WARNING: " .. root .. " stays hardened, cannot secure " .. tostring(problem) .. ", error " .. tostring(code))
+                return true
+            end
         end
     end
+    if not fresh then RestoreInheritedPermissions(root) end
+    return true
 end
 
 function RunBatchFile(batchPath, waitSeconds)

@@ -24,7 +24,7 @@ local DEFAULT_INFO = {projects_dir = "../TaiJiMPC_Projects", metadb_path = "../T
 
 local root, installed, missing, args, files, registry, commands, logs, errors, failed, unzipped, unzipDir
 local rootExists, unsafe, hostInfo, chosenPath
-local mkdirWorks, restoreFails = true, false
+local createWorks, restoreFails = true, false
 -- The state of each service this setup started or stopped (nil: never; read as no such service).
 -- PostSetup confirms a host service it switched to TaijiHost.exe runs before the legacy files go.
 local serviceStates = {}
@@ -168,7 +168,14 @@ installx = {
     end,
     ProcessKill = function(name) table.insert(commands, "kill " .. name) return true end,
     ProcessStopAtPath = function(path) table.insert(commands, "stoppath " .. path) return true, 0 end,
-    FilePathMkdir = function(path) table.insert(commands, "mkdir " .. path) return mkdirWorks end,
+    FilePathMkdir = function() return true end,
+    FilePathIsHardened = function() return false end,
+    FilePathCreateInheriting = function(path)
+        table.insert(commands, "create " .. path)
+        if not createWorks then return false, path, 5 end
+        files[lower(path)] = true
+        return true
+    end,
     FilePathChoose = function() return chosenPath end,
     FilePathUnzip = function(resourceIDs, directory)
         table.insert(commands, "unzip " .. directory)
@@ -278,8 +285,10 @@ local function securedFirst()
     for i, command in ipairs(commands) do
         if command:match("^secure ") or command:match("^restore ") then
             lastSecure = i
-        elseif command:match("^mkdir ") then
+        elseif command == "create " .. root then
             assert(lastSecure == 0, "root created first")
+        elseif command:match("^create ") then
+            lastSecure = i
         elseif firstOther == nil then
             firstOther = i
         end
@@ -290,11 +299,12 @@ end
 -- keelhost.d\ is a private subdirectory of its component's call, so Users
 -- can read them at no point; one that is not there yet is created by a call of its own, without
 -- access for Users, before the archive fills it.
-local ALL_DIRS = "Common,Uninstall,WinPy313,TaijiHost6{keelhost.d},TaijiHost6\\keelhost.d private,TaijiMPC6"
+local ALL_DIRS = "Common,Uninstall,WinPy313,TaijiHost6{keelhost.d},TaijiHost6\\keelhost.d private,TaijiMPC6,Tools,"
+    .. "TaiJiDataSvc\\data private"
 
 -- A fresh install creates the root with the permissions Windows gives it, then secures the
 -- directories of our own components (Common\ once, though two items fill it); all before anything
--- else happens. The third-party ones are never secured.
+-- else happens. Of the third-party ones only TaiJiDataSvc\\data is, without access for Users.
 scenario({rootExists = false})
 StartSetup()
 check(secured() == ALL_DIRS, "fresh: " .. secured())
@@ -318,7 +328,7 @@ check(secured() == ALL_DIRS, "existing root not secured: " .. secured())
 
 -- Every run undoes earlier versions' hardening of the third-party directories, selected or not, and
 -- of nothing else; a failure is logged and the installation goes on.
-local RESTORED = "TaiJiDataSvc[data],TaiJiDataClient[log;log\\datacollector;log\\dataviewer],TaiJiPYSim[],Tools[]"
+local RESTORED = "TaiJiDataSvc[],TaiJiDataClient[log;log\\datacollector;log\\dataviewer],TaiJiPYSim[]"
 local function restored()
     local list = {}
     for _, command in ipairs(commands) do
@@ -341,7 +351,7 @@ restoreFails = false
 -- A drive as the install root is never secured itself.
 scenario({root = "E:", args = {path = "E:\\", components = "Tool.RUS"}})
 StartSetup()
-check(secured() == "Common,Uninstall", "drive root: " .. secured())
+check(secured() == "Common,Uninstall,Tools", "drive root: " .. secured())
 check(unzipDir == "E:", "drive root extracts into E: " .. tostring(unzipDir))
 
 -- An upgrade secures ONLY selected components: unselected installed components (such as a kept
@@ -350,20 +360,20 @@ check(unzipDir == "E:", "drive root extracts into E: " .. tostring(unzipDir))
 scenario({installed = {"Common.Runtime", "TaijiMPC.KeelHost", "DataService.Svr"}, args = {components = "Tool.RUS"},
           info = {projects_dir = "../MyProjects", metadb_path = "../MyProjects/subvm.db"}})
 StartSetup()
-check(secured() == "Common,Uninstall", "upgrade secures selected only: " .. secured())
+check(secured() == "Common,Uninstall,Tools", "upgrade secures selected only: " .. secured())
 check(securedFirst(), "upgrade secured first")
 commands = {}
 check(PostSetup() == true and secured() == "", "PostSetup secures nothing more: " .. secured())
 -- An unselected installed component this installer has no archive for is also skipped.
 scenario({installed = {"Common.Runtime", "TaijiSim.PYSim"}, missing = {181}, args = {components = "Tool.RUS"}})
 StartSetup()
-check(secured() == "Common,Uninstall", "unselected installed component skipped: " .. secured())
+check(secured() == "Common,Uninstall,Tools", "unselected installed component skipped: " .. secured())
 
 -- Legacy site upgrading only Tool.RUS (not TaijiHost6): does not touch HostVM\ or create TaijiHost6\.
 scenario({installed = {"Common.Runtime"}, legacyHostVM = true, args = {components = "Tool.RUS"},
           info = {projects_dir = "../LegacyProjects", metadb_path = "../LegacyProjects/subvm.db"}})
 StartSetup()
-check(secured() == "Common,Uninstall", "legacy site non-host upgrade skips HostVM: " .. secured())
+check(secured() == "Common,Uninstall,Tools", "legacy site non-host upgrade skips HostVM: " .. secured())
 check(securedFirst(), "legacy site non-host upgrade secured first")
 
 -- Legacy site upgrading HostVM -> TaijiHost6 (R1-01): secures TaijiHost6{keelhost.d}, private keelhost.d\,
@@ -470,11 +480,11 @@ check(failed ~= nil and failed:find(ROOT .. "\\TaijiHost6\\junction", 1, true) ~
 -- (The upgrade selects TaijiHost6's missing dependencies: WinPy313 comes before it.)
 check(secured() == "Common,Uninstall,WinPy313,TaijiHost6{keelhost.d}", "nothing secured after the refusal: " .. secured())
 check(indexOf("kill ") == nil and indexOf("exec ") == nil and unzipped == nil, "nothing stopped or extracted")
-mkdirWorks = false
+createWorks = false
 scenario({args = {s = true}, rootExists = false})
 StartSetup()
 check(failed ~= nil and secured() == "" and unzipped == nil, "root that cannot be created")
-mkdirWorks = true
+createWorks = true
 -- So does a refused new private subdirectory (another user created it after all).
 scenario({args = {s = true}, rootExists = false, unsafe = {ROOT .. "\\TaijiHost6\\keelhost.d"}})
 StartSetup()
@@ -496,7 +506,7 @@ check(indexOf("service install TaijiHost6") == nil and indexOf("service start Ta
 scenario({root = "D:\\Scratch\\Sub", rootExists = false, args = {path = "D:/Scratch/Sub/", components = "Tool.RUS"}})
 check(QueryByKey("InstallPath") == "D:\\Scratch\\Sub", "path normalized: " .. tostring(QueryByKey("InstallPath")))
 StartSetup()
-check(secured() == "Common,Uninstall" and unzipDir == "D:\\Scratch\\Sub", "/path used: " .. secured())
+check(secured() == "Common,Uninstall,Tools" and unzipDir == "D:\\Scratch\\Sub", "/path used: " .. secured())
 -- A /path that is not an absolute path on a local drive stops a silent install before anything.
 for _, bad in ipairs({"relative\\dir", "\\\\server\\share", "D:relative"}) do
     scenario({args = {s = true, path = bad}})
@@ -512,7 +522,7 @@ chosenPath = "D:\\Chosen"
 OnButtonClick("browfilebtn")
 root, rootExists = "D:\\Chosen", false
 StartSetup()
-check(secured() == "Common,Uninstall" and unzipDir == "D:\\Chosen", "chosen path: " .. secured())
+check(secured() == "Common,Uninstall,Tools" and unzipDir == "D:\\Chosen", "chosen path: " .. secured())
 -- One that is not on a local drive is refused there and the path stays (as in KeelBaseSetup).
 scenario({args = {components = "Tool.RUS"}})
 chosenPath = "\\\\server\\share"
@@ -562,11 +572,11 @@ do
     check(events[1] == "show_progress" and events[2] == "progress:2" and events[3] == "queue:PrepareInstall",
           "progress page shown before queuing async prepare: " .. table.concat(events, ","))
     check(_G[queuedFunc]() == true, "PrepareInstall succeeds")
-    check(secured() == "Common,Uninstall" and unzipped ~= nil, "PrepareInstall secured selected dirs and queued unzip")
+    check(secured() == "Common,Uninstall,Tools" and unzipped ~= nil, "PrepareInstall secured selected dirs and queued unzip")
 
     -- Refusal inside async PrepareInstall returns false and aborts before extraction.
     queuedFunc = nil
-    scenario({args = {s = true, components = "Tool.RUS"}, unsafe = {ROOT .. "\\Common"}})
+    scenario({args = {s = true, components = "Tool.RUS"}, unsafe = {ROOT .. "\\Tools"}})
     StartSetup()
     check(queuedFunc == "PrepareInstall", "async prepare queued for unsafe path test")
     check(_G[queuedFunc]() == false and failed ~= nil and unzipped == nil,

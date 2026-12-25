@@ -20,12 +20,18 @@
 
 | 目录 | 归类 | 安装包的处理 |
 |---|---|---|
-| TaiJiDataSvc（含 data）、TaiJiDataClient（含 log）、TaiJiPYSim、Tools | 第三方：发布服务器官方包 | 不设置权限，继承安装根目录 |
-| Common、Uninstall、WinPy313、TaijiHost6、TaijiMPC6、迁移中的 HostVM / KeelHost、宿主的工程目录 | 自研，或自研与第三方混装 | MPC6 安装包加固：关闭继承，SYSTEM / Administrators 完全控制，Users 只读；keelhost.d、hostvm.d 不给 Users 任何权限 |
+| TaiJiDataSvc、TaiJiDataClient（含 log）、TaiJiPYSim | 第三方：发布服务器官方包原样打包 | 不设置权限，继承安装根目录 |
+| TaiJiDataSvc\data | 数据库目录（密码哈希、pg_hba.conf） | 例外：首次安装时设为普通用户不可读；已有的保持现有权限 |
+| Common、Uninstall、WinPy313、Tools、TaijiHost6、TaijiMPC6、迁移中的 HostVM / KeelHost、宿主的工程目录 | 按自研处理（含混装目录） | MPC6 安装包加固：关闭继承，SYSTEM / Administrators 完全控制，Users 只读；keelhost.d、hostvm.d 不给 Users 任何权限 |
 | TaijiHost5、迁移中的 HostVM5 | 自研 | MPC5 安装包按同样方式加固 |
 | 安装根目录 | 共用 | 不加固，新建时也保留 Windows 默认权限 |
 
-第三方目录清单是 libsrc/InstallXpress/install_base.lua 的 VENDOR_DIRECTORIES。旧版安装包加固过这些目录，两个安装包每次运行（不论这次选了哪些组件）都会恢复继承：只处理清单中的目录及列出的子目录，并且只在其权限与旧安装包写入的完全一致时处理；现场自己设置的权限不动，所有者仍是 Administrators，失败只记日志。
+实现在 libsrc/InstallXpress/install_base.lua。旧版安装包留下的加固，两个安装包每次运行（不论选了哪些组件）都会这样处理：
 
-- 旧版 MPC6 安装包新建安装根目录时也加固了根目录。升级不改根目录，这类现场的第三方目录恢复继承后仍只得到 Users 只读，需要管理员自行决定是否对根目录本身（不加 /T）执行 icacls C:\TaijiControl /reset。
-- Windows Server 默认不允许普通用户修改管理员创建的文件，因此恢复继承后，普通权限的 DataCollector 可以在目录里新建文件，但仍不能改写安装包解压出来的 config.ini。
+- 第三方目录（VENDOR_DIRECTORIES 及列出的子目录）：权限与旧安装包写入的完全一致、且所有者可信时，恢复继承。现场自己设置的权限不动，所有者仍是 Administrators，失败只记日志。
+- 安装根目录：旧版 MPC5、MPC6 安装包新建它时都会加固。权限与之完全一致时恢复继承。恢复前先逐个加固已有的自研程序目录，并把 TaiJiDataSvc\data 设为普通用户不可读，因为它们可能只靠根目录保护；有一个加固失败，根目录就保持原样并记日志。
+- 根目录下的其他目录（例如现场的 *_Projects），如果原来只靠根目录变成只读，会随根目录恢复为 Windows 默认权限。
+- MPC5 安装包新建根目录时，会逐个加固自己带的 Common、WinPy313、Tools、TaiJiMPC5、TaiJiOPCSim，与旧版的实际效果相同。装到已有的未加固根目录时，这些目录仍和以前一样继承根目录。
+- 旧安装包加固 TaiJiDataSvc 中途中断、连 Users 只读都没有恢复的，保持原样，以免露出 data。
+
+Windows Server 默认不允许普通用户修改管理员创建的文件，因此恢复继承后，普通权限的 DataCollector 仍不能改写安装包解压出来的 config.ini。在 Windows Server 上请以管理员身份运行 DataCollector。
