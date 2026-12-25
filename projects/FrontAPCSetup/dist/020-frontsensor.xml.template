@@ -9,7 +9,7 @@
          requires the attribute); an empty default project is created on the first start.
          vmaddr="": listen on the host interfaces so clients can reach the advertised RPC port.
          vmport="7845": the instance's own RPC port, fixed inside FrontAPC's range
-         (7840-7849: control/events 7840/7841, kbase01 7842-7844, fs01 7845). With vmport="0"
+         (7840-7849: control/events 7840/7841, fs01 7845). With vmport="0"
          KeelHost would take the first free port from its automatic range, which starts at 22500's
          neighbours, the range of the HostVM/TaijiMPC6 instances. KeelDeck and frontsensorctrl find
          it through the control port 7840. -->
