@@ -2,7 +2,7 @@
 dofile("libsrc/InstallXpress/install_base.lua")
 local root = "C:\\Test Site"
 local dir = root .. "\\TaiJiDataClient\\"
-local state, image, app, result, change, calls
+local state, image, app, result, change, calls, logged
 local function registered()
     state, image, app = "running", '"' .. dir .. 'bin\\nssm.exe"', dir .. "DataCollector.exe"
 end
@@ -14,6 +14,7 @@ installx = {
         return app, "sz"
     end,
     Sleep = function() end,
+    LogPrint = function(line) logged = line end,
     FilePathExists = function() return true end,
     ProcessCaptureOutput = function(command)
         calls = calls + 1
@@ -27,7 +28,21 @@ installx = {
 }
 calls, change, result = 0, true, 0
 assert(RunDataCollectorBatch(root, false))
+assert(logged == nil)
+-- As delivered, config.ini names no tag file: the collector exits, and NSSM pauses before it starts
+-- it again. That is registered and working; setup says what to configure.
+state = "paused"
+assert(DataCollectorState(root) == "running")
+state, image, app = nil, nil, nil
+local register = registered
+registered = function() register() state = "paused" end
+assert(RunDataCollectorBatch(root, false) and logged:find("tag_csv_path", 1, true))
+registered = register
+assert(RunDataCollectorBatch(root, true) and state == nil)
+registered()
+state, calls = "paused", 1
 app = "C:\\other.exe"
+assert(DataCollectorState(root) == "conflict")
 assert(not RunDataCollectorBatch(root, true) and calls == 1)
 registered()
 image = "C:\\other\\bin\\nssm.exe"

@@ -37,3 +37,5 @@
 - 旧安装包加固 TaiJiDataSvc 中途中断、连 Users 只读都没有恢复的，保持原样，以免露出 data。
 
 Windows Server 默认不允许普通用户修改管理员创建的文件，因此恢复继承后，普通权限的 DataCollector 仍不能改写安装包解压出来的 config.ini。在 Windows Server 上请以管理员身份运行 DataCollector。
+
+官方 config.ini 没有填写 tag_csv_path，TaiJiDataCollector 服务注册后采集程序会立即退出，NSSM 随后把服务置为“已暂停”并定时重试。安装程序把这种状态视为服务已注册并运行，只在日志里提示；现场填好 tag_csv_path 并重启服务后即开始采集。

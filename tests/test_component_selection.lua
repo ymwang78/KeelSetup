@@ -1050,6 +1050,19 @@ do
     end
     check(PostSetup() == false, "originally stopped collector failed to start")
     installx.ProcessCaptureOutput = capture
+    -- Not configured yet, its program exits and NSSM pauses: stopped for the upgrade like a running
+    -- one, and "paused" again after the start is what running means for it.
+    scenario(opts)
+    serviceStates[name] = "paused"
+    StartSetup()
+    check(unzipped and hasCommand("net.exe stop " .. name), "paused collector stopped for the upgrade")
+    installx.ProcessCaptureOutput = function(command, wait)
+        if command ~= "net.exe start " .. name then return capture(command, wait) end
+        serviceStates[name] = "paused"
+        return 2
+    end
+    check(PostSetup() ~= false and serviceStates[name] == "paused", "unconfigured collector does not fail setup")
+    installx.ProcessCaptureOutput = capture
     local original = RunDataCollectorBatch
     local called = false
     RunDataCollectorBatch = function() called = true return false end

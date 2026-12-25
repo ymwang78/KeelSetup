@@ -63,10 +63,14 @@ function DataCollectorRegistration(root)
     return "owned"
 end
 
+-- "paused" counts as running: NSSM reports it while it waits to start the collector again, which
+-- exits at once until a site sets tag_csv_path in the official config.ini (empty as delivered).
+-- NSSM itself runs then, holds its file and may start Python at any time.
 function DataCollectorState(root)
     local state = installx.ServiceState("TaiJiDataCollector")
     local registration = DataCollectorRegistration(root)
     if state == nil and registration == "absent" then return "absent" end
+    if registration == "owned" and state == "paused" then return "running" end
     if registration == "owned" and (state == "running" or state == "stopped") then return state end
     return "conflict"
 end
@@ -83,7 +87,13 @@ function RunDataCollectorBatch(root, remove)
     local exit, _, _, _, timeout = installx.ProcessCaptureOutput('cmd.exe /d /v:off /s /c ""' .. path .. '" <nul"', 60)
     if exit ~= 0 or timeout then return false end
     for i = 1, 30 do
-        if DataCollectorState(root) == (remove and "absent" or "running") then return true end
+        if DataCollectorState(root) == (remove and "absent" or "running") then
+            if not remove and installx.ServiceState("TaiJiDataCollector") == "paused" then
+                installx.LogPrint("WARNING: TaiJiDataCollector is registered but its program exits; set tag_csv_path in "
+                    .. dir .. "config.ini, then restart the service")
+            end
+            return true
+        end
         installx.Sleep(200)
     end
     return false

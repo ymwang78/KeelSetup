@@ -1141,8 +1141,12 @@ end
 
 -- installx.ServiceState: the state's name; nil when there is no such service; "unknown" and a
 -- Win32 error when the service control manager cannot tell, which is neither stopped nor absent.
+-- A paused data collector is running: NSSM waits to start it again (DataCollectorState).
 local function QueryServiceState(name)
     local state, err = installx.ServiceState(name)
+    if name == "TaiJiDataCollector" and state == "paused" then
+        return "running"
+    end
     return state, err
 end
 
@@ -1697,8 +1701,10 @@ local function SetupComponentService(key, waitSec)
         if state == "absent" then
             commandOk = RunDataCollectorBatch(_dirCompany, false)
         elseif state == "stopped" then
-            local exit, _, _, _, timeout = installx.ProcessCaptureOutput("net.exe start TaiJiDataCollector", waitSec)
-            commandOk = exit == 0 and not timeout
+            -- The state below decides: net.exe also reports failure when NSSM is already waiting to
+            -- start an unconfigured collector again.
+            local _, _, _, _, timeout = installx.ProcessCaptureOutput("net.exe start TaiJiDataCollector", waitSec)
+            commandOk = not timeout
         elseif state == "running" then
             commandOk = true
         else
