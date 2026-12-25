@@ -645,6 +645,43 @@ TEST_F(SecureDirectoryFixture, HardenedProjectsBecomeModifiable) {
     EXPECT_EQ(summarize(theirs).users & file_security::kUsersModify, file_security::kUsersModify);
 }
 
+// C:\ of Windows Server 2025 comes without SE_DACL_AUTO_INHERITED, and so does everything made below
+// it. GetSecurityInfo then guesses what is inherited, and calls a directory protected when its parent
+// passes on something it lacks: projects made before the grant were left out.
+TEST_F(SecureDirectoryFixture, ProjectsBelowRootWithoutAutoInherit) {
+    PSECURITY_DESCRIPTOR drive = nullptr;
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)(A;CI;DC;;;BU)(A;OICIIO;GA;;;CO)",
+        SDDL_REVISION_1, &drive, nullptr));
+    ASSERT_TRUE(SetFileSecurityW(base.c_str(), DACL_SECURITY_INFORMATION, drive));  // as it is: nothing added
+    LocalFree(drive);
+    const auto dir = base + L"\\TaiJiMPC_Projects", file = dir + L"\\p1\\py\\main.py";
+    writeFile(file);
+    auto control = [](const std::wstring& path) {
+        BYTE buffer[4096];
+        DWORD size = 0, revision = 0;
+        SECURITY_DESCRIPTOR_CONTROL bits = SE_DACL_PROTECTED;
+        if (GetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, buffer, sizeof(buffer), &size))
+            GetSecurityDescriptorControl(buffer, &bits, &revision);
+        return bits & (SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED);
+    };
+    ASSERT_EQ(control(dir + L"\\p1"), 0);
+    std::wstring once;
+    for (int run = 0; run < 2; ++run) {
+        ASSERT_TRUE(allowUsersModify(dir, true).ok);
+        std::wstring now;
+        for (const auto& path : {dir, dir + L"\\p1", dir + L"\\p1\\py", file}) {
+            const AceSummary summary = summarize(path);
+            EXPECT_EQ(summary.users & file_security::kUsersModify, file_security::kUsersModify) << run;
+            EXPECT_FALSE(summary.isProtected) << run;  // Windows still sees it inherit, too
+            EXPECT_EQ(control(path), 0) << run;
+            now += daclSddl(path);
+        }
+        if (run) EXPECT_EQ(now, once);
+        once = now;
+    }
+}
+
 TEST_F(SecureDirectoryFixture, RestrictedUserAfterRestore) {
     setSecurity(base, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU)",
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);

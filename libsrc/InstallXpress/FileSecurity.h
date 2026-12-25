@@ -749,57 +749,81 @@ namespace file_security {
 // Users: Modify, "(M)" of icacls. On a directory for everything below it as well.
 constexpr ACCESS_MASK kUsersModify = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
 
-inline DWORD grantUsersModify(HANDLE object, bool directory)
+// The DACL as the file system stores it. GetSecurityInfo guesses for an object without
+// SE_DACL_AUTO_INHERITED, which everything below C:\ of Windows Server 2025 is, what it inherits, and
+// calls it protected when its parent has meanwhile got an entry it lacks.
+inline DWORD readDacl(HANDLE object, std::vector<BYTE>& descriptor, SECURITY_DESCRIPTOR_CONTROL& control)
+{
+    DWORD size = 0, revision = 0;
+    descriptor.clear();
+    while (!GetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, descriptor.data(), (DWORD)descriptor.size(), &size)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size <= descriptor.size())
+            return GetLastError();
+        descriptor.resize(size);
+    }
+    return GetSecurityDescriptorControl(descriptor.data(), &control, &revision) ? ERROR_SUCCESS : GetLastError();
+}
+
+// This object alone: SetSecurityInfo would walk what is below a directory, where users may have put
+// links. The entry is added beside a weaker one for Users, not merged into it, so that what is
+// inherited can still be recognized. skipProtected: leave one that inherits nothing as it is, and say
+// ERROR_ACCESS_DENIED.
+inline DWORD grantUsersModify(HANDLE object, bool directory, bool skipProtected = false)
 {
     const BYTE inherit = directory ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0;
-    PACL dacl = nullptr;
-    PSECURITY_DESCRIPTOR current = nullptr;
-    DWORD status = GetSecurityInfo(object, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &current);
+    std::vector<BYTE> current;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD status = readDacl(object, current, control);
     if (status != ERROR_SUCCESS)
         return status;
-    struct Releaser {
-        void* memory;
-        ~Releaser() { if (memory) LocalFree(memory); }
-    } currentReleaser{current};
-    if (dacl == nullptr)
+    if (skipProtected && (control & SE_DACL_PROTECTED))
+        return ERROR_ACCESS_DENIED;
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL dacl = nullptr;
+    if (!GetSecurityDescriptorDacl(current.data(), &present, &dacl, &defaulted))
+        return GetLastError();
+    if (!present || dacl == nullptr)
         return ERROR_SUCCESS;  // no DACL: everybody may do everything
+    DWORD position = 0;  // behind the leading entries that deny, before everything else
+    bool leading = true;
     for (DWORD i = 0; i < dacl->AceCount; ++i) {
         ACCESS_ALLOWED_ACE* ace = nullptr;
-        if (GetAce(dacl, i, reinterpret_cast<void**>(&ace)) && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE
+        if (!GetAce(dacl, i, reinterpret_cast<void**>(&ace)))
+            return GetLastError();
+        if (ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE
             && (ace->Header.AceFlags & ~INHERITED_ACE) == inherit && (ace->Mask & kUsersModify) == kUsersModify
             && IsWellKnownSid(&ace->SidStart, WinBuiltinUsersSid))
             return ERROR_SUCCESS;
+        leading = leading && ace->Header.AceType == ACCESS_DENIED_ACE_TYPE && !(ace->Header.AceFlags & INHERITED_ACE);
+        if (leading)
+            position = i + 1;
     }
     BYTE users[SECURITY_MAX_SID_SIZE];
     DWORD size = sizeof(users);
     if (!CreateWellKnownSid(WinBuiltinUsersSid, nullptr, users, &size))
         return GetLastError();
-    EXPLICIT_ACCESSW entry{};
-    entry.grfAccessPermissions = kUsersModify;
-    entry.grfAccessMode = GRANT_ACCESS;
-    entry.grfInheritance = inherit;
-    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-    entry.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
-    entry.Trustee.ptstrName = reinterpret_cast<LPWSTR>(users);
-    PACL merged = nullptr;
-    status = SetEntriesInAclW(1, &entry, dacl, &merged);
-    if (status != ERROR_SUCCESS)
-        return status;
-    Releaser mergedReleaser{merged};
-    if (!directory)
-        return SetSecurityInfo(object, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, merged, nullptr);
-    // This directory alone: SetSecurityInfo would walk what is below it, where users may have put links.
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD revision = 0;
+    const size_t total = dacl->AclSize + sizeof(ACCESS_ALLOWED_ACE) + size;
+    if (total > MAXWORD)
+        return ERROR_INVALID_ACL;
+    std::vector<DWORD> buffer(total / sizeof(DWORD) + 1);  // aligned; an ACL is at most 64 KiB
+    PACL extended = reinterpret_cast<PACL>(buffer.data());
+    if (!InitializeAcl(extended, (DWORD)(total & ~(sizeof(DWORD) - 1)), dacl->AclRevision))
+        return GetLastError();
+    for (DWORD i = 0; i <= dacl->AceCount; ++i) {
+        ACE_HEADER* ace = nullptr;
+        if (i == position && !AddAccessAllowedAceEx(extended, dacl->AclRevision, inherit, kUsersModify, users))
+            return GetLastError();
+        if (i < dacl->AceCount && (!GetAce(dacl, i, reinterpret_cast<void**>(&ace))
+                                   || !AddAce(extended, dacl->AclRevision, MAXDWORD, ace, ace->AceSize)))
+            return GetLastError();
+    }
     SECURITY_DESCRIPTOR descriptor;
     const SECURITY_DESCRIPTOR_CONTROL kept = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
-    if (!GetSecurityDescriptorControl(current, &control, &revision))
-        return GetLastError();
     // Without the request the file system drops SE_DACL_AUTO_INHERITED.
     const SECURITY_DESCRIPTOR_CONTROL wanted = (control & kept)
         | (control & SE_DACL_AUTO_INHERITED ? SE_DACL_AUTO_INHERIT_REQ : 0);
     if (!InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION)
-        || !SetSecurityDescriptorDacl(&descriptor, TRUE, merged, FALSE)
+        || !SetSecurityDescriptorDacl(&descriptor, TRUE, extended, FALSE)
         || !SetSecurityDescriptorControl(&descriptor, kept | SE_DACL_AUTO_INHERIT_REQ, wanted)
         || !SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, &descriptor))
         return GetLastError();
@@ -843,16 +867,8 @@ inline void grantContents(const std::wstring& directory)
             continue;
         const bool isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         PinnedDirectory entry;
-        PSECURITY_DESCRIPTOR descriptor = nullptr;
-        SECURITY_DESCRIPTOR_CONTROL control = SE_DACL_PROTECTED;
-        DWORD revision = 0;
-        if (openForGrant(directory + L"\\" + name, isDirectory, false, entry) != ERROR_SUCCESS
-            || GetSecurityInfo(entry.handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, nullptr,
-                               nullptr, &descriptor) != ERROR_SUCCESS)
-            continue;
-        const bool open = GetSecurityDescriptorControl(descriptor, &control, &revision) && !(control & SE_DACL_PROTECTED);
-        LocalFree(descriptor);
-        if (open && grantUsersModify(entry.handle, isDirectory) == ERROR_SUCCESS && isDirectory)
+        if (openForGrant(directory + L"\\" + name, isDirectory, false, entry) == ERROR_SUCCESS
+            && grantUsersModify(entry.handle, isDirectory, true) == ERROR_SUCCESS && isDirectory)
             grantContents(directory + L"\\" + name);
     } while (FindNextFileW(find, &data));
     FindClose(find);
