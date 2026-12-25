@@ -1831,7 +1831,8 @@ end
 -- KeelHost\ (or legacy HostVM\), where the service runs. Returns the directories below the install
 -- root. Left out, and logged: one elsewhere, which belongs to the site; one that is, holds or lies
 -- in a component's directory, which is secured with that component (securing it again would undo
--- keelhost.d\'s DACL) or, a third-party one, never; and one that overlaps another product's
+-- keelhost.d\'s DACL) or, a third-party one, never; the default TaiJiMPC_Projects or one in it,
+-- which stays open to Users (OpenProjectsDirectory); and one that overlaps another product's
 -- install path, which that product's installer secures (giving Users read there would undo
 -- KeelBase's Data\ DACL).
 function HostProjectDirs()
@@ -1859,6 +1860,8 @@ function HostProjectDirs()
                 installx.LogPrint("KeelHost " .. name .. " " .. value .. " is outside " .. _dirCompany .. ", not secured")
             elseif componentDir then
                 installx.LogPrint("KeelHost " .. name .. " " .. value .. " overlaps component directory " .. componentDir .. ", not secured as projects")
+            elseif Overlaps(path, _dirCompany .. "\\TaiJiMPC_Projects") then
+                installx.LogPrint("KeelHost " .. name .. " " .. value .. " is open to Users, not secured")
             elseif productDir then
                 installx.LogPrint("KeelHost " .. name .. " " .. value .. " overlaps " .. productDir .. ", which its own setup secures; not secured")
             elseif not seen[path:lower()] then
@@ -1895,14 +1898,7 @@ end
 -- Returns true, or false, the path FilePathSecure refused and the Win32 error.
 function SecureInstallDirectories()
     _projectsSecured = false
-    -- TaijiMPC5's client, run by an ordinary user, would create TaiJiMPC_Projects in a root that is
-    -- no longer hardened, and SecureHostProjects would refuse it when KeelHost is installed later.
-    local create = {}
-    if installx.FilePathExists(_dirCompany .. "\\TaiJiMPC5\\TaiJiMPC.exe")
-        and not installx.FilePathExists(_dirCompany .. "\\TaiJiMPC_Projects") then
-        create = {"TaiJiMPC_Projects"}
-    end
-    local rootOk, rootProblem, rootCode = PrepareInstallRoot(_dirCompany, create)
+    local rootOk, rootProblem, rootCode = PrepareInstallRoot(_dirCompany)
     if not rootOk then
         return false, rootProblem, rootCode
     end
@@ -2066,6 +2062,7 @@ function PrepareInstall()
     end
     -- Selected or not: an earlier version hardened every one it installed.
     RestoreVendorDirectories(_dirCompany)
+    OpenProjectsDirectory(_dirCompany, ComponentSelected("TaijiMPC.KeelHost"))
 
     installx.DuiProgress("installprogress", 4, _strResource.STOPPING_SERVICES)
     local stopOk, stopErr = StopSelectedComponents()

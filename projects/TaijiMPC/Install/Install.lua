@@ -415,9 +415,6 @@ local function StartHostSetup()
     local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
     -- Before the first FilePathSecure, which would create a missing root hardened.
     local own = {"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim"}
-    -- TaijiHost6 loads its projects from here as SYSTEM, and TaijiMPC6's setup refuses the directory
-    -- when a user created it, as our client run by one would. One that exists may hold users' projects.
-    if not installx.FilePathExists(_dirCompany .. "\\TaiJiMPC_Projects") then table.insert(own, "TaiJiMPC_Projects") end
     local rootOk, problem, code = PrepareInstallRoot(_dirCompany, own)
     if not rootOk then
         ErrorHint(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
@@ -459,6 +456,7 @@ local function StartHostSetup()
         return false
     end
     RestoreVendorDirectories(_dirCompany)
+    OpenProjectsDirectory(_dirCompany, true)
     pausedHost5 = nil
     local name = registered and installx.ServiceState("TaijiHost5") == "running" and "TaijiHost5"
         or (HostVM5ServiceIsOurs() and installx.ServiceState("HostVM5") == "running" and "HostVM5")

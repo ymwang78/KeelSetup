@@ -915,7 +915,7 @@ static int l_FilePathRestoreInheritance(lua_State* L)
 }
 
 // FilePathAllowUsersModify(path, isDirectory): lets Users modify that file, or that directory and
-// the files in it, created when missing; nothing around it changes. See allowUsersModify() in
+// what is in it, created when missing; nothing around it changes. See allowUsersModify() in
 // FileSecurity.h. Returns true, or false, the refused path and the Win32 error.
 static int l_FilePathAllowUsersModify(lua_State* L)
 {
@@ -2198,6 +2198,23 @@ function RestoreVendorDirectories(root)
     end
 end
 
+-- TaiJiMPC_Projects, where the clients save projects by default, belongs to the users: it inherits
+-- from the install root (the hardening of earlier installers is undone), and Users may modify what is
+-- in it, files an administrator or the service made too. Whoever made it, it never stops the setup; a
+-- link is left as it is. TaijiHost6 loads these projects as SYSTEM: the owner accepted that risk.
+function OpenProjectsDirectory(root, create)
+    local path = root .. "\\TaiJiMPC_Projects"
+    if installx.FilePathExists(path) then
+        RestoreInheritedPermissions(path)
+    elseif not create then
+        return
+    end
+    local ok, problem, code = installx.FilePathAllowUsersModify(path, true)
+    if not ok then
+        installx.LogPrint("WARNING: Users may not be able to save in " .. tostring(problem) .. ", error " .. tostring(code))
+    end
+end
+
 -- True when TaiJiDataSvc is there, except for the empty directory a setup that failed before
 -- extracting it left (PrepareDataServiceDirectory). One that cannot be listed counts as installed:
 -- it may hold a database.
@@ -2235,15 +2252,15 @@ function PrepareVendorDirectories(root, names)
 end
 
 -- Our own program directories below the install root, with the subdirectories Users cannot read,
--- and the vendor data directory they cannot read either. TaiJiMPC5_Projects and TaiJiMPC_Projects:
--- the projects TaijiHost5 and TaijiHost6 load, Python code among them, as SYSTEM.
+-- and the vendor data directory they cannot read either. TaiJiMPC5_Projects: the projects TaijiHost5
+-- loads, Python code among them, as SYSTEM. TaiJiMPC_Projects is not one: OpenProjectsDirectory.
 local HOST_PRIVATE = {"keelhost.d", "hostvm.d"}
 local OWN_DIRECTORIES = {
     {name = "Common"}, {name = "Uninstall"}, {name = "WinPy313"}, {name = "Tools"},
     {name = "TaiJiMPC5"}, {name = "TaiJiMPC6"}, {name = "TaiJiOPCSim"},
     {name = "TaijiHost5", private = HOST_PRIVATE}, {name = "TaijiHost6", private = HOST_PRIVATE},
     {name = "HostVM", private = HOST_PRIVATE}, {name = "HostVM5", private = HOST_PRIVATE},
-    {name = "KeelHost", private = HOST_PRIVATE}, {name = "TaiJiMPC5_Projects"}, {name = "TaiJiMPC_Projects"},
+    {name = "KeelHost", private = HOST_PRIVATE}, {name = "TaiJiMPC5_Projects"},
     {name = "TaiJiDataSvc\\data", closed = true},
 }
 

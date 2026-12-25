@@ -284,6 +284,7 @@ installx = {
     FilePathCreateInheriting = function() return true end,
     FilePathIsHardened = function() return false end,
     FilePathRestoreInheritance = function() return 0, nil, 0 end,
+    FilePathAllowUsersModify = function() return true end,
     FilePathSecure = function(path) table.insert(commands, "secure " .. path) return true end,
     HostVMInfoAttribute = function(path, name, element)
         local body = fileText[lower(path)]

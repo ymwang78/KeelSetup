@@ -37,6 +37,12 @@ installx = {
         return true
     end,
     FilePathRestoreInheritance = function(path) table.insert(calls, "restore " .. path) return 1, nil, 0 end,
+    FilePathAllowUsersModify = function(path, directory)
+        assert(directory == true)
+        table.insert(calls, "open " .. path)
+        if refused == path then return false, path, 4390 end
+        return true
+    end,
 }
 dofile("libsrc/InstallXpress/install_base.lua")
 
@@ -64,7 +70,7 @@ for _, isHardened in ipairs({false, true}) do
     expect(false, "create " .. ROOT .. "\\WinPy313", run({"WinPy313"}, isHardened, ROOT .. "\\WinPy313", {"WinPy313"}))
 end
 -- A hardened one: what it alone may have protected is secured before it is opened.
-expect(true, "secure Common,secure TaiJiMPC5,secure TaijiHost5{keelhost.d;hostvm.d},secure TaiJiMPC5_Projects,secure TaiJiMPC_Projects,secure TaiJiDataSvc\\data private,restore " .. ROOT,
+expect(true, "secure Common,secure TaiJiMPC5,secure TaijiHost5{keelhost.d;hostvm.d},secure TaiJiMPC5_Projects,secure TaiJiDataSvc\\data private,restore " .. ROOT,
        run({"TaiJiDataSvc\\data", "TaiJiMPC_Projects", "TaiJiMPC5_Projects", "TaijiHost5", "TaiJiMPC5", "Common", "TaiJiPYSim", "KeelBase"}, true))
 -- It stays hardened when one of them cannot be, and the setup goes on.
 expect(true, "secure Common,warning", run({"Common", "Tools"}, true, ROOT .. "\\Common"))
@@ -101,4 +107,13 @@ assert(select(2, PrepareVendorDirectories(ROOT, {"TaiJiPYSim"})) == refused and 
 calls = {}
 RestoreVendorDirectories(ROOT)
 assert(table.concat(calls, ",") == "restore " .. SVC .. ",restore " .. ROOT .. "\\TaiJiDataClient,restore " .. ROOT .. "\\TaiJiPYSim")
+
+-- TaiJiMPC_Projects: opened to Users on every run, created only when asked; a failure is logged.
+local PROJECTS = ROOT .. "\\TaiJiMPC_Projects"
+for _, case in ipairs({{true, true, "restore " .. PROJECTS .. ",open " .. PROJECTS}, {true, false, "restore " .. PROJECTS .. ",open " .. PROJECTS},
+                       {false, true, "open " .. PROJECTS}, {false, false, ""}, {false, true, "open " .. PROJECTS .. ",warning", PROJECTS}}) do
+    present, refused, calls = {[PROJECTS] = case[1]}, case[4], {}
+    OpenProjectsDirectory(ROOT, case[2])
+    assert(table.concat(calls, ",") == case[3], table.concat(calls, ","))
+end
 print("Install permissions passed")

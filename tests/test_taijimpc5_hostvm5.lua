@@ -396,16 +396,20 @@ do
     env.installx.FilePathSecure = function(path, users)
         table.insert(calls, "secure " .. path .. (users and "" or " private")) made[path] = true return true
     end
+    env.installx.FilePathAllowUsersModify = function(path, directory)
+        assert(directory == true) table.insert(calls, "open " .. path) return true
+    end
     env.StartSetup()
     local root = "C:\\TaijiControl"
     local expected = {"create " .. root}
-    for _, name in ipairs({"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim", "TaiJiMPC_Projects",
+    for _, name in ipairs({"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim",
                            "TaiJiMPC5_Projects", "TaijiHost5"}) do
         table.insert(expected, "secure " .. root .. "\\" .. name)
     end
     for _, call in ipairs({"secure " .. root .. "\\TaijiHost5\\keelhost.d private",
                            "create " .. root .. "\\TaiJiDataClient", "create " .. root .. "\\TaiJiPYSim", "create " .. root .. "\\TaiJiDataSvc",
-                           "secure " .. root .. "\\TaiJiDataSvc\\data private"}) do table.insert(expected, call) end
+                           "secure " .. root .. "\\TaiJiDataSvc\\data private",
+                           "open " .. root .. "\\TaiJiMPC_Projects"}) do table.insert(expected, call) end
     assert(table.concat(calls, "\n") == table.concat(expected, "\n"), table.concat(calls, "\n"))
     assert(#state.unzipCalls == 1)
     for _, prefix in ipairs(state.unzipCalls[1].skip or {}) do assert(prefix ~= "TaiJiDataSvc") end
@@ -414,7 +418,7 @@ end
 
 -- Projects below an unhardened root with something of a user: TaijiHost5's are secured on every
 -- run, which refuses them, for SYSTEM loads them;
--- TaiJiMPC_Projects, the client's default directory, neither stops the upgrade nor is changed.
+-- TaiJiMPC_Projects, the clients' default directory, is opened to them and never stops the setup.
 for name, stops in pairs({TaiJiMPC5_Projects = true, TaiJiMPC_Projects = false}) do
     local root = "C:\\TaijiControl"
     local env, state = loadScript(INSTALL_SCRIPT, {files = {root, root .. "\\" .. name}})
@@ -424,8 +428,15 @@ for name, stops in pairs({TaiJiMPC5_Projects = true, TaiJiMPC_Projects = false})
         assert(stops, path)
         return false, path .. "\\a.py", 1307
     end
+    local restoredIt, opened = false, false
+    env.installx.FilePathRestoreInheritance = function(path) restoredIt = restoredIt or path == root .. "\\" .. name return 0, nil, 0 end
+    env.installx.FilePathAllowUsersModify = function(path)
+        if path ~= root .. "\\TaiJiMPC_Projects" then return true end
+        assert(stops or restoredIt) opened = true
+        return false, path, 4390
+    end
     env.StartSetup()
-    assert(#state.unzipCalls == (stops and 0 or 1), name)
+    assert(#state.unzipCalls == (stops and 0 or 1) and opened == not stops, name)
     count = count + 1
 end
 

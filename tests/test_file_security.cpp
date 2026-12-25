@@ -562,7 +562,7 @@ TEST_F(SecureDirectoryFixture, AllowingUsersRefusesOtherPaths) {
     const auto before = daclSddl(dir);
     EXPECT_EQ(allowUsersModify(dir, false).error, (DWORD)ERROR_DIRECTORY);
     EXPECT_EQ(allowUsersModify(dir + L"\\TaiJiMPC.ini", true).error, (DWORD)ERROR_DIRECTORY);
-    for (const auto& path : {std::wstring(L"C:\\x"), dir + L"\\.", dir + L"\\..\\TaiJiMPC5", dir + L"\\a:b"})
+    for (const auto& path : {std::wstring(L"C:\\"), dir + L"\\.", dir + L"\\..\\TaiJiMPC5", dir + L"\\a:b"})
         EXPECT_EQ(allowUsersModify(path, true).error, (DWORD)ERROR_BAD_PATHNAME);
     EXPECT_EQ(daclSddl(dir), before);
     setSecurity(dir, L"O:BU", OWNER_SECURITY_INFORMATION);
@@ -597,6 +597,46 @@ TEST_F(SecureDirectoryFixture, AllowingUsersNeverFollowsLinks) {
     EXPECT_EQ(allowUsersModify(secret + L"\\file", true).error, (DWORD)ERROR_DIRECTORY);
     EXPECT_EQ(daclSddl(secret), before);
     EXPECT_EQ(daclSddl(secret + L"\\file"), fileBefore);
+}
+
+// TaiJiMPC_Projects as an earlier installer hardened it, with projects an administrator made.
+TEST_F(SecureDirectoryFixture, HardenedProjectsBecomeModifiable) {
+    const auto dir = base + L"\\TaiJiMPC_Projects", secret = base + L"\\secret", site = dir + L"\\site";
+    writeFile(dir + L"\\subvm.db");
+    writeFile(dir + L"\\p1\\py\\main.py");
+    writeFile(site + L"\\keep.txt");
+    writeFile(secret + L"\\file");
+    ASSERT_TRUE(secureDirectory(secret, true).ok);
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    ASSERT_TRUE(secureDirectory(site, true).ok);  // protected itself: the site's own decision
+    ASSERT_TRUE(makeJunction(dir + L"\\p1\\junction", secret));
+    const auto siteBefore = daclSddl(site), keepBefore = daclSddl(site + L"\\keep.txt"), secretBefore = daclSddl(secret + L"\\file");
+    EXPECT_EQ(restoreInheritance(dir).restored, 1);
+    for (int run = 0; run < 2; ++run)
+        ASSERT_TRUE(allowUsersModify(dir, true).ok);
+    EXPECT_FALSE(summarize(dir).isProtected);
+    HANDLE user = ordinaryUser();
+    auto canOpen = [&](const std::wstring& path, DWORD access, DWORD disposition) {
+        if (!ImpersonateLoggedOnUser(user)) return false;
+        HANDLE file = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr, disposition, 0, nullptr);
+        RevertToSelf();
+        if (file == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(file);
+        return true;
+    };
+    EXPECT_TRUE(canOpen(dir + L"\\new.tjp", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_TRUE(canOpen(dir + L"\\subvm.db", GENERIC_READ | GENERIC_WRITE | DELETE, OPEN_EXISTING));
+    EXPECT_TRUE(canOpen(dir + L"\\p1\\py\\main.py", GENERIC_WRITE, OPEN_EXISTING));
+    EXPECT_TRUE(canOpen(dir + L"\\p1\\py\\new.py", GENERIC_WRITE, CREATE_NEW));
+    EXPECT_FALSE(canOpen(site + L"\\keep.txt", GENERIC_WRITE, OPEN_EXISTING));
+    EXPECT_FALSE(canOpen(secret + L"\\file", GENERIC_WRITE, OPEN_EXISTING));
+    CloseHandle(user);
+    EXPECT_EQ(daclSddl(site), siteBefore);
+    EXPECT_EQ(daclSddl(site + L"\\keep.txt"), keepBefore);
+    EXPECT_EQ(daclSddl(secret + L"\\file"), secretBefore);
+    // One an ordinary user made first is taken as it is.
+    setSecurity(dir, L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_TRUE(allowUsersModify(dir, true).ok);
 }
 
 TEST_F(SecureDirectoryFixture, RestrictedUserAfterRestore) {

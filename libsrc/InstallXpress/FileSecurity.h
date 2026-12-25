@@ -828,10 +828,40 @@ inline DWORD openForGrant(const std::wstring& path, bool directory, bool create,
     return checkFinalPath(object.handle, path);
 }
 
+// What is already in directory (open and pinned, so its path stays what it is), with everything below.
+// Left out: a link or hard link a user put there, what the site protected (inherits nothing), and
+// what is in use or gone by now.
+inline void grantContents(const std::wstring& directory)
+{
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW((directory + L"\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        const std::wstring name = data.cFileName;
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || name == L"." || name == L"..")
+            continue;
+        const bool isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        PinnedDirectory entry;
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        SECURITY_DESCRIPTOR_CONTROL control = SE_DACL_PROTECTED;
+        DWORD revision = 0;
+        if (openForGrant(directory + L"\\" + name, isDirectory, false, entry) != ERROR_SUCCESS
+            || GetSecurityInfo(entry.handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, nullptr,
+                               nullptr, &descriptor) != ERROR_SUCCESS)
+            continue;
+        const bool open = GetSecurityDescriptorControl(descriptor, &control, &revision) && !(control & SE_DACL_PROTECTED);
+        LocalFree(descriptor);
+        if (open && grantUsersModify(entry.handle, isDirectory) == ERROR_SUCCESS && isDirectory)
+            grantContents(directory + L"\\" + name);
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+}
+
 }  // namespace file_security
 
 // Adds an entry that lets Users modify one file (its directory stays as it is, so they cannot put
-// another file beside it), or one directory with the files in it. A missing one is created. Every
+// another file beside it), or one directory with everything in it. A missing one is created. Every
 // other entry stays. For what a program writes next to its executable. Refuses a link, a hard linked
 // file, and a parent directory that is a link or that another user owns.
 inline SecureDirectoryResult allowUsersModify(const std::wstring& path, bool directory)
@@ -839,7 +869,7 @@ inline SecureDirectoryResult allowUsersModify(const std::wstring& path, bool dir
     using namespace file_security;
     std::wstring target;
     std::vector<std::wstring> prefixes;
-    if (!splitDrivePath(path, target, prefixes) || prefixes.size() < 2 || !isRelativeSubpath(target.substr(3)))
+    if (!splitDrivePath(path, target, prefixes) || !isRelativeSubpath(target.substr(3)))
         return fail(path, ERROR_BAD_PATHNAME);
     for (size_t i = 0; i + 1 < prefixes.size(); ++i) {
         DWORD status = checkTrustedDirectory(prefixes[i]);
@@ -856,21 +886,7 @@ inline SecureDirectoryResult allowUsersModify(const std::wstring& path, bool dir
         return fail(target, status);
     SecureDirectoryResult result;
     result.ok = true;
-    if (!directory)
-        return result;
-    // Files already there, one by one. A link or hard link a user left is skipped, and so is what is
-    // in use or gone by now.
-    WIN32_FIND_DATAW data;
-    HANDLE find = FindFirstFileW((target + L"\\*").c_str(), &data);
-    if (find == INVALID_HANDLE_VALUE)
-        return result;
-    do {
-        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
-            continue;
-        PinnedDirectory file;
-        if (openForGrant(target + L"\\" + data.cFileName, false, false, file) == ERROR_SUCCESS)
-            grantUsersModify(file.handle, false);
-    } while (FindNextFileW(find, &data));
-    FindClose(find);
+    if (directory)
+        grantContents(target);
     return result;
 }
