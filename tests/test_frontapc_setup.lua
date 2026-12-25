@@ -56,6 +56,9 @@ local lockedKeys       -- lowercased "<service>[\\<subkey>]" the scan cannot ope
 local serviceCase      -- lowercased service name -> its name
 local stuckServices    -- service name -> true: "service stop" / "service remove" have no effect
 local deleteFails      -- lowercased paths FilePathDelete cannot remove
+local probeErrors      -- lowercased path -> Win32 error code FilePathProbe returns (nil, code)
+local probeAfterDelete -- lowercased path -> Win32 error code FilePathProbe returns after FilePathDelete
+local dirs             -- lowercased path -> true: explicit empty directory for FilePathProbe
 local vcRedistFails, opcFails
 local opcInstalled     -- {x64 = bool, x86 = bool}
 local unsafePaths    -- lowercased paths installx.FilePathSecure refuses
@@ -144,6 +147,16 @@ installx = {
         return {size = SIZES[res] * MB, entries = 10}
     end,
     FilePathExists = exists,
+    FilePathProbe = function(path)
+        local key = lower(path)
+        if probeErrors[key] ~= nil then return nil, probeErrors[key] end
+        if files[key] then return "file" end
+        if dirs[key] then return "dir" end
+        for file in pairs(files) do
+            if file:sub(1, #key + 1) == key .. "\\" then return "dir" end
+        end
+        return false, 2
+    end,
     RegGetValue = function(root, path, name) return getReg(path, name) end,
     -- HKCR as the OPC core components register it: the proxy/stub interfaces and their DLLs, and
     -- OpcEnum (32-bit view), present per half once its package ran.
@@ -486,11 +499,15 @@ installx = {
     end,
     FilePathDelete = function(path)
         table.insert(commands, "delete " .. path)
-        if deleteFails[lower(path)] then return false end
         local key = lower(path)
+        if probeAfterDelete[key] ~= nil then
+            probeErrors[key] = probeAfterDelete[key]
+        end
+        if deleteFails[key] then return false end
         for file in pairs(files) do
             if file == key or file:sub(1, #key + 1) == key .. "\\" then files[file] = nil end
         end
+        dirs[key] = nil
         return true
     end,
     FilePathListFiles = function(directory)
@@ -580,6 +597,10 @@ local function reset(options)
     stuckServices = options.stuckServices or {}
     deleteFails = {}
     for _, path in ipairs(options.deleteFails or {}) do deleteFails[lower(path)] = true end
+    probeErrors, probeAfterDelete, dirs = {}, {}, {}
+    for path, code in pairs(options.probeErrors or {}) do probeErrors[lower(path)] = code end
+    for path, code in pairs(options.probeAfterDelete or {}) do probeAfterDelete[lower(path)] = code end
+    for _, path in ipairs(options.dirs or {}) do dirs[lower(path)] = true end
     vcRedistFails, opcFails = options.vcRedistFails == true, options.opcFails == true
     opcInstalled = {}
     for _, path in ipairs(options.unsafe or {}) do unsafePaths[lower(path)] = true end
@@ -792,6 +813,7 @@ local KB_URI = "kbase://127.0.0.1:7840/kbase01"
 local FS_CTL_CAPTURE = "capture \"" .. INSTALL .. "\\Tools\\frontsensorctrl.exe\""
 local CLEAR_ARCHIVE = "project str archive-uri \"\" --host 127.0.0.1:7840"
 local PENDING = "KeelBaseArchivePending"
+local RETIRE_MARK = "KeelBaseRetireArchive"
 local function DeclaresSubvmOf(path, name)
     for _, subvm in ipairs(subvms[lower(path)] or {}) do
         if subvm == name or (type(subvm) == "table" and subvm[1] == name) then return true end
@@ -847,13 +869,15 @@ local function upgradeFromBundledKeelBase(options)
     addFile(KB_DATA_CFG)
     addFile(KB_DATA_RAW)
     addFile(KB_DATA_LIC)
-    setReg(PRODUCT_KEY, PENDING, "0")
+    if options.legacyPending ~= false then
+        setReg(PRODUCT_KEY, PENDING, "0")
+    end
 end
 
 -- In-place upgrade from a KeelBase-bundled build:
 --   * Host\modules\KeelBase\, 030-kbase.xml, retired templates, KeelBasePlugin.dll, Deck\kbase_client.dll removed;
 --   * Data\kbase01\ (config, raw data, license) completely preserved;
---   * fs01's self-pointing built-in archive_uri cleared and KeelBaseArchivePending deleted.
+--   * fs01's self-pointing built-in archive_uri cleared and both retirement/legacy marks deleted.
 upgradeFromBundledKeelBase()
 check(runSetup() == true, "upgrade from KeelBase-bundled build: " .. table.concat(errors, ";"))
 check(not exists(KB_MODULE_DLL) and not exists(KB_GUARD_EXE) and not exists(HOST .. "\\modules\\KeelBase"),
@@ -865,46 +889,206 @@ check(not exists(KB_DECK_PLUGIN) and not exists(KB_DECK_CLIENT),
 check(exists(KB_DATA_CFG) and exists(KB_DATA_RAW) and exists(KB_DATA_LIC),
       "existing Data\\kbase01 files preserved on upgrade")
 check(exists(HOST .. "\\kbase_client.dll"), "Host\\kbase_client.dll deployed for external kbase://")
-check(commandAt(CLEAR_ARCHIVE) ~= nil and fsArchive == "" and getReg(PRODUCT_KEY, PENDING) == nil,
-      "retired built-in kbase01 archive_uri cleared and legacy registry mark deleted: " .. tostring(fsArchive))
--- Running upgrade a second time (no retired files, no legacy mark): does not query frontsensorctrl.
+check(commandAt(CLEAR_ARCHIVE) ~= nil and fsArchive == ""
+      and getReg(PRODUCT_KEY, PENDING) == nil and getReg(PRODUCT_KEY, RETIRE_MARK) == nil,
+      "retired built-in kbase01 archive_uri cleared and retirement/legacy marks deleted: " .. tostring(fsArchive))
+-- Running upgrade a second time (no retired files, no marks): does not query frontsensorctrl.
 commands = {}
 check(runSetup() == true and commandAt(FS_CTL_CAPTURE) == nil, "subsequent upgrade does not touch fs01 archive_uri")
+
+-- Empty 030-kbase.xml (no subvms) is safe to remove as retired built-in KeelBase.
+upgradeFromBundledKeelBase()
+subvms[lower(KB_FRAGMENT)] = {}
+check(runSetup() == true and not exists(KB_FRAGMENT) and not exists(KB_MODULE_DLL) and fsArchive == "",
+      "empty 030-kbase.xml is safely removed")
 
 -- External archive URI configured by the site (e.g. standalone KeelBase on 7820 or remote TSDB):
 -- MUST be preserved on upgrade!
 for _, external in ipairs({"kbase://127.0.0.1:7820/kbase01", "kbase://10.0.0.5:7820/plant", "tsdb://hist@10.0.0.5/plant"}) do
     upgradeFromBundledKeelBase({fsArchive = external})
     check(runSetup() == true and fsArchive == external and commandAt("project str") == nil
-          and getReg(PRODUCT_KEY, PENDING) == nil,
+          and getReg(PRODUCT_KEY, PENDING) == nil and getReg(PRODUCT_KEY, RETIRE_MARK) == nil,
           "external archive_uri preserved on upgrade: " .. external)
 end
 -- Custom control port (e.g. 7850): clears only kbase://127.0.0.1:7850/kbase01.
 upgradeFromBundledKeelBase({hostSeedAttributes = {projects_dir = "../Data", vmport = "7850"},
                             fsArchive = "kbase://127.0.0.1:7850/kbase01"})
-check(runSetup() == true and fsArchive == "" and getReg(PRODUCT_KEY, PENDING) == nil,
+check(runSetup() == true and fsArchive == "" and getReg(PRODUCT_KEY, PENDING) == nil
+      and getReg(PRODUCT_KEY, RETIRE_MARK) == nil,
       "custom control port 7850 retired archive_uri cleared")
 upgradeFromBundledKeelBase({hostSeedAttributes = {projects_dir = "../Data", vmport = "7850"},
                             fsArchive = "kbase://127.0.0.1:7840/kbase01"})
 check(runSetup() == true and fsArchive == "kbase://127.0.0.1:7840/kbase01",
       "archive_uri pointing to another port (7840 vs 7850) preserved")
 
--- 030-kbase.xml containing a non-KeelBase instance or unparseable XML: kept with a warning, not blindly deleted.
-upgradeFromBundledKeelBase()
+-- P2 review fix: 030-kbase.xml containing a non-KeelBase instance or unparseable XML MUST abort
+-- safely BEFORE deleting Host\modules\KeelBase, templates, 030-kbase.xml, or KeelBasePlugin.dll,
+-- and before stopping services or extracting (both silent and interactive modes).
+upgradeFromBundledKeelBase({legacyPending = false})
 subvms[lower(KB_FRAGMENT)] = {{"kbase01", "KeelBase"}, {"fs02", "FrontSensor"}}
-check(runSetup() == true and exists(KB_FRAGMENT), "030-kbase.xml with a non-KeelBase instance kept")
-upgradeFromBundledKeelBase()
+check(runSetup() == false and unzipped == nil and failed ~= nil
+      and failed:find("030-kbase.xml", 1, true) and failed:find("040-custom.xml", 1, true)
+      and exists(KB_FRAGMENT) and exists(KB_MODULE_DLL) and exists(KB_DECK_PLUGIN)
+      and getReg(PRODUCT_KEY, RETIRE_MARK) == nil and commandAt("service stop") == nil,
+      "mixed 030-kbase.xml aborts safely in StartSetup (silent) with module and fragment intact: " .. tostring(failed))
+
+-- Interactive mode (no /s) on the component page also aborts safely without half-installing.
+upgradeFromBundledKeelBase({args = {}, legacyPending = false})
+ui.tab = 2
+subvms[lower(KB_FRAGMENT)] = {{"kbase01", "KeelBase"}, {"fs02", "FrontSensor"}}
+check(runSetup() == false and unzipped == nil and failed == nil
+      and (ui.text["comphintlab"] or ""):find("030-kbase.xml", 1, true)
+      and exists(KB_FRAGMENT) and exists(KB_MODULE_DLL) and exists(KB_DECK_PLUGIN)
+      and commandAt("service stop") == nil,
+      "mixed 030-kbase.xml aborts safely in interactive StartSetup without extraction")
+
+-- Unparseable 030-kbase.xml aborts safely before extraction and keeps module and fragment intact.
+upgradeFromBundledKeelBase({legacyPending = false})
 subvms[lower(KB_FRAGMENT)] = false
-check(runSetup() == true and exists(KB_FRAGMENT), "unparseable 030-kbase.xml kept")
+check(runSetup() == false and unzipped == nil and failed ~= nil
+      and failed:find("030-kbase.xml", 1, true) and failed:find("040-custom.xml", 1, true)
+      and exists(KB_FRAGMENT) and exists(KB_MODULE_DLL) and exists(KB_DECK_PLUGIN)
+      and getReg(PRODUCT_KEY, RETIRE_MARK) == nil and commandAt("service stop") == nil,
+      "unparseable 030-kbase.xml aborts safely in StartSetup with module and fragment intact: " .. tostring(failed))
+
+-- Directory named 030-kbase.xml (not a file) is also blocked safely.
+upgradeFromBundledKeelBase({legacyPending = false})
+files[lower(KB_FRAGMENT)] = nil
+dirs[lower(KB_FRAGMENT)] = true
+check(runSetup() == false and unzipped == nil and failed ~= nil and failed:find("030-kbase.xml", 1, true)
+      and exists(KB_MODULE_DLL), "directory at 030-kbase.xml aborts safely before extraction")
+
+-- Legacy hostvm.d\030-kbase.xml (before migration) that is mixed or unparseable is also caught in StartSetup.
+upgradeFromBundledKeelBase({legacyPending = false})
+files[lower(KB_FRAGMENT)] = nil
+local LEGACY_KB_FRAGMENT = HOST .. "\\hostvm.d\\030-kbase.xml"
+addFile(LEGACY_KB_FRAGMENT)
+subvms[lower(LEGACY_KB_FRAGMENT)] = {{"kbase01", "KeelBase"}, {"fs02", "FrontSensor"}}
+check(runSetup() == false and unzipped == nil and failed ~= nil
+      and failed:find(LEGACY_KB_FRAGMENT, 1, true)
+      and exists(LEGACY_KB_FRAGMENT) and exists(KB_MODULE_DLL),
+      "mixed legacy hostvm.d\\030-kbase.xml aborts safely in StartSetup: " .. tostring(failed))
+
+-- Defense-in-depth in PostSetup / RemoveRetiredKeelBaseHost: even if 030-kbase.xml becomes mixed
+-- or unparseable before PostSetup runs, Host\modules\KeelBase, templates, 030-kbase.xml, and
+-- KeelBasePlugin.dll are all kept intact and no retirement mark is written.
+upgradeFromBundledKeelBase({legacyPending = false})
+subvms[lower(KB_FRAGMENT)] = {{"kbase01", "KeelBase"}, {"fs02", "FrontSensor"}}
+check(PostSetup() == false and (errors[#errors] or ""):find("030-kbase.xml", 1, true)
+      and exists(KB_FRAGMENT) and exists(KB_MODULE_DLL) and exists(KB_FRAGMENT_TEMPLATE)
+      and exists(KB_DECK_PLUGIN) and getReg(PRODUCT_KEY, RETIRE_MARK) == nil,
+      "mixed 030-kbase.xml aborts in PostSetup before deleting any KeelBase file")
+upgradeFromBundledKeelBase({legacyPending = false})
+subvms[lower(KB_FRAGMENT)] = false
+check(PostSetup() == false and (errors[#errors] or ""):find("030-kbase.xml", 1, true)
+      and exists(KB_FRAGMENT) and exists(KB_MODULE_DLL) and exists(KB_DECK_PLUGIN)
+      and getReg(PRODUCT_KEY, RETIRE_MARK) == nil,
+      "unparseable 030-kbase.xml aborts in PostSetup before deleting any KeelBase file")
+
+-- P3 review fix: without legacy KeelBaseArchivePending, if Run 1 deletes Host\modules\KeelBase &
+-- 030-kbase.xml and then fails on a locked file (e.g. KeelBasePlugin.dll or kbase_server.json.template),
+-- RETIRE_MARK was persisted BEFORE deleting old files, so Run 2 (after unlock) still clears fs01's
+-- retired archive_uri and removes RETIRE_MARK, and Run 3 does not query frontsensorctrl.
+upgradeFromBundledKeelBase({legacyPending = false, deleteFails = {KB_DECK_PLUGIN}})
+check(runSetup() == false and not exists(KB_MODULE_DLL) and not exists(KB_FRAGMENT)
+      and exists(KB_DECK_PLUGIN) and getReg(PRODUCT_KEY, RETIRE_MARK) == "7840"
+      and commandAt("service start") == nil and fsArchive == KB_URI,
+      "Run 1 without legacy mark fails on locked KeelBasePlugin.dll with KeelBaseRetireArchive persisted")
+deleteFails = {}
+commands = {}
+check(runSetup() == true and not exists(KB_DECK_PLUGIN) and commandAt(CLEAR_ARCHIVE) ~= nil
+      and fsArchive == "" and getReg(PRODUCT_KEY, RETIRE_MARK) == nil,
+      "Run 2 after unlock clears retired archive_uri using persisted KeelBaseRetireArchive")
+commands = {}
+check(runSetup() == true and commandAt(FS_CTL_CAPTURE) == nil,
+      "Run 3 after mark removal does not touch fs01 archive_uri")
+
+-- Same retry-safety when failure happens mid-Host cleanup (locked kbase_server.json.template) with custom port 7850.
+upgradeFromBundledKeelBase({legacyPending = false,
+                            hostSeedAttributes = {projects_dir = "../Data", vmport = "7850"},
+                            fsArchive = "kbase://127.0.0.1:7850/kbase01",
+                            deleteFails = {KB_PORTS_TEMPLATE}})
+check(runSetup() == false and not exists(KB_MODULE_DLL) and exists(KB_PORTS_TEMPLATE)
+      and getReg(PRODUCT_KEY, RETIRE_MARK) == "7850" and fsArchive == "kbase://127.0.0.1:7850/kbase01",
+      "Run 1 without legacy mark persists custom control port 7850 before deleting Host\\modules\\KeelBase")
+deleteFails = {}
+commands = {}
+check(runSetup() == true and not exists(KB_PORTS_TEMPLATE) and not exists(KB_FRAGMENT)
+      and fsArchive == "" and getReg(PRODUCT_KEY, RETIRE_MARK) == nil,
+      "Run 2 after unlocking Host template clears custom-port retired archive_uri")
+
+-- Data\kbase01 alone (without Host\modules\KeelBase, 030-kbase.xml, or registry marks) MUST NOT
+-- write KeelBaseRetireArchive or clear fs01's archive_uri.
+upgradeFromV1({fsArchive = KB_URI})
+addFile(KB_DATA_CFG)
+addFile(KB_DATA_RAW)
+check(runSetup() == true and exists(KB_DATA_CFG) and exists(KB_DATA_RAW)
+      and getReg(PRODUCT_KEY, RETIRE_MARK) == nil and commandAt(FS_CTL_CAPTURE) == nil
+      and fsArchive == KB_URI,
+      "Data\\kbase01 alone does not trigger retired archive cleanup")
+
+-- P3 review fix: FilePathProbe errors (e.g. Win32 error 5 ACCESS_DENIED) on retired paths fail
+-- explicitly with the path and Win32 error code instead of silently treating the path as absent.
+upgradeFromBundledKeelBase({legacyPending = false, probeErrors = {[KB_FRAGMENT] = 5}})
+check(runSetup() == false and unzipped == nil and failed ~= nil
+      and failed:find(KB_FRAGMENT, 1, true) and failed:find("5", 1, true)
+      and exists(KB_MODULE_DLL),
+      "FilePathProbe error 5 on 030-kbase.xml fails with path and Win32 code: " .. tostring(failed))
+upgradeFromBundledKeelBase({legacyPending = false, probeErrors = {[HOST .. "\\modules\\KeelBase"] = 5}})
+check(runSetup() == false and (errors[#errors] or ""):find("modules\\KeelBase", 1, true)
+      and (errors[#errors] or ""):find("5", 1, true)
+      and exists(KB_FRAGMENT) and exists(KB_DECK_PLUGIN) and commandAt("service start") == nil,
+      "FilePathProbe error 5 on Host\\modules\\KeelBase before delete fails cleanly: " .. tostring(errors[#errors]))
+upgradeFromBundledKeelBase({legacyPending = false, probeAfterDelete = {[HOST .. "\\modules\\KeelBase"] = 5}})
+check(runSetup() == false and (errors[#errors] or ""):find("modules\\KeelBase", 1, true)
+      and (errors[#errors] or ""):find("5", 1, true) and commandAt("service start") == nil,
+      "FilePathProbe error 5 on Host\\modules\\KeelBase after delete fails cleanly: " .. tostring(errors[#errors]))
+upgradeFromBundledKeelBase({legacyPending = false, probeErrors = {[KB_DECK_PLUGIN] = 5}})
+check(runSetup() == false and (errors[#errors] or ""):find("KeelBasePlugin.dll", 1, true)
+      and (errors[#errors] or ""):find("5", 1, true) and commandAt("service start") == nil,
+      "FilePathProbe error 5 on KeelBasePlugin.dll before delete fails cleanly: " .. tostring(errors[#errors]))
+upgradeFromBundledKeelBase({legacyPending = false, probeAfterDelete = {[KB_DECK_PLUGIN] = 5}})
+check(runSetup() == false and (errors[#errors] or ""):find("KeelBasePlugin.dll", 1, true)
+      and (errors[#errors] or ""):find("5", 1, true) and commandAt("service start") == nil,
+      "FilePathProbe error 5 on KeelBasePlugin.dll after delete fails cleanly: " .. tostring(errors[#errors]))
+-- Missing FilePathProbe API fails explicitly without deleting anything.
+upgradeFromBundledKeelBase({legacyPending = false})
+local savedProbe = installx.FilePathProbe
+installx.FilePathProbe = nil
+local missingProbeOk = runSetup()
+installx.FilePathProbe = savedProbe
+check(missingProbeOk == false and unzipped == nil and failed ~= nil
+      and failed:find("030-kbase.xml", 1, true) and failed:find("unavailable", 1, true)
+      and exists(KB_MODULE_DLL) and exists(KB_FRAGMENT),
+      "missing FilePathProbe aborts cleanly with path: " .. tostring(failed))
+-- Failure to persist KeelBaseRetireArchive aborts BEFORE deleting Host\modules\KeelBase or 030-kbase.xml.
+upgradeFromBundledKeelBase({legacyPending = false, regWriteFails = {PRODUCT_KEY .. "|" .. RETIRE_MARK}})
+check(runSetup() == false and (errors[#errors] or ""):find(RETIRE_MARK, 1, true)
+      and exists(KB_MODULE_DLL) and exists(KB_FRAGMENT) and exists(KB_DECK_PLUGIN)
+      and commandAt("service start") == nil,
+      "failing to persist KeelBaseRetireArchive stops before deleting any retired KeelBase file")
+-- Control port changed between interrupted Run 1 (7850) and Run 2 (7860): persisted port 7850 still matches.
+upgradeFromBundledKeelBase({legacyPending = false,
+                            hostSeedAttributes = {projects_dir = "../Data", vmport = "7850"},
+                            fsArchive = "kbase://127.0.0.1:7850/kbase01",
+                            deleteFails = {KB_DECK_PLUGIN}})
+check(runSetup() == false and getReg(PRODUCT_KEY, RETIRE_MARK) == "7850", "Run 1 persists retired port 7850")
+deleteFails = {}
+hostSeedAttributes = {projects_dir = "../Data", vmport = "7860"}
+commands = {}
+check(runSetup() == true and fsArchive == "" and getReg(PRODUCT_KEY, RETIRE_MARK) == nil,
+      "Run 2 on new control port 7860 still clears retired 7850 archive_uri using persisted mark")
 
 -- Archive cleanup is best-effort (never fails setup if Tools are missing or fs01 does not answer).
 upgradeFromBundledKeelBase({args = {s = true, components = "FrontAPC.Server"}})
 files[lower(INSTALL .. "\\Tools\\frontsensorctrl.exe")] = nil
-check(runSetup() == true and commandAt(FS_CTL_CAPTURE) == nil and getReg(PRODUCT_KEY, PENDING) == "0",
-      "upgrade without Tools succeeds and leaves legacy mark for a future run with Tools")
+check(runSetup() == true and commandAt(FS_CTL_CAPTURE) == nil
+      and getReg(PRODUCT_KEY, PENDING) == "0" and getReg(PRODUCT_KEY, RETIRE_MARK) == "7840",
+      "upgrade without Tools succeeds and leaves retirement marks for a future run with Tools")
 upgradeFromBundledKeelBase({fsArchive = false})
-check(runSetup() == true and commandAt("service start FrontAPC") ~= nil,
-      "fs01 not answering during retired archive check: warning only, setup still succeeds")
+check(runSetup() == true and commandAt("service start FrontAPC") ~= nil
+      and getReg(PRODUCT_KEY, RETIRE_MARK) == "7840",
+      "fs01 not answering during retired archive check: warning only, setup still succeeds and keeps mark")
 
 -- Failure to delete a retired binary/module fails cleanly before starting the service.
 upgradeFromBundledKeelBase({deleteFails = {HOST .. "\\modules\\KeelBase"}})
@@ -914,10 +1098,13 @@ upgradeFromBundledKeelBase({deleteFails = {KB_DECK_PLUGIN}})
 check(runSetup() == false and (errors[#errors] or ""):find("KeelBasePlugin.dll", 1, true)
       and commandAt("service start") == nil, "locked retired KeelBasePlugin.dll fails before service start")
 
--- Deck-only upgrade from a KeelBase-bundled build still removes KeelBasePlugin.dll and Deck\kbase_client.dll.
+-- Deck-only upgrade from a KeelBase-bundled build still removes KeelBasePlugin.dll and Deck\kbase_client.dll
+-- even if 030-kbase.xml is mixed (Host component is not selected, so Host files are untouched).
 upgradeFromBundledKeelBase({args = {s = true, components = "FrontAPC.KeelDeck"}})
+subvms[lower(KB_FRAGMENT)] = {{"kbase01", "KeelBase"}, {"fs02", "FrontSensor"}}
 check(runSetup() == true and not exists(KB_DECK_PLUGIN) and not exists(KB_DECK_CLIENT)
-      and exists(KB_DATA_CFG), "Deck-only upgrade removes retired Deck KeelBase files")
+      and exists(KB_FRAGMENT) and exists(KB_MODULE_DLL) and exists(KB_DATA_CFG),
+      "Deck-only upgrade removes retired Deck KeelBase files without touching Host")
 
 -- JsonTopLevelString decoder (used by retired archive check): escapes decoded, nested/unterminated ignored.
 check(JsonTopLevelString('{"errcode":0,"data":{"a":"x\\",\\"archiveUri\\":\\"no","archiveUri":"k\\\\b\\u0041\\/c","sensors":[{"archiveUri":"z"}]}}', "archiveUri") == "k\\bA/c",

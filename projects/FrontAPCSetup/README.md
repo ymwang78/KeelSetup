@@ -272,21 +272,30 @@ FrontAPC 不再内置 KeelBase（前后端与插件），需要时序历史库�
   即可直接读写外部独立安装的 KeelBase。`Deck\` 里的 `SoftSensorPlugin.dll` 与离线建模器 `FrontSensor.exe` 均不依赖
   `kbase_client.dll`，因此 `Deck\kbase_client.dll` 一并移除。
 - **从 1.26.12.25–1.26.12.37 原地升级**：
-  1. 解压前停服并按路径结束旧版残留的 `Host\modules\KeelBase\guarded\release\keelbaseguard.exe` / `KeelHost.exe`
+  1. **升级前预检 `030-kbase.xml`（选中 Host 组件时）**：在停服、写登记、解压或删除任何旧 KeelBase 文件之前，
+     用 `FilePathProbe` 和 `HostVMSubvmTypes` 检查 `Host\keelhost.d\030-kbase.xml`（旧布局下同步检查
+     `Host\hostvm.d\030-kbase.xml`）。若文件存在且声明了非 `KeelBase` 实例（混合片段）、格式无法解析、不是普通文件
+     或属性查询失败（如权限不足），则**直接安全中止升级**（静默安装非 0 退出、交互界面报错，不半装），原
+     `Host\modules\KeelBase\`、`030-kbase.xml` 与 `Deck\plugins\KeelBasePlugin.dll` 均原封不动，并提示先将自定义
+     实例迁至独立片段文件（如 `040-custom.xml`）或修复后重试。
+  2. 解压前停服并按路径结束旧版残留的 `Host\modules\KeelBase\guarded\release\keelbaseguard.exe` / `KeelHost.exe`
      及 `Deck\KeelDeck.exe`；
-  2. 启动服务前：删除旧版残留的 `Host\modules\KeelBase\`、`Host\keelhost.d\030-kbase.xml.template`、
-     `Host\keelhost.d\030-kbase.xml.new`、`Host\kbase_server.json.template`，以及 `Deck\plugins\KeelBasePlugin.dll`、
-     `Deck\kbase_client.dll`；若任一文件删不掉则报错中止、不启动服务。
-  3. 对已有的 `Host\keelhost.d\030-kbase.xml`：用 `HostVMSubvmTypes` 检查其声明的实例；若只含 `vmtype="KeelBase"`
-     （或为空），删除该片段，使 KeelHost 启动时不再报缺少 KeelBase 模块，并自动从 `Data\subvm.db` 清除
-     `autoadd=1` 的旧 `kbase01` 记录；若该文件包含非 KeelBase 实例或无法解析，则保留并记警告日志。
+  3. 仅当 `030-kbase.xml` 不存在、为空、或只含 `vmtype="KeelBase"` 实例时，才进入清理阶段：
+     - 清理前若检测到旧 `Host\modules\KeelBase\` 或 `030-kbase.xml` 存在，先在 `HKLM\Software\FrontAPC` 持久化
+       待清理标记 `KeelBaseRetireArchive`（记录当时的控制端口），确保即便后续遇到锁文件中断、解锁重跑时仍能
+       清空退役归档地址（仅 `Data\kbase01` 存在不会触发该标记）；
+     - 清理前后一律用 `FilePathProbe` 确认路径状态（仅明确不存在时放行，属性查询报错时输出路径与 Win32 错误码），
+       删除 `Host\modules\KeelBase\`、`Host\keelhost.d\030-kbase.xml`、`030-kbase.xml.template`、
+       `030-kbase.xml.new`、`Host\kbase_server.json.template`，以及 `Deck\plugins\KeelBasePlugin.dll`、
+       `Deck\kbase_client.dll`；若任一路径查询失败或删不掉则报错中止、不启动服务。删除 `030-kbase.xml` 后，
+       KeelHost 启动时不再报缺少 KeelBase 模块，并自动从 `Data\subvm.db` 清除 `autoadd=1` 的旧 `kbase01` 记录。
   4. **完整保留用户数据**：`Data\kbase01\`（含 `data\`、`license\`、`kbase_server.json`）及 `Data\` 下的所有内容
      在升级和卸载时均不删除、不修改，并在安装日志里记录保留路径。
-  5. 服务启动后：仅当本次升级确实清理了旧版内置 KeelBase（或存在旧版 `KeelBaseArchivePending` 注册表项）时，
-     查询 `fs01` 的 `archiveUri`；只有它仍指向本机已退役的内置实例（`kbase://127.0.0.1:<控制端口>/kbase01`）时才
-     清空为空串，用户自行配置的外部归档地址（如 `kbase://127.0.0.1:7820/kbase01`、`tsdb://...`）一律原样保留；
-     完成后删除废弃的 `HKLM\Software\FrontAPC\KeelBaseArchivePending`。该步为尽力清理（无 Tools 或 fs01 暂未应答时
-     只记警告，不导致安装失败）。全新安装和后续常规升级不调用 `frontsensorctrl`。
+  5. 服务启动后：仅当存在 `KeelBaseRetireArchive` 或旧版 `KeelBaseArchivePending` 注册表标记时，
+     查询 `fs01` 的 `archiveUri`；只有它仍指向本机已退役的内置实例（`kbase://127.0.0.1:<退役控制端口>/kbase01`）
+     时才清空为空串，用户自行配置的外部归档地址（如 `kbase://127.0.0.1:7820/kbase01`、`tsdb://...`）一律原样保留；
+     核查完成后删除 `KeelBaseRetireArchive` 与废弃的 `KeelBaseArchivePending`。该步为尽力清理（无 Tools 或 fs01
+     暂未应答时只记警告并保留标记供下次重试，不导致安装失败）。全新安装和后续常规升级不调用 `frontsensorctrl`。
 
 ## 命令行
 
@@ -404,7 +413,7 @@ python build_FrontAPCSetup.py --version 1.26.12.41 --module-dir <...> --fs-bin <
 lua tests/test_frontapc_setup.lua
 ```
 
-用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 665 个用例。另有：
+用桩替代 `installx.*`（桩沿用 `tests/test_keelbase_setup.lua`），共 686 个用例。另有：
 
 ```
 python tests/test_build_frontapc_setup.py     构建脚本：Deck 只带 SoftSensorPlugin（拒绝 KeelBasePlugin 和
