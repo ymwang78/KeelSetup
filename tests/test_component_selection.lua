@@ -1059,10 +1059,36 @@ do
     installx.ProcessCaptureOutput = function(command, wait)
         if command ~= "net.exe start " .. name then return capture(command, wait) end
         serviceStates[name] = "paused"
-        return 2
+        return 2, "", false, 0, false
     end
-    check(PostSetup() ~= false and serviceStates[name] == "paused", "unconfigured collector does not fail setup")
+    check(PostSetup() ~= false and serviceStates[name] == "paused" and #PendingPausedServices() == 0,
+          "unconfigured collector does not fail setup")
+    scenario(opts)
+    serviceStates[name] = "paused"
+    StartSetup()
+    installx.ProcessCaptureOutput = function(command, wait)
+        if command ~= "net.exe start " .. name then return capture(command, wait) end
+        serviceStates[name] = "running"
+        return nil, 258
+    end
+    check(PostSetup() == false, "collector start command timed out")
     installx.ProcessCaptureOutput = capture
+    -- The same service paused only for a new WinPy313, or for a setup that is aborted, starts again.
+    local execute = installx.ProcessExecute
+    for _, finish in ipairs({PostSetup, OnInstallAborted}) do
+        scenario({installed = opts.installed, services = {name}, args = {components = "Common.WinPy313"}})
+        serviceStates[name] = "paused"
+        StartSetup()
+        check(serviceStates[name] == "stopped", "paused collector stopped for WinPy313")
+        installx.ProcessExecute = function(command, ...)
+            local ok = execute(command, ...)
+            if command == "net.exe start " .. name then serviceStates[name] = "paused" end
+            return ok
+        end
+        check(finish() ~= false and serviceStates[name] == "paused" and #PendingPausedServices() == 0,
+              "paused collector restored")
+        installx.ProcessExecute = execute
+    end
     local original = RunDataCollectorBatch
     local called = false
     RunDataCollectorBatch = function() called = true return false end

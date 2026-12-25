@@ -1701,10 +1701,10 @@ local function SetupComponentService(key, waitSec)
         if state == "absent" then
             commandOk = RunDataCollectorBatch(_dirCompany, false)
         elseif state == "stopped" then
-            -- The state below decides: net.exe also reports failure when NSSM is already waiting to
-            -- start an unconfigured collector again.
-            local _, _, _, _, timeout = installx.ProcessCaptureOutput("net.exe start TaiJiDataCollector", waitSec)
-            commandOk = not timeout
+            -- The state below decides, not the exit code: net.exe also reports failure when NSSM is
+            -- already waiting to start an unconfigured collector again. nil: not run, or timed out.
+            local exit, _, _, _, timeout = installx.ProcessCaptureOutput("net.exe start TaiJiDataCollector", waitSec)
+            commandOk = exit ~= nil and not timeout
         elseif state == "running" then
             commandOk = true
         else
