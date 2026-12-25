@@ -317,8 +317,8 @@ local function makeState(opts)
             return regGet(root, path, name)
         end,
         FilePathCreateInheriting = function() return true end,
-    FilePathIsHardened = function() return false end,
-    FilePathRestoreInheritance = function() return 0, nil, 0 end,
+        FilePathIsHardened = function() return false end,
+        FilePathRestoreInheritance = function() return 0, nil, 0 end,
         FilePathSecure = function() return true end,
         RegGetDefaultValue = function() return nil end,
         RegSetValue = regSet,
@@ -338,7 +338,7 @@ end
 
 local count = 0
 
--- The third-party directories are never secured (but for a new TaiJiDataSvc\\data); earlier
+-- The third-party directories are never secured (but for a new TaiJiDataSvc\data); earlier
 -- installers' hardening of them is undone.
 do
     local env, state = loadScript(INSTALL_SCRIPT, {files = {"C:\\TaijiControl"}})
@@ -376,11 +376,87 @@ do
     for _, name in ipairs({"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim", "TaijiHost5"}) do
         table.insert(expected, "secure " .. root .. "\\" .. name)
     end
-    for _, call in ipairs({"secure " .. root .. "\\TaijiHost5\\keelhost.d private", "create " .. root .. "\\TaiJiDataSvc",
+    for _, call in ipairs({"secure " .. root .. "\\TaijiHost5\\keelhost.d private",
+                           "create " .. root .. "\\TaiJiDataClient", "create " .. root .. "\\TaiJiPYSim", "create " .. root .. "\\TaiJiDataSvc",
                            "secure " .. root .. "\\TaiJiDataSvc\\data private"}) do table.insert(expected, call) end
     assert(table.concat(calls, "\n") == table.concat(expected, "\n"), table.concat(calls, "\n"))
     assert(#state.unzipCalls == 1)
     for _, prefix in ipairs(state.unzipCalls[1].skip or {}) do assert(prefix ~= "TaiJiDataSvc") end
+    count = count + 1
+end
+
+local ROOT = "C:\\TaijiControl"
+local function skips(state, name)
+    for _, prefix in ipairs(state.unzipCalls[1].skip or {}) do
+        if prefix == name then return true end
+    end
+    return false
+end
+
+-- An upgrade of a root an earlier version hardened: our directories first, then the root.
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {ROOT, ROOT .. "\\WinPy313", ROOT .. "\\TaiJiDataSvc", ROOT .. "\\TaiJiDataSvc\\data"}})
+    local calls = {}
+    env.installx.FilePathIsHardened = function(path) return path == ROOT end
+    env.installx.FilePathSecure = function(path) table.insert(calls, "secure " .. path) return true end
+    env.installx.FilePathRestoreInheritance = function(path) table.insert(calls, "restore " .. path) return 1, nil, 0 end
+    env.StartSetup()
+    local at = {}
+    for i, call in ipairs(calls) do at[call] = at[call] or i end
+    local opened = assert(at["restore " .. ROOT])
+    assert(at["secure " .. ROOT .. "\\WinPy313"] < opened and at["secure " .. ROOT .. "\\TaiJiDataSvc\\data"] < opened)
+    assert(opened < at["restore " .. ROOT .. "\\TaiJiDataSvc"] and #state.unzipCalls == 1)
+    assert(skips(state, "TaiJiDataSvc"), "installed data service kept")
+    count = count + 1
+end
+
+-- The empty TaiJiDataSvc of a failed run is installed by the next one.
+do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {ROOT, ROOT .. "\\TaiJiDataSvc"}})
+    env.installx.FilePathListDirs = function(path) return path:match("[^\\]+$") == "TaiJiDataSvc" and {"data"} or {} end
+    env.StartSetup()
+    assert(#state.unzipCalls == 1 and not skips(state, "TaiJiDataSvc"))
+    count = count + 1
+end
+
+-- A directory this run fills that is a link or another user's stops it before anything is stopped.
+for _, name in ipairs({"WinPy313", "TaiJiDataClient", "TaiJiPYSim"}) do
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {ROOT, ROOT .. "\\" .. name}})
+    local killed = false
+    env.installx.FilePathCreateInheriting = function(path)
+        if path == ROOT .. "\\" .. name then return false, path, 1307 end
+        return true
+    end
+    env.installx.ProcessKill = function() killed = true return true end
+    assert(env.StartSetup() == false and #state.unzipCalls == 0 and not killed)
+    assert(state.errorHint:find(name, 1, true) and state.errorHint:find("1307", 1, true), state.errorHint)
+    count = count + 1
+end
+
+-- MPC6's host runs, but Common is missing: the directory just created does not count as present.
+do
+    local host = ROOT .. "\\TaijiHost6\\TaijiHost.exe"
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {ROOT, host, ROOT .. "\\WinPy313", ROOT .. "\\WinPy313\\python\\python313.dll"},
+        registry = {["SYSTEM\\CurrentControlSet\\Services\\TaijiHost6"] = {ImagePath = '"' .. host .. '" daemon TaijiHost6'}},
+        services = {TaijiHost6 = "running"},
+    })
+    local made, present = {}, env.installx.FilePathExists
+    env.installx.FilePathExists = function(path) return made[path] or present(path) end
+    env.installx.FilePathSecure = function(path) made[path] = true return true end
+    env.StartSetup()
+    assert(#state.unzipCalls == 1 and skips(state, "WinPy313") and not skips(state, "Common\\hasp"))
+    count = count + 1
+end
+
+-- The uninstaller removes the collector without touching the permissions of its directory.
+do
+    local env = loadScript(UNINSTALL_SCRIPT, {files = {ROOT, ROOT .. "\\TaiJiDataClient"}, services = {TaiJiDataCollector = "running"}})
+    local removed = false
+    env.RunDataCollectorBatch = function(_, remove) removed = remove return true end
+    env.installx.FilePathSecure = function(path) error("secured " .. path) end
+    env.OnInitialize()
+    assert(env.PreSetup() ~= false and removed == true)
     count = count + 1
 end
 

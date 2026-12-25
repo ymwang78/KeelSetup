@@ -31,7 +31,8 @@
 - 第三方目录（VENDOR_DIRECTORIES 及列出的子目录）：权限与旧安装包写入的完全一致、且所有者可信时，恢复继承。现场自己设置的权限不动，所有者仍是 Administrators，失败只记日志。
 - 安装根目录：旧版 MPC5、MPC6 安装包新建它时都会加固。权限与之完全一致时恢复继承。恢复前先逐个加固已有的自研程序目录，并把 TaiJiDataSvc\data 设为普通用户不可读，因为它们可能只靠根目录保护；有一个加固失败，根目录就保持原样并记日志。
 - 根目录下的其他目录（例如现场的 *_Projects），如果原来只靠根目录变成只读，会随根目录恢复为 Windows 默认权限。
-- MPC5 安装包新建自己带的 Common、WinPy313、Tools、TaiJiMPC5、TaiJiOPCSim 时会逐个加固。未加固的根目录下已有的这些目录保持原样。
+- MPC5 安装包新建自己带的 Common、WinPy313、Tools、TaiJiMPC5、TaiJiOPCSim 时会逐个加固。未加固的根目录下已有的这些目录保持原样，因为现场的普通用户可能在里面建过文件。
+- 根目录不加固后，普通用户可以抢先在里面建同名目录。因此本次要写入的目录（自研和第三方）如果是链接，或所有者不是管理员、SYSTEM，两个安装包都会拒绝安装，不改动它。
 - 旧安装包加固 TaiJiDataSvc 中途中断、连 Users 只读都没有恢复的，保持原样，以免露出 data。
 
 Windows Server 默认不允许普通用户修改管理员创建的文件，因此恢复继承后，普通权限的 DataCollector 仍不能改写安装包解压出来的 config.ini。在 Windows Server 上请以管理员身份运行 DataCollector。

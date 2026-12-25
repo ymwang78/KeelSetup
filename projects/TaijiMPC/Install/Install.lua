@@ -410,6 +410,8 @@ local function StartHostSetup()
         ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(registered), current))
         return false
     end
+    local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
+    local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
     local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
     -- Before the first FilePathSecure, which would create a missing root hardened.
     local rootOk, problem, code = PrepareInstallRoot(_dirCompany,
@@ -433,6 +435,18 @@ local function StartHostSetup()
         or (migrating and installx.FilePathExists(old .. "\\hostvm.d")
             and not installx.FilePathSecure(new .. "\\hostvm.d", false)) then
         ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. new)
+        return false
+    end
+    _installTaiJiDataSvc = not DataServiceInstalled(_dirCompany)
+    local filled = {}
+    if not skipDataClient then table.insert(filled, "TaiJiDataClient") end
+    if not skipPYSim then table.insert(filled, "TaiJiPYSim") end
+    local vendorOk, vendorProblem, vendorCode = PrepareVendorDirectories(_dirCompany, filled)
+    if vendorOk then
+        vendorOk, vendorProblem, vendorCode = PrepareDataServiceDirectory(_dirCompany)
+    end
+    if not vendorOk then
+        ErrorHint(_strResource.MKDIR_FAILED .. tostring(vendorProblem) .. " (" .. tostring(vendorCode) .. ")")
         return false
     end
     RestoreVendorDirectories(_dirCompany)
@@ -459,15 +473,6 @@ local function StartHostSetup()
         end
     end
 
-    _installTaiJiDataSvc = not DataServiceInstalled(_dirCompany)
-    if _installTaiJiDataSvc then
-        local dataOk, dataProblem, dataCode = PrepareDataServiceDirectory(_dirCompany)
-        if not dataOk then
-            ErrorHint(_strResource.MKDIR_FAILED .. tostring(dataProblem) .. " (" .. tostring(dataCode) .. ")")
-            return false
-        end
-    end
-
     CustomLayeroutHide()
     installx.DuiVisible("custombtn", false)
     installx.DuiVisible("errortiplab", false)
@@ -477,8 +482,6 @@ local function StartHostSetup()
     installx.DuiVisible("sureportlayout", false)
     installx.DuiVisible("installprogress", true)
 
-	local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
-	local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
 	_installWinPy313 = not skipWinPy313
 
 	-- The package carries only keelhost.default.xml. Existing site configuration wins.

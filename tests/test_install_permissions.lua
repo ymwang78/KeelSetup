@@ -22,7 +22,11 @@ installx = {
     LogPrint = function(text) if text:find("WARNING", 1, true) then table.insert(calls, "warning") end end,
     FilePathExists = function(path) return present[path] == true end,
     FilePathIsHardened = function() if hardened == nil then return nil, 5 end return hardened end,
-    FilePathCreateInheriting = function(path) table.insert(calls, "create " .. path) return true end,
+    FilePathCreateInheriting = function(path)
+        table.insert(calls, "create " .. path)
+        if refused == path then return false, path, 1307 end
+        return true
+    end,
     FilePathDelete = function(path) error("deleted " .. path) end,
     FilePathListFiles = function(path) if listing[path] == false then return nil, 5 end return (listing[path] or {{}})[1] end,
     FilePathListDirs = function(path) if listing[path] == false then return nil, 5 end return (listing[path] or {{}, {}})[2] end,
@@ -52,8 +56,13 @@ expect(false, "create " .. ROOT .. ",secure Common", run(nil, false, ROOT .. "\\
 expect(true, "", run({"Common", "TaiJiDataSvc\\data"}, false))
 expect(true, "warning", run({"Common"}, nil))
 -- But what the run creates there is secured, and a refusal of that stops the setup.
-expect(true, "secure WinPy313", run({"Common"}, false, nil, {"Common", "WinPy313"}))
-expect(false, "secure WinPy313", run({"Common"}, false, ROOT .. "\\WinPy313", {"Common", "WinPy313", "Tools"}))
+expect(true, "create " .. ROOT .. "\\Common,secure WinPy313", run({"Common"}, false, nil, {"Common", "WinPy313"}))
+expect(false, "create " .. ROOT .. "\\Common,secure WinPy313", run({"Common"}, false, ROOT .. "\\WinPy313", {"Common", "WinPy313", "Tools"}))
+-- An existing one it fills keeps its permissions, but a link or another user's directory is refused,
+-- below a hardened root too.
+for _, isHardened in ipairs({false, true}) do
+    expect(false, "create " .. ROOT .. "\\WinPy313", run({"WinPy313"}, isHardened, ROOT .. "\\WinPy313", {"WinPy313"}))
+end
 -- A hardened one: what it alone may have protected is secured before it is opened.
 expect(true, "secure Common,secure TaiJiMPC5,secure TaijiHost5{keelhost.d;hostvm.d},secure TaiJiDataSvc\\data private,restore " .. ROOT,
        run({"TaiJiDataSvc\\data", "TaijiHost5", "TaiJiMPC5", "Common", "TaiJiPYSim", "KeelBase"}, true))
@@ -62,6 +71,7 @@ expect(true, "secure Common,warning", run({"Common", "Tools"}, true, ROOT .. "\\
 -- A drive has no permissions of ours.
 present, hardened, calls = {["E:"] = true}, true, {}
 assert(PrepareInstallRoot("E:") == true and #calls == 0)
+assert(PrepareInstallRoot("E:/", {"Common"}) == true and #calls == 1 and calls[1]:find("^secure "))
 
 -- A new data service; an installed one is left alone. The empty directory a failed setup left is not
 -- an installed one, so that the next run installs it.
@@ -83,6 +93,10 @@ for _, shell in ipairs({{}, {[SVC] = {{}, {"data"}}}}) do
 end
 present, refused, calls = {}, SVC .. "\\data", {}
 assert(PrepareDataServiceDirectory(ROOT) == false)
+
+present, refused, calls = {}, ROOT .. "\\TaiJiPYSim", {}
+assert(PrepareVendorDirectories(ROOT, {"TaiJiDataClient"}) == true)
+assert(select(2, PrepareVendorDirectories(ROOT, {"TaiJiPYSim"})) == refused and #calls == 2)
 
 calls = {}
 RestoreVendorDirectories(ROOT)

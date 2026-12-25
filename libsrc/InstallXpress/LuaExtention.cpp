@@ -872,7 +872,7 @@ static int l_FilePathCreateInheriting(lua_State* L)
 }
 
 // FilePathIsHardened(path): whether path has exactly the permissions FilePathSecure(path, true)
-// gives; nil plus a Win32 error when they cannot be read.
+// gives, or gave before it was interrupted; nil plus a Win32 error when they cannot be read.
 static int l_FilePathIsHardened(lua_State* L)
 {
     bool hardened = false;
@@ -2199,6 +2199,17 @@ function PrepareDataServiceDirectory(root)
     return false, problem, code
 end
 
+-- The vendor directories this run fills: created with inherited permissions; one that exists keeps
+-- its permissions, but a link or another user's directory is refused, since any user may create
+-- directories in the root. Returns true, or false, the refused path and the Win32 error.
+function PrepareVendorDirectories(root, names)
+    for _, name in ipairs(names) do
+        local ok, problem, code = installx.FilePathCreateInheriting(root .. "\\" .. name)
+        if not ok then return false, problem, code end
+    end
+    return true
+end
+
 -- Our own program directories below the install root, with the subdirectories Users cannot read,
 -- and the vendor data directory they cannot read either.
 local HOST_PRIVATE = {"keelhost.d", "hostvm.d"}
@@ -2216,9 +2227,11 @@ local OWN_DIRECTORIES = {
 -- when its permissions are still exactly theirs. Our own directories may have been protected by
 -- such a root alone: each that exists is secured itself first, and if one cannot be, the root stays
 -- hardened. Below any root, those named in create (the ones this run fills) that do not exist yet are
--- created secured; existing ones below a root that is not hardened stay as they are.
+-- created secured. Existing ones below a root that is not hardened keep their permissions, as before
+-- (the site's users may have files there), but one that is a link or another user's is refused.
 -- Returns true, or false, the refused path and the Win32 error.
 function PrepareInstallRoot(root, create)
+    root = root:gsub("/", "\\"):gsub("\\+$", "")
     local hardened, code = false, nil
     if not installx.FilePathExists(root) then
         installx.LogPrint("Makedir " .. root .. " ...")
@@ -2235,6 +2248,10 @@ function PrepareInstallRoot(root, create)
     for _, dir in ipairs(OWN_DIRECTORIES) do
         local path = root .. "\\" .. dir.name
         local exists = installx.FilePathExists(path)
+        if exists and wanted[dir.name:lower()] then
+            local ok, problem, err = installx.FilePathCreateInheriting(path)  -- only checks it
+            if not ok then return false, problem, err end
+        end
         if (exists and hardened) or (not exists and wanted[dir.name:lower()]) then
             local ok, problem, err = installx.FilePathSecure(path, not dir.closed, dir.private)
             if not ok and not exists then return false, problem, err end

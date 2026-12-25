@@ -1954,8 +1954,16 @@ function SecureInstallDirectories()
             return false, problem, code
         end
     end
-    if ComponentSelected("DataService.Svr") then
-        return PrepareDataServiceDirectory(_dirCompany)
+    for _, item in ipairs(_order) do
+        if item.vendor and ComponentSelected(item.key) then
+            local ok, problem, code
+            if item.key == "DataService.Svr" then
+                ok, problem, code = PrepareDataServiceDirectory(_dirCompany)
+            else
+                ok, problem, code = PrepareVendorDirectories(_dirCompany, item.dirs)
+            end
+            if not ok then return false, problem, code end
+        end
     end
     return true
 end
