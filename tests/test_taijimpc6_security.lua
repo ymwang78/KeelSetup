@@ -173,6 +173,7 @@ installx = {
     FilePathCreateInheriting = function(path)
         table.insert(commands, "create " .. path)
         if not createWorks then return false, path, 5 end
+        if unsafe[lower(path)] then return false, path, 1307 end
         files[lower(path)] = true
         return true
     end,
@@ -371,6 +372,18 @@ local withData = false
 for _, id in ipairs(unzipped or {}) do withData = withData or id == 170 end
 check(withData and count_of("secure " .. ROOT .. "\\TaiJiDataSvc\\data private") == 1, "data service installed on retry")
 dataShell = false
+
+-- A third-party directory this run fills that is a link or another user's stops it before anything
+-- is stopped or extracted; one it does not fill does not matter.
+for name, component in pairs({TaiJiDataSvc = "DataService.Svr", TaiJiDataClient = "DataService.Client", TaiJiPYSim = "TaijiSim.PYSim"}) do
+    scenario({args = {s = true, components = component}, unsafe = {ROOT .. "\\" .. name}})
+    StartSetup()
+    check(failed ~= nil and failed:find(name, 1, true) and failed:find("1307", 1, true) and unzipped == nil
+          and indexOf("kill ") == nil and indexOf("exec ") == nil, name .. " refused: " .. tostring(failed))
+    scenario({args = {components = "Tool.RUS"}, unsafe = {ROOT .. "\\" .. name}})
+    StartSetup()
+    check(unzipped ~= nil, name .. " not filled")
+end
 
 -- A drive as the install root is never secured itself.
 scenario({root = "E:", args = {path = "E:\\", components = "Tool.RUS"}})

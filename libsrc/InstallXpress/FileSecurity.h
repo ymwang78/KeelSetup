@@ -488,6 +488,39 @@ inline SecureDirectoryResult secureDirectory(const std::wstring& path, bool user
     return result;
 }
 
+namespace file_security {
+
+// ERROR_SUCCESS when path itself is a directory, not a link, that a trusted owner has. Everything is
+// read from one handle, so nobody can put a link there between two checks; a trusted owner's
+// directory is not theirs to replace afterwards.
+inline DWORD checkTrustedDirectory(const std::wstring& path)
+{
+    HANDLE dir = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (dir == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    BY_HANDLE_FILE_INFORMATION info{};
+    DWORD status = GetFileInformationByHandle(dir, &info) ? ERROR_SUCCESS : GetLastError();
+    if (status == ERROR_SUCCESS && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        status = ERROR_REPARSE_POINT_ENCOUNTERED;
+    else if (status == ERROR_SUCCESS && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        status = ERROR_DIRECTORY;
+    if (status == ERROR_SUCCESS) {
+        PSID owner = nullptr;
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        status = GetSecurityInfo(dir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr, nullptr, nullptr, &descriptor);
+        if (status == ERROR_SUCCESS) {
+            if (owner == nullptr || !isTrustedOwner(owner))
+                status = ERROR_INVALID_OWNER;
+            LocalFree(descriptor);
+        }
+    }
+    CloseHandle(dir);
+    return status;
+}
+
+}  // namespace file_security
+
 // Creates path, and missing parents, with the permissions Windows gives a new directory (inherited).
 // Refuses the same existing directories on the way as secureDirectory(), before creating anything.
 inline SecureDirectoryResult createInheritingDirectory(const std::wstring& path)
@@ -498,24 +531,16 @@ inline SecureDirectoryResult createInheritingDirectory(const std::wstring& path)
     if (!splitDrivePath(path, target, prefixes))
         return fail(path, ERROR_BAD_PATHNAME);
     for (const auto& prefix : prefixes) {
-        DWORD flags = GetFileAttributesW(prefix.c_str());
-        if (flags == INVALID_FILE_ATTRIBUTES) {
+        DWORD status = checkTrustedDirectory(prefix);
+        if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) {
             if (CreateDirectoryW(prefix.c_str(), nullptr))
                 continue;
-            if (GetLastError() != ERROR_ALREADY_EXISTS)
-                return fail(prefix, GetLastError());
-            flags = GetFileAttributesW(prefix.c_str());  // someone else was faster
-            if (flags == INVALID_FILE_ATTRIBUTES)
-                return fail(prefix, GetLastError());
+            status = GetLastError();
+            if (status == ERROR_ALREADY_EXISTS)
+                status = checkTrustedDirectory(prefix);  // someone else was faster
         }
-        if (flags & FILE_ATTRIBUTE_REPARSE_POINT)
-            return fail(prefix, ERROR_REPARSE_POINT_ENCOUNTERED);
-        if (!(flags & FILE_ATTRIBUTE_DIRECTORY))
-            return fail(prefix, ERROR_DIRECTORY);
-        bool trusted = false;
-        DWORD status = ownerIsTrusted(prefix, trusted);
-        if (status != ERROR_SUCCESS || !trusted)
-            return fail(prefix, status != ERROR_SUCCESS ? status : ERROR_INVALID_OWNER);
+        if (status != ERROR_SUCCESS)
+            return fail(prefix, status);
     }
     SecureDirectoryResult result;
     result.ok = true;

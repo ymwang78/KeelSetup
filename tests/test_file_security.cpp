@@ -541,8 +541,12 @@ TEST_F(SecureDirectoryFixture, InheritingDirectoryIsCreatedOnlyBelowTrustedOnes)
     ASSERT_TRUE(makeJunction(base + L"\\link", base + L"\\new"));
     EXPECT_EQ(createInheritingDirectory(base + L"\\link\\x").error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
     EXPECT_EQ(GetFileAttributesW((base + L"\\new\\x").c_str()), INVALID_FILE_ATTRIBUTES);
+    EXPECT_EQ(createInheritingDirectory(base + L"\\link").error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    writeFile(base + L"\\file");
+    EXPECT_EQ(createInheritingDirectory(base + L"\\file").error, (DWORD)ERROR_DIRECTORY);
     setSecurity(base + L"\\new", L"O:BU", OWNER_SECURITY_INFORMATION);
     EXPECT_EQ(createInheritingDirectory(base + L"\\new\\x").error, (DWORD)ERROR_INVALID_OWNER);
+    EXPECT_EQ(createInheritingDirectory(base + L"\\new").error, (DWORD)ERROR_INVALID_OWNER);
     EXPECT_EQ(createInheritingDirectory(L"relative").error, (DWORD)ERROR_BAD_PATHNAME);
 }
 
