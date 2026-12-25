@@ -180,30 +180,63 @@ inline bool isAclStrictlySecured(PACL dacl, bool usersCanRead)
     return hasSystem && hasAdmins && (!usersCanRead || hasUsers);
 }
 
+// An open directory. While one opened with WRITE_DAC is open nobody can rename or delete it or a
+// directory above it.
+struct PinnedDirectory {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    PinnedDirectory() = default;
+    PinnedDirectory(const PinnedDirectory&) = delete;
+    PinnedDirectory& operator=(const PinnedDirectory&) = delete;
+    ~PinnedDirectory() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+};
+
+// Owner and DACL as the file system stores them. For an object without SE_DACL_AUTO_INHERITED, which
+// everything below C:\ of Windows Server 2025 is, GetSecurityInfo guesses what it inherits, and calls
+// it protected when its parent passes on an entry it lacks.
+struct StoredSecurity {
+    std::vector<BYTE> descriptor;
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    PSID owner = nullptr;
+    PACL dacl = nullptr;  // nullptr: none, everybody may do everything
+};
+
+inline DWORD readStoredSecurity(HANDLE object, StoredSecurity& stored)
+{
+    DWORD size = 0, revision = 0;
+    BOOL present = FALSE, defaulted = FALSE;
+    while (!GetKernelObjectSecurity(object, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                    stored.descriptor.data(), (DWORD)stored.descriptor.size(), &size)) {
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size <= stored.descriptor.size())
+            return GetLastError();
+        stored.descriptor.resize(size);
+    }
+    if (!GetSecurityDescriptorControl(stored.descriptor.data(), &stored.control, &revision)
+        || !GetSecurityDescriptorOwner(stored.descriptor.data(), &stored.owner, &defaulted)
+        || !GetSecurityDescriptorDacl(stored.descriptor.data(), &present, &stored.dacl, &defaulted))
+        return GetLastError();
+    if (!present)
+        stored.dacl = nullptr;
+    return ERROR_SUCCESS;
+}
+
 // O(1) check that a single existing directory (not a reparse point) is already owned by
 // Administrators with a protected DACL matching securityDescriptorSddl(usersCanRead).
 inline bool isPathAlreadySecured(const std::wstring& path, bool usersCanRead)
 {
-    DWORD flags = GetFileAttributesW(path.c_str());
-    if (flags == INVALID_FILE_ATTRIBUTES || !(flags & FILE_ATTRIBUTE_DIRECTORY) || (flags & FILE_ATTRIBUTE_REPARSE_POINT))
+    PinnedDirectory dir;
+    dir.handle = CreateFileW(path.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (dir.handle == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(dir.handle, &info)
+        || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
         return false;
-    PSID owner = nullptr;
-    PACL dacl = nullptr;
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    DWORD status = GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT,
-                                         OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                                         &owner, nullptr, &dacl, nullptr, &descriptor);
-    if (status != ERROR_SUCCESS || descriptor == nullptr)
-        return false;
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD revision = 0;
-    bool ok = GetSecurityDescriptorControl(descriptor, &control, &revision) != FALSE
-        && (control & SE_DACL_PROTECTED) != 0
-        && owner != nullptr
-        && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) != FALSE
-        && isAclStrictlySecured(dacl, usersCanRead);
-    LocalFree(descriptor);
-    return ok;
+    StoredSecurity stored;
+    return readStoredSecurity(dir.handle, stored) == ERROR_SUCCESS
+        && (stored.control & SE_DACL_PROTECTED) != 0
+        && stored.owner != nullptr
+        && IsWellKnownSid(stored.owner, WinBuiltinAdministratorsSid) != FALSE
+        && isAclStrictlySecured(stored.dacl, usersCanRead);
 }
 
 // O(1) check for an existing component directory and any existing private subdirectories.
@@ -555,16 +588,6 @@ struct RestoreInheritanceResult {
 
 namespace file_security {
 
-// An open directory. While one opened with WRITE_DAC is open nobody can rename or delete it or a
-// directory above it.
-struct PinnedDirectory {
-    HANDLE handle = INVALID_HANDLE_VALUE;
-    PinnedDirectory() = default;
-    PinnedDirectory(const PinnedDirectory&) = delete;
-    PinnedDirectory& operator=(const PinnedDirectory&) = delete;
-    ~PinnedDirectory() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
-};
-
 // ERROR_SUCCESS when handle is what path names without any link on the way.
 inline DWORD checkFinalPath(HANDLE handle, const std::wstring& path)
 {
@@ -615,18 +638,12 @@ inline DWORD pinDirectory(const std::wstring& path, DWORD access, PinnedDirector
 inline DWORD hasDacl(HANDLE dir, const std::vector<std::wstring>& sddls, bool& matches)
 {
     matches = false;
-    PSID owner = nullptr;
-    PACL dacl = nullptr;
-    PSECURITY_DESCRIPTOR current = nullptr;
-    DWORD status = GetSecurityInfo(dir, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                                   &owner, nullptr, &dacl, nullptr, &current);
+    StoredSecurity stored;
+    DWORD status = readStoredSecurity(dir, stored);
     if (status != ERROR_SUCCESS)
         return status;
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD revision = 0;
-    if (!GetSecurityDescriptorControl(current, &control, &revision))
-        status = GetLastError();
-    else if (dacl != nullptr && (control & SE_DACL_PROTECTED) && owner != nullptr && isTrustedOwner(owner)) {
+    const PACL dacl = stored.dacl;
+    if (dacl != nullptr && (stored.control & SE_DACL_PROTECTED) && stored.owner != nullptr && isTrustedOwner(stored.owner)) {
         for (const auto& sddl : sddls) {
             PSECURITY_DESCRIPTOR descriptor = nullptr;
             if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) {
@@ -649,7 +666,6 @@ inline DWORD hasDacl(HANDLE dir, const std::vector<std::wstring>& sddls, bool& m
             }
         }
     }
-    LocalFree(current);
     return status;
 }
 
@@ -749,21 +765,6 @@ namespace file_security {
 // Users: Modify, "(M)" of icacls. On a directory for everything below it as well.
 constexpr ACCESS_MASK kUsersModify = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
 
-// The DACL as the file system stores it. GetSecurityInfo guesses for an object without
-// SE_DACL_AUTO_INHERITED, which everything below C:\ of Windows Server 2025 is, what it inherits, and
-// calls it protected when its parent has meanwhile got an entry it lacks.
-inline DWORD readDacl(HANDLE object, std::vector<BYTE>& descriptor, SECURITY_DESCRIPTOR_CONTROL& control)
-{
-    DWORD size = 0, revision = 0;
-    descriptor.clear();
-    while (!GetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, descriptor.data(), (DWORD)descriptor.size(), &size)) {
-        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER || size <= descriptor.size())
-            return GetLastError();
-        descriptor.resize(size);
-    }
-    return GetSecurityDescriptorControl(descriptor.data(), &control, &revision) ? ERROR_SUCCESS : GetLastError();
-}
-
 // This object alone: SetSecurityInfo would walk what is below a directory, where users may have put
 // links. The entry is added beside a weaker one for Users, not merged into it, so that what is
 // inherited can still be recognized. skipProtected: leave one that inherits nothing as it is, and say
@@ -771,19 +772,16 @@ inline DWORD readDacl(HANDLE object, std::vector<BYTE>& descriptor, SECURITY_DES
 inline DWORD grantUsersModify(HANDLE object, bool directory, bool skipProtected = false)
 {
     const BYTE inherit = directory ? OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE : 0;
-    std::vector<BYTE> current;
-    SECURITY_DESCRIPTOR_CONTROL control = 0;
-    DWORD status = readDacl(object, current, control);
+    StoredSecurity stored;
+    DWORD status = readStoredSecurity(object, stored);
     if (status != ERROR_SUCCESS)
         return status;
+    const SECURITY_DESCRIPTOR_CONTROL control = stored.control;
     if (skipProtected && (control & SE_DACL_PROTECTED))
         return ERROR_ACCESS_DENIED;
-    BOOL present = FALSE, defaulted = FALSE;
-    PACL dacl = nullptr;
-    if (!GetSecurityDescriptorDacl(current.data(), &present, &dacl, &defaulted))
-        return GetLastError();
-    if (!present || dacl == nullptr)
-        return ERROR_SUCCESS;  // no DACL: everybody may do everything
+    const PACL dacl = stored.dacl;
+    if (dacl == nullptr)
+        return ERROR_SUCCESS;  // everybody may do everything
     DWORD position = 0;  // behind the leading entries that deny, before everything else
     bool leading = true;
     for (DWORD i = 0; i < dacl->AceCount; ++i) {
@@ -794,7 +792,10 @@ inline DWORD grantUsersModify(HANDLE object, bool directory, bool skipProtected 
             && (ace->Header.AceFlags & ~INHERITED_ACE) == inherit && (ace->Mask & kUsersModify) == kUsersModify
             && IsWellKnownSid(&ace->SidStart, WinBuiltinUsersSid))
             return ERROR_SUCCESS;
-        leading = leading && ace->Header.AceType == ACCESS_DENIED_ACE_TYPE && !(ace->Header.AceFlags & INHERITED_ACE);
+        const BYTE type = ace->Header.AceType;
+        leading = leading && !(ace->Header.AceFlags & INHERITED_ACE)
+            && (type == ACCESS_DENIED_ACE_TYPE || type == ACCESS_DENIED_OBJECT_ACE_TYPE
+                || type == ACCESS_DENIED_CALLBACK_ACE_TYPE || type == ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE);
         if (leading)
             position = i + 1;
     }
@@ -802,12 +803,15 @@ inline DWORD grantUsersModify(HANDLE object, bool directory, bool skipProtected 
     DWORD size = sizeof(users);
     if (!CreateWellKnownSid(WinBuiltinUsersSid, nullptr, users, &size))
         return GetLastError();
-    const size_t total = dacl->AclSize + sizeof(ACCESS_ALLOWED_ACE) + size;
+    ACL_SIZE_INFORMATION used{};
+    if (!GetAclInformation(dacl, &used, sizeof(used), AclSizeInformation))
+        return GetLastError();
+    const size_t total = used.AclBytesInUse + FIELD_OFFSET(ACCESS_ALLOWED_ACE, SidStart) + size;
     if (total > MAXWORD)
         return ERROR_INVALID_ACL;
-    std::vector<DWORD> buffer(total / sizeof(DWORD) + 1);  // aligned; an ACL is at most 64 KiB
+    std::vector<DWORD> buffer((total + sizeof(DWORD) - 1) / sizeof(DWORD));  // aligned
     PACL extended = reinterpret_cast<PACL>(buffer.data());
-    if (!InitializeAcl(extended, (DWORD)(total & ~(sizeof(DWORD) - 1)), dacl->AclRevision))
+    if (!InitializeAcl(extended, (DWORD)(buffer.size() * sizeof(DWORD)), dacl->AclRevision))
         return GetLastError();
     for (DWORD i = 0; i <= dacl->AceCount; ++i) {
         ACE_HEADER* ace = nullptr;

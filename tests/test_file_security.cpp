@@ -647,7 +647,7 @@ TEST_F(SecureDirectoryFixture, HardenedProjectsBecomeModifiable) {
 
 // C:\ of Windows Server 2025 comes without SE_DACL_AUTO_INHERITED, and so does everything made below
 // it. GetSecurityInfo then guesses what is inherited, and calls a directory protected when its parent
-// passes on something it lacks: projects made before the grant were left out.
+// passes on something it lacks, as a grant on the parent alone does for the projects in it.
 TEST_F(SecureDirectoryFixture, ProjectsBelowRootWithoutAutoInherit) {
     PSECURITY_DESCRIPTOR drive = nullptr;
     ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -655,8 +655,11 @@ TEST_F(SecureDirectoryFixture, ProjectsBelowRootWithoutAutoInherit) {
         SDDL_REVISION_1, &drive, nullptr));
     ASSERT_TRUE(SetFileSecurityW(base.c_str(), DACL_SECURITY_INFORMATION, drive));  // as it is: nothing added
     LocalFree(drive);
-    const auto dir = base + L"\\TaiJiMPC_Projects", file = dir + L"\\p1\\py\\main.py";
+    const auto dir = base + L"\\TaiJiMPC_Projects", file = dir + L"\\p1\\py\\main.py", site = dir + L"\\site";
     writeFile(file);
+    writeFile(site + L"\\keep.txt");
+    ASSERT_TRUE(secureDirectory(site, true).ok);  // really protected: the site's own decision
+    const auto siteBefore = daclSddl(site), keepBefore = daclSddl(site + L"\\keep.txt");
     auto control = [](const std::wstring& path) {
         BYTE buffer[4096];
         DWORD size = 0, revision = 0;
@@ -680,6 +683,48 @@ TEST_F(SecureDirectoryFixture, ProjectsBelowRootWithoutAutoInherit) {
         if (run) EXPECT_EQ(now, once);
         once = now;
     }
+    EXPECT_EQ(daclSddl(site), siteBefore);
+    EXPECT_EQ(daclSddl(site + L"\\keep.txt"), keepBefore);
+}
+
+// The entries of our hardening without the protection, below a parent that passes on more: Windows
+// guesses "protected" again, but nothing was hardened.
+TEST_F(SecureDirectoryFixture, GuessedProtectionIsNotHardening) {
+    auto store = [](const std::wstring& path, const wchar_t* sddl) {
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        const bool ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, nullptr)
+            && SetFileSecurityW(path.c_str(), DACL_SECURITY_INFORMATION, descriptor);
+        LocalFree(descriptor);
+        return ok;
+    };
+    const auto dir = base + L"\\Common";
+    ASSERT_TRUE(CreateDirectoryW(dir.c_str(), nullptr));
+    setSecurity(dir, L"O:BA", OWNER_SECURITY_INFORMATION);
+    ASSERT_TRUE(store(base, L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)(A;CI;DC;;;BU)"));
+    ASSERT_TRUE(store(dir, L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"));
+    ASSERT_TRUE(summarize(dir).isProtected);  // the guess
+    EXPECT_FALSE(file_security::isPathAlreadySecured(dir, true));
+    bool hardened = true;
+    EXPECT_EQ(isHardenedDirectory(dir, hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_FALSE(hardened);
+    EXPECT_EQ(restoreInheritance(dir).restored, 0);
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    EXPECT_TRUE(file_security::isPathAlreadySecured(dir, true));
+    EXPECT_EQ(isHardenedDirectory(dir, hardened), (DWORD)ERROR_SUCCESS);
+    EXPECT_TRUE(hardened);
+}
+
+// What denies stays in front, conditional entries too.
+TEST_F(SecureDirectoryFixture, GrantStandsBehindDenials) {
+    const auto dir = base + L"\\TaiJiMPC_Projects";
+    ASSERT_TRUE(CreateDirectoryW(dir.c_str(), nullptr));
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    const std::wstring deny = L"(D;OICI;DC;;;BU)(XD;OICI;SD;;;BU;(Member_of {SID(BG)}))", rest = L"(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW((L"D:P" + deny + rest).c_str(), SDDL_REVISION_1, &descriptor, nullptr));
+    ASSERT_TRUE(SetFileSecurityW(dir.c_str(), DACL_SECURITY_INFORMATION, descriptor));
+    LocalFree(descriptor);
+    ASSERT_TRUE(allowUsersModify(dir, true).ok);
+    EXPECT_EQ(daclSddl(dir), L"D:P" + deny + L"(A;OICI;0x1301bf;;;BU)" + rest);
 }
 
 TEST_F(SecureDirectoryFixture, RestrictedUserAfterRestore) {
