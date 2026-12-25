@@ -555,6 +555,32 @@ TEST_F(SecureDirectoryFixture, MissingWritableItemsAreCreated) {
     }
 }
 
+TEST_F(SecureDirectoryFixture, AllowingUsersRefusesOtherPaths) {
+    const auto dir = base + L"\\TaiJiMPC5";
+    writeFile(dir + L"\\TaiJiMPC.ini");
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    const auto before = daclSddl(dir);
+    EXPECT_EQ(allowUsersModify(dir, false).error, (DWORD)ERROR_DIRECTORY);
+    EXPECT_EQ(allowUsersModify(dir + L"\\TaiJiMPC.ini", true).error, (DWORD)ERROR_DIRECTORY);
+    for (const auto& path : {std::wstring(L"C:\\x"), dir + L"\\.", dir + L"\\..\\TaiJiMPC5", dir + L"\\a:b"})
+        EXPECT_EQ(allowUsersModify(path, true).error, (DWORD)ERROR_BAD_PATHNAME);
+    EXPECT_EQ(daclSddl(dir), before);
+    setSecurity(dir, L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_EQ(allowUsersModify(dir + L"\\TaiJiMPC.ini", false).error, (DWORD)ERROR_INVALID_OWNER);
+}
+
+// The directory goes on inheriting, and the new entry stands before the inherited ones.
+TEST_F(SecureDirectoryFixture, AllowedDirectoryKeepsInheriting) {
+    const auto dir = base + L"\\TaiJiMPC5", log = dir + L"\\log";
+    ASSERT_TRUE(secureDirectory(dir, true).ok);
+    ASSERT_TRUE(CreateDirectoryW(log.c_str(), nullptr));
+    setSecurity(log, L"D:", DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION);
+    const auto inherited = daclSddl(log);
+    ASSERT_EQ(inherited.find(L"D:AI("), 0u);
+    ASSERT_TRUE(allowUsersModify(log, true).ok);
+    EXPECT_EQ(daclSddl(log), L"D:AI(A;OICI;0x1301bf;;;BU)" + inherited.substr(4));
+}
+
 // Users can put links into a directory they may modify; no permissions reach what those point at.
 TEST_F(SecureDirectoryFixture, AllowingUsersNeverFollowsLinks) {
     const auto secret = base + L"\\secret", log = base + L"\\inside";

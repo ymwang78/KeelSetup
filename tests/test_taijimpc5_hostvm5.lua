@@ -101,6 +101,7 @@ local function makeState(opts)
         unzipCalls = {},
         shortcuts = {},
         progress = {},
+        logs = {},
         regDeletedKeys = {},
         regDeletedValues = {},
         setupFailed = nil,
@@ -211,7 +212,7 @@ local function makeState(opts)
         state.errorHint = msg
     end
     env.installx = {
-        LogPrint = function() end,
+        LogPrint = function(line) state.logs[#state.logs + 1] = line end,
         SysACP = function() return 936 end,
         SysGetArg = function(name) return state.args[name] end,
         SetupFailed = function(reason) state.setupFailed = reason return true end,
@@ -354,6 +355,12 @@ for _, denied in ipairs({false, true}) do
     local dir = "C:\\TaijiControl\\TaiJiMPC5\\"
     assert(#state.allowed == 2 and state.allowed[1] == dir .. "TaiJiMPC.ini file" and state.allowed[2] == dir .. "log dir",
            table.concat(state.allowed, "; "))
+    local warnings = 0
+    for _, line in ipairs(state.logs) do
+        if line:find("WARNING: TaiJiMPC5 users cannot write", 1, true) then warnings = warnings + 1 end
+    end
+    assert(warnings == (denied and 2 or 0), "warnings " .. warnings)
+    assert(#state.progress > 0 and state.progress[#state.progress].pct == 94, "setup went on")
     count = count + 1
 end
 

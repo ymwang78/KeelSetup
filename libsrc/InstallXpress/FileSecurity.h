@@ -565,6 +565,21 @@ struct PinnedDirectory {
     ~PinnedDirectory() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
 };
 
+// ERROR_SUCCESS when handle is what path names without any link on the way.
+inline DWORD checkFinalPath(HANDLE handle, const std::wstring& path)
+{
+    std::vector<wchar_t> actual(32768), expected(32768);
+    DWORD length = GetFinalPathNameByHandleW(handle, actual.data(), (DWORD)actual.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length == 0 || length >= actual.size())
+        return length == 0 ? GetLastError() : ERROR_FILENAME_EXCED_RANGE;
+    length = GetLongPathNameW(path.c_str(), expected.data(), (DWORD)expected.size());
+    if (length == 0 || length >= expected.size())
+        return length == 0 ? GetLastError() : ERROR_FILENAME_EXCED_RANGE;
+    if (_wcsicmp(actual.data(), (std::wstring(L"\\\\?\\") + expected.data()).c_str()) != 0)
+        return ERROR_REPARSE_POINT_ENCOUNTERED;
+    return ERROR_SUCCESS;
+}
+
 // Opens path itself, never what a link there or on the way points at. Leaves pin closed when there
 // is no such directory, or a file or link instead. ERROR_REPARSE_POINT_ENCOUNTERED: a link above it,
 // or a SUBST drive, whose directories Windows reports under their real path. Only a handle that may
@@ -587,15 +602,9 @@ inline DWORD pinDirectory(const std::wstring& path, DWORD access, PinnedDirector
         return GetLastError();
     if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
         return ERROR_SUCCESS;
-    std::vector<wchar_t> actual(32768), expected(32768);
-    DWORD length = GetFinalPathNameByHandleW(handle, actual.data(), (DWORD)actual.size(), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (length == 0 || length >= actual.size())
-        return length == 0 ? GetLastError() : ERROR_FILENAME_EXCED_RANGE;
-    length = GetLongPathNameW(path.c_str(), expected.data(), (DWORD)expected.size());
-    if (length == 0 || length >= expected.size())
-        return length == 0 ? GetLastError() : ERROR_FILENAME_EXCED_RANGE;
-    if (_wcsicmp(actual.data(), (std::wstring(L"\\\\?\\") + expected.data()).c_str()) != 0)
-        return ERROR_REPARSE_POINT_ENCOUNTERED;
+    DWORD status = checkFinalPath(handle, path);
+    if (status != ERROR_SUCCESS)
+        return status;
     pin.handle = handle;
     opened.handle = INVALID_HANDLE_VALUE;
     return ERROR_SUCCESS;
@@ -784,21 +793,26 @@ inline DWORD grantUsersModify(HANDLE object, bool directory)
     DWORD revision = 0;
     SECURITY_DESCRIPTOR descriptor;
     const SECURITY_DESCRIPTOR_CONTROL kept = SE_DACL_PROTECTED | SE_DACL_AUTO_INHERITED;
-    if (!GetSecurityDescriptorControl(current, &control, &revision)
-        || !InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION)
+    if (!GetSecurityDescriptorControl(current, &control, &revision))
+        return GetLastError();
+    // Without the request the file system drops SE_DACL_AUTO_INHERITED.
+    const SECURITY_DESCRIPTOR_CONTROL wanted = (control & kept)
+        | (control & SE_DACL_AUTO_INHERITED ? SE_DACL_AUTO_INHERIT_REQ : 0);
+    if (!InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION)
         || !SetSecurityDescriptorDacl(&descriptor, TRUE, merged, FALSE)
-        || !SetSecurityDescriptorControl(&descriptor, kept | SE_DACL_AUTO_INHERIT_REQ, (control & kept) | SE_DACL_AUTO_INHERIT_REQ)
+        || !SetSecurityDescriptorControl(&descriptor, kept | SE_DACL_AUTO_INHERIT_REQ, wanted)
         || !SetKernelObjectSecurity(object, DACL_SECURITY_INFORMATION, &descriptor))
         return GetLastError();
     return ERROR_SUCCESS;
 }
 
 // Opens the file or directory itself to change its DACL. Refuses a link, and a file with a second
-// name (hard link) elsewhere, which would get the permissions too.
+// name (hard link) elsewhere, which would get the permissions too. Reading is requested and deleting
+// not shared, so that neither its name nor another link to it goes away between check and change.
 inline DWORD openForGrant(const std::wstring& path, bool directory, bool create, PinnedDirectory& object)
 {
-    object.handle = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | (directory ? FILE_LIST_DIRECTORY : 0),
-                                FILE_SHARE_READ | FILE_SHARE_WRITE | (directory ? 0 : FILE_SHARE_DELETE), nullptr,
+    object.handle = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES | FILE_READ_DATA,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                 create ? OPEN_ALWAYS : OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (object.handle == INVALID_HANDLE_VALUE)
         return GetLastError();
@@ -809,7 +823,9 @@ inline DWORD openForGrant(const std::wstring& path, bool directory, bool create,
         return ERROR_REPARSE_POINT_ENCOUNTERED;
     if (((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory)
         return ERROR_DIRECTORY;
-    return directory || info.nNumberOfLinks == 1 ? ERROR_SUCCESS : ERROR_TOO_MANY_LINKS;
+    if (!directory && info.nNumberOfLinks != 1)
+        return ERROR_TOO_MANY_LINKS;
+    return checkFinalPath(object.handle, path);
 }
 
 }  // namespace file_security
@@ -823,7 +839,7 @@ inline SecureDirectoryResult allowUsersModify(const std::wstring& path, bool dir
     using namespace file_security;
     std::wstring target;
     std::vector<std::wstring> prefixes;
-    if (!splitDrivePath(path, target, prefixes) || prefixes.size() < 2)
+    if (!splitDrivePath(path, target, prefixes) || prefixes.size() < 2 || !isRelativeSubpath(target.substr(3)))
         return fail(path, ERROR_BAD_PATHNAME);
     for (size_t i = 0; i + 1 < prefixes.size(); ++i) {
         DWORD status = checkTrustedDirectory(prefixes[i]);
