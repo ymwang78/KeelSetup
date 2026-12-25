@@ -414,8 +414,11 @@ local function StartHostSetup()
     local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
     local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
     -- Before the first FilePathSecure, which would create a missing root hardened.
-    local rootOk, problem, code = PrepareInstallRoot(_dirCompany,
-        {"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim"})
+    local own = {"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim", "TaiJiMPC5_Projects"}
+    -- TaijiHost6 loads its projects from here as SYSTEM, and TaijiMPC6's setup refuses the directory
+    -- when a user created it, as our client run by one would. One that exists may hold users' projects.
+    if not installx.FilePathExists(_dirCompany .. "\\TaiJiMPC_Projects") then table.insert(own, "TaiJiMPC_Projects") end
+    local rootOk, problem, code = PrepareInstallRoot(_dirCompany, own)
     if not rootOk then
         ErrorHint(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
         return false

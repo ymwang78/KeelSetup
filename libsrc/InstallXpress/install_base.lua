@@ -164,14 +164,15 @@ function PrepareVendorDirectories(root, names)
 end
 
 -- Our own program directories below the install root, with the subdirectories Users cannot read,
--- and the vendor data directory they cannot read either.
+-- and the vendor data directory they cannot read either. TaiJiMPC5_Projects and TaiJiMPC_Projects:
+-- the projects TaijiHost5 and TaijiHost6 load, Python code among them, as SYSTEM.
 local HOST_PRIVATE = {"keelhost.d", "hostvm.d"}
 local OWN_DIRECTORIES = {
     {name = "Common"}, {name = "Uninstall"}, {name = "WinPy313"}, {name = "Tools"},
     {name = "TaiJiMPC5"}, {name = "TaiJiMPC6"}, {name = "TaiJiOPCSim"},
     {name = "TaijiHost5", private = HOST_PRIVATE}, {name = "TaijiHost6", private = HOST_PRIVATE},
     {name = "HostVM", private = HOST_PRIVATE}, {name = "HostVM5", private = HOST_PRIVATE},
-    {name = "KeelHost", private = HOST_PRIVATE},
+    {name = "KeelHost", private = HOST_PRIVATE}, {name = "TaiJiMPC5_Projects"}, {name = "TaiJiMPC_Projects"},
     {name = "TaiJiDataSvc\\data", closed = true},
 }
 
