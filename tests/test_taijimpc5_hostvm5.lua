@@ -364,6 +364,63 @@ for _, denied in ipairs({false, true}) do
     count = count + 1
 end
 
+-- An existing TaiJiMPC.ini is not overwritten; a first install gets the packaged one.
+for _, existing in ipairs({false, true}) do
+    local files = {"C:\\TaijiControl"}
+    if existing then table.insert(files, "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.ini") end
+    local env, state = loadScript(INSTALL_SCRIPT, {files = files})
+    env.OnInitialize()
+    env.StartSetup()
+    assert(#state.unzipCalls == 1)
+    assert(listContains(state.unzipCalls[1].skip, "TaiJiMPC5\\TaiJiMPC.ini") == existing, "existing " .. tostring(existing))
+    assert(not listContains(state.unzipCalls[1].skip, "TaiJiMPC5"), "the client itself is always updated")
+    count = count + 1
+end
+
+-- PostSetup moves the port of an ini from before TaijiHost5, keeps every other byte, and opens the
+-- file to the users after that (writing replaces it).
+do
+    local function ini(hostvm) return "\239\187\191[Multi-Language]\r\nLanguage = \214\208\r\nPort=36001\r\n\r\n" .. hostvm end
+    local function post(text, fail)
+        local path = "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.ini"
+        local env, state = loadScript(INSTALL_SCRIPT, {files = {"C:\\TaijiControl", path}, fileText = {[path] = text}})
+        local written, allowedBefore
+        env.installx.FileWriteText = function(target, body)
+            assert(target == path)
+            if fail then return false, 5 end
+            written, allowedBefore = body, #(state.allowed or {})
+            return true, 0
+        end
+        env.OnInitialize()
+        pcall(env.PostSetup)
+        assert(#state.allowed == 2, "users can still write it")
+        assert(written == nil or allowedBefore == 0, "opened before it was replaced")
+        return written, table.concat(state.logs, "\n")
+    end
+    local tail = "\r\nMPCVM=main\r\n[Recent Project]\r\nRecentFile0=D:\\\185\164\179\204\\a.ojp\r\nPort=36001\r\n"
+    for before, after in pairs({
+        ["[HostVM]\r\nHost=127.0.0.1\r\nPort=36001"] = "[HostVM]\r\nHost=127.0.0.1\r\nPort=22551",
+        ["[hostvm]\r\nport =  36001 "] = "[hostvm]\r\nport =  22551 ",
+        ["[HostVM]\nPort=36001\nHost = LocalHost"] = "[HostVM]\nPort=22551\nHost = LocalHost",
+    }) do
+        local written = post(ini(before .. tail))
+        assert(written == ini(after .. tail), tostring(written))
+        count = count + 1
+    end
+    for _, kept in ipairs({
+        "[HostVM]\r\nHost=127.0.0.1\r\nPort=22551", "[HostVM]\r\nHost=127.0.0.1\r\nPort=36002",
+        "[HostVM]\r\nHost=127.0.0.1\r\nPort=360011", "[HostVM]\r\nHost=10.0.0.5\r\nPort=36001",
+        "[HostVM]\r\n#Port=36001", "[HostVM]\r\nPort=22501\r\nPort=36001",
+        "[HostVM]\r\nPort=22551\r\n[HostVM]\r\nPort=36001", "[HostVM]\r\nPort=", "",
+    }) do
+        assert(post(ini(kept .. tail)) == nil, kept)
+        count = count + 1
+    end
+    local written, log = post(ini("[HostVM]\r\nPort=36001" .. tail), true)
+    assert(written == nil and log:find("WARNING: cannot update [HostVM] Port", 1, true), log)
+    count = count + 1
+end
+
 -- The third-party directories are never secured (but for a new TaiJiDataSvc\data); earlier
 -- installers' hardening of them is undone.
 do

@@ -509,6 +509,12 @@ local function StartHostSetup()
     if not skipDataClient and installx.FilePathExists(_dirDataClient .. "\\config.ini") then
         table.insert(skipPrefixes, "TaiJiDataClient\\config.ini")
     end
+    -- The client's settings, changed by hand or by the client itself; the packaged file is for a
+    -- first install. FinishHostSetup makes the one change an old file needs.
+    if installx.FilePathExists(_dirExeHomeDir .. "\\TaiJiMPC.ini") then
+        table.insert(skipPrefixes, "TaiJiMPC5\\TaiJiMPC.ini")
+        installx.LogPrint("Keep the existing TaiJiMPC5\\TaiJiMPC.ini")
+    end
 	if skipDataClient then
 		table.insert(skipPrefixes, "TaiJiDataClient")
 		installx.LogPrint("Skip TaiJiDataClient entries, TaiJiDataCollector service is running: " .. _dirDataClient)
@@ -1160,7 +1166,44 @@ local function AllowClientWrites()
     end
 end
 
+-- Installers before TaijiHost5 shipped TaiJiMPC.ini with the host's port at 36001; TaijiHost5
+-- listens on 22551. An ini kept from then would leave the client without its host, so that one
+-- default is moved. Every other key the client reads has a default of its own when it is missing, and
+-- a port or a remote host someone set stays. Only the value is replaced: the client writes the file
+-- in the ANSI code page, so the rest is passed through as bytes.
+local function UpdateClientPort()
+    local path = _dirExeHomeDir .. "\\TaiJiMPC.ini"
+    local text = installx.FileReadText(path)
+    if type(text) ~= "string" then return end
+    local section, seen, host, from, to = nil, false, nil, nil, nil
+    for start, line in text:gmatch("()([^\r\n]+)") do
+        local name = line:match("^%s*%[([^%]]*)%]")
+        if name then
+            -- Windows reads the first section of a name only.
+            section = name:lower() == "hostvm" and not seen
+            seen = seen or section
+        elseif section then
+            local key, gap, value = line:match("^%s*([^=]-)%s*=()%s*(.-)%s*$")
+            key = key and key:lower()
+            if key == "host" and not host then
+                host = value:lower()
+            elseif key == "port" and not from then
+                from = start + gap - 1 + #line:sub(gap):match("^%s*")
+                to = from + #value
+            end
+        end
+    end
+    if not from or text:sub(from, to - 1) ~= "36001"
+        or (host and host ~= "" and host ~= "127.0.0.1" and host ~= "localhost") then
+        return
+    end
+    local ok, code = installx.FileWriteText(path, text:sub(1, from - 1) .. "22551" .. text:sub(to))
+    installx.LogPrint(ok and "TaiJiMPC5\\TaiJiMPC.ini: [HostVM] Port 36001 -> 22551 (TaijiHost5)"
+                      or "WARNING: cannot update [HostVM] Port in " .. path .. ", error " .. tostring(code))
+end
+
 local function FinishHostSetup()
+    UpdateClientPort()
     AllowClientWrites()
     if not _installWinPy313 and not CheckMpc5Python() then
         return false

@@ -544,10 +544,12 @@ check(ui.selected["grp_TaijiSim"] == false and ui.attributes["grp_TaijiSim.forei
 OnSelChanged("grp_TaijiSim", true)
 check(ComponentSelected("TaijiSim.PYSim"), "group on")
 
--- Upgrade: only the installed components are selected. An installed TaiJiDataSvc keeps its database:
+-- Upgrade: the installed components are selected, and the TaijiMPC group whatever is installed of it.
+-- An installed TaiJiDataSvc keeps its database:
 -- never selected, its checkbox disabled. Deselecting the installed Python keeps KeelHost.
 scenario({installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "TaijiMPC.KeelHost", "DataService.Svr"}})
-check(selection() == "Common.Runtime,Common.Ident,Common.WinPy313,TaijiMPC.KeelHost", "upgrade: " .. selection())
+check(selection() == "Common.Runtime,Common.Ident,Common.WinPy313,TaijiMPC.KeelHost,TaijiMPC.TaijiMPC6",
+      "upgrade: " .. selection())
 check(ui.enabled["item_DataService_Svr"] == false and ui.selected["item_DataService_Svr"] == false, "svr kept")
 check(SelectComponent("DataService.Svr", true) == false and not ComponentSelected("DataService.Svr"), "svr locked")
 check(ComponentGroupState("DataService") == "none", "kept svr does not count")
@@ -556,6 +558,40 @@ check(ComponentSelected("DataService.Client") and ComponentGroupState("DataServi
 OnSelChanged("item_Common_WinPy313", false)
 check(ComponentSelected("TaijiMPC.KeelHost") and not ComponentSelected("Common.WinPy313"), "installed dep satisfies TaijiHost6")
 check(ui.text["item_TaijiMPC_KeelHost"]:find("已安装", 1, true) ~= nil, "installed label")
+
+-- What TaijiMPC5 leaves on a machine without any TaijiMPC6: both items of the group are selected on
+-- the page, next to the installed components and nothing else, and can still be deselected.
+local MPC5_SITE = {"Common.Runtime", "Common.Ident", "Common.WinPy313", "DataService.Svr", "DataService.Client"}
+scenario({installed = MPC5_SITE})
+check(selection() == "Common.Runtime,Common.Ident,Common.WinPy313,TaijiMPC.KeelHost,TaijiMPC.TaijiMPC6,DataService.Client",
+      "after TaijiMPC5: " .. selection())
+check(ui.selected["item_TaijiMPC_KeelHost"] == true and ui.selected["item_TaijiMPC_TaijiMPC6"] == true
+      and ui.selected["grp_TaijiMPC"] == true, "TaijiMPC checkboxes drawn")
+check(not ComponentSelected("TaijiSim.PYSim") and not ComponentSelected("Tool.RUS"), "the rest stays as installed")
+OnSelChanged("item_TaijiMPC_TaijiMPC6", false)
+check(not ComponentSelected("TaijiMPC.TaijiMPC6") and ComponentSelected("TaijiMPC.KeelHost"), "client deselected")
+OnSelChanged("grp_TaijiMPC", true)
+OnSelChanged("grp_TaijiMPC", false)
+check(ComponentGroupState("TaijiMPC") == "none", "group deselected")
+StartSetup()
+for _, res in ipairs(unzipped) do check(res ~= 160 and res ~= 161, "deselected component extracted: " .. res) end
+-- An upgrade with either one of the two, or with both.
+for _, one in ipairs({{"TaijiMPC.KeelHost"}, {"TaijiMPC.TaijiMPC6"}, {"TaijiMPC.KeelHost", "TaijiMPC.TaijiMPC6"}}) do
+    scenario({installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", table.unpack(one)}})
+    check(ComponentGroupState("TaijiMPC") == "all", "upgrade with " .. table.concat(one, ",") .. ": " .. selection())
+end
+-- A silent install without /components keeps its selection: everything on a new machine, only the
+-- installed components on any other. /components decides alone, silent or not.
+scenario({args = {s = true}, keelhostXml = false})
+check(selection() == table.concat(ALL, ","), "silent fresh install: " .. selection())
+scenario({installed = MPC5_SITE, args = {s = true}})
+check(selection() == "Common.Runtime,Common.Ident,Common.WinPy313,DataService.Client", "silent after TaijiMPC5: " .. selection())
+scenario({installed = {"Common.Runtime", "TaijiMPC.TaijiMPC6"}, args = {s = true}})
+check(selection() == "Common.Runtime,TaijiMPC.TaijiMPC6", "silent upgrade: " .. selection())
+for _, silent in ipairs({false, true}) do
+    scenario({installed = MPC5_SITE, args = {s = silent or nil, components = "Tool.RUS"}})
+    check(selection() == "Common.Runtime,Tool.RUS", "/components only: " .. selection())
+end
 
 -- An installer without WinPy313.7z hides it, and TaijiHost6 cannot be selected on a machine without it.
 scenario({missing = {152}})

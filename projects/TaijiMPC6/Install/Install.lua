@@ -449,7 +449,10 @@ function RefreshInstalledComponents()
 end
 
 -- Reads which archives the installer carries and what is installed, and selects the defaults:
--- everything for a fresh install, the installed components for an upgrade.
+-- everything for a fresh install, the installed components for an upgrade. On the page the product's
+-- own group (TaijiHost6 and the client) is selected either way: where TaijiMPC5 was installed first,
+-- the shared components it brought make this look like an upgrade, with neither of the two there. A
+-- silent install without /components keeps to what is installed, as before.
 function LoadComponents()
     _order, _items, _selected, _installed, _hint = {}, {}, {}, {}, nil
     local unreadable = {}
@@ -479,8 +482,10 @@ function LoadComponents()
     for _, item in ipairs(_order) do
         if item.info and not item.required and _installed[item.key] then upgrade = true end
     end
+    local page = not installx.SysGetArg("s")
     for _, item in ipairs(_order) do
-        if item.info and LockedState(item) == nil and (not upgrade or _installed[item.key]) then
+        if item.info and LockedState(item) == nil
+            and (not upgrade or _installed[item.key] or (page and item.group.id == "TaijiMPC")) then
             -- Through SelectComponent: an item whose dependency is neither installed nor in this
             -- installer stays deselected.
             SelectComponent(item.key, true)
