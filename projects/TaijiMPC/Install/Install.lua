@@ -509,6 +509,12 @@ local function StartHostSetup()
     if not skipDataClient and installx.FilePathExists(_dirDataClient .. "\\config.ini") then
         table.insert(skipPrefixes, "TaiJiDataClient\\config.ini")
     end
+    -- The client's settings, changed by hand or by the client itself; the packaged file is for a
+    -- first install. FinishHostSetup makes the one change an old file needs.
+    if installx.FilePathExists(_dirExeHomeDir .. "\\TaiJiMPC.ini") then
+        table.insert(skipPrefixes, "TaiJiMPC5\\TaiJiMPC.ini")
+        installx.LogPrint("Keep the existing TaiJiMPC5\\TaiJiMPC.ini")
+    end
 	if skipDataClient then
 		table.insert(skipPrefixes, "TaiJiDataClient")
 		installx.LogPrint("Skip TaiJiDataClient entries, TaiJiDataCollector service is running: " .. _dirDataClient)
@@ -1160,6 +1166,56 @@ local function AllowClientWrites()
     end
 end
 
+-- Installers before TaijiHost5 shipped TaiJiMPC.ini with the host's port at 36001; TaijiHost5
+-- listens on 22551. An ini kept from then would leave the client without its host, so that one
+-- default is moved. Every other key the client reads has a default of its own when it is missing, and
+-- a port or a remote host someone set stays. Only the value is replaced: the client writes the file
+-- in the ANSI code page, so the rest is passed through as bytes. Lines are read as Windows' own
+-- GetPrivateProfileInt reads them. Runs once TaijiHost5 is up: until then a failed setup may still
+-- bring the old HostVM5 back, on the old port. Returns whether the file was replaced.
+local function UpdateClientPort()
+    local path = _dirExeHomeDir .. "\\TaiJiMPC.ini"
+    local text, readError = installx.FileReadText(path)
+    if type(text) ~= "string" then
+        if readError ~= 2 then
+            installx.LogPrint("WARNING: cannot read " .. path .. ", error " .. tostring(readError))
+        end
+        return false
+    end
+    if text:sub(1, 2) == "\255\254" then
+        installx.LogPrint("WARNING: " .. path .. " is UTF-16, its [HostVM] Port is not checked")
+        return false
+    end
+    local section, seen, host, port, from = false, false, nil, nil, nil
+    for start, line in text:gmatch("()([^\r\n]+)") do
+        if line:match("^%s*%[") then
+            -- A "[" ends the section, closed or not; only the first section of a name counts.
+            local name = line:match("^%s*%[%s*([^%]]-)%s*%]")
+            section = name ~= nil and name:lower() == "hostvm" and not seen
+            seen = seen or section
+        elseif section then
+            local key, at, value = line:match("^%s*([^=]-)%s*=%s*()(.-)%s*$")
+            key = key and key:lower()
+            local quoted = value and value:match("^([\"']).*%1$") ~= nil
+            if key == "host" and not host then
+                host = (quoted and value:sub(2, -2) or value):lower()
+            elseif key == "port" and not port then
+                port = value
+                -- The number may be quoted, signed, zero-padded and followed by anything.
+                local digits = value:match(quoted and "^.%s*%+?0*()36001%f[%D]" or "^%+?0*()36001%f[%D]")
+                from = digits and start + at - 1 + digits - 1
+            end
+        end
+    end
+    if not from or (host and host ~= "" and host ~= "127.0.0.1" and host ~= "localhost") then
+        return false
+    end
+    local ok, code = installx.FileWriteText(path, text:sub(1, from - 1) .. "22551" .. text:sub(from + 5))
+    installx.LogPrint(ok and "TaiJiMPC5\\TaiJiMPC.ini: [HostVM] Port 36001 -> 22551 (TaijiHost5)"
+                      or "WARNING: cannot update [HostVM] Port in " .. path .. ", error " .. tostring(code))
+    return ok == true
+end
+
 local function FinishHostSetup()
     AllowClientWrites()
     if not _installWinPy313 and not CheckMpc5Python() then
@@ -1275,6 +1331,8 @@ local function FinishHostSetup()
         return hostFailure()
     end
     pausedHost5 = nil
+    -- Writing replaces the file, and with it the users' access.
+    if UpdateClientPort() then AllowClientWrites() end
     if HostVM5ServiceIsOurs() then
         if installx.ServiceState("HostVM5") ~= "stopped" then return hostFailure() end
         installx.ProcessExecute("sc.exe delete HostVM5", true, 30)

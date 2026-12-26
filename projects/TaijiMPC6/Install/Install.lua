@@ -394,6 +394,7 @@ local _order = {}      -- items in page order
 local _items = {}      -- "Group.Item" -> item
 local _selected = {}   -- "Group.Item" -> true when it is to be installed in this run
 local _installed = {}  -- "Group.Item" -> true when its marker exists under the install path
+local _picked = false  -- whether /components or a click chose components: the defaults no longer apply
 local _hint = nil      -- what the last click selected or deselected besides the clicked item
 local _argError = nil  -- what is wrong with /path, /components or the installer itself; StartSetup refuses while it is set
 local _argProblems = {}  -- its parts, {text = message, path = true for the /path one, broken = true: cannot be cleared}
@@ -449,9 +450,12 @@ function RefreshInstalledComponents()
 end
 
 -- Reads which archives the installer carries and what is installed, and selects the defaults:
--- everything for a fresh install, the installed components for an upgrade.
+-- everything for a fresh install, the installed components for an upgrade. On the page the product's
+-- own group (TaijiHost6 and the client) is selected either way: where TaijiMPC5 was installed first,
+-- the shared components it brought make this look like an upgrade, with neither of the two there. A
+-- silent install without /components keeps to what is installed, as before.
 function LoadComponents()
-    _order, _items, _selected, _installed, _hint = {}, {}, {}, {}, nil
+    _order, _items, _selected, _installed, _hint, _picked = {}, {}, {}, {}, nil, false
     local unreadable = {}
     for _, group in ipairs(COMPONENTS) do
         group.control = "grp_" .. group.id
@@ -479,8 +483,10 @@ function LoadComponents()
     for _, item in ipairs(_order) do
         if item.info and not item.required and _installed[item.key] then upgrade = true end
     end
+    local page = not installx.SysGetArg("s")
     for _, item in ipairs(_order) do
-        if item.info and LockedState(item) == nil and (not upgrade or _installed[item.key]) then
+        if item.info and LockedState(item) == nil
+            and (not upgrade or _installed[item.key] or (page and item.group.id == "TaijiMPC")) then
             -- Through SelectComponent: an item whose dependency is neither installed nor in this
             -- installer stays deselected.
             SelectComponent(item.key, true)
@@ -584,7 +590,7 @@ end
 -- installed item counts as satisfied even when it is not selected: it stays as it is, as a
 -- kept TaiJiDataSvc does.
 function ApplyComponentArg(text)
-    _selected = {}
+    _selected, _picked = {}, true
     for _, item in ipairs(_order) do
         if item.info and LockedState(item) == true then _selected[item.key] = true end
     end
@@ -920,6 +926,10 @@ function OnButtonClick(btnName)
             RefreshInstalledComponents()
             local notes = NewNotes()
             ReconcileComponentDependencies(notes)
+            -- The new path may have the Python that TaijiHost6 lacked at the old one.
+            for _, item in ipairs(_picked and {} or GroupById("TaijiMPC").items) do
+                SelectComponent(item.key, true)
+            end
             _hint = DescribeNotes(notes)
             RefreshComponentPage()
         end
@@ -975,6 +985,7 @@ function OnSelChanged(btnName, isSelected)
         SetArgError()
         if _argError then ErrorHint(_argError) else installx.DuiVisible("errortiplab", false) end
     end
+    _picked = true
     local notes = NewNotes()
     if groupId then
         SelectComponentGroup(groupId, notes)

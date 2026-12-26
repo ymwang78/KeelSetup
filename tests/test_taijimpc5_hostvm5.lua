@@ -364,6 +364,94 @@ for _, denied in ipairs({false, true}) do
     count = count + 1
 end
 
+-- An existing TaiJiMPC.ini is not overwritten; a first install gets the packaged one.
+for _, existing in ipairs({false, true}) do
+    local files = {"C:\\TaijiControl"}
+    if existing then table.insert(files, "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.ini") end
+    local env, state = loadScript(INSTALL_SCRIPT, {files = files})
+    env.OnInitialize()
+    env.StartSetup()
+    assert(#state.unzipCalls == 1)
+    assert(listContains(state.unzipCalls[1].skip, "TaiJiMPC5\\TaiJiMPC.ini") == existing, "existing " .. tostring(existing))
+    assert(not listContains(state.unzipCalls[1].skip, "TaiJiMPC5"), "the client itself is always updated")
+    count = count + 1
+end
+
+-- PostSetup moves the port of an ini from before TaijiHost5 once TaijiHost5 runs, keeps every other
+-- byte, and opens the file to the users again after that (writing replaces it).
+do
+    local function ini(hostvm) return "\239\187\191[Multi-Language]\r\nLanguage = \214\208\r\nPort=36001\r\n\r\n" .. hostvm end
+    local path = "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.ini"
+    local host = "C:\\TaijiControl\\TaijiHost5\\"
+    local function post(text, mode)
+        local env, state = loadScript(INSTALL_SCRIPT, {
+            files = {"C:\\TaijiControl", path, host .. "TaijiHost.exe", host .. "keelhost.xml", host .. "keelhost.default.xml"},
+            fileText = {[path] = text},
+            registry = {
+                ["SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64"] = {Installed = 1, Major = 14, Minor = 52, Bld = 37029},
+                ["SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer"] = {DrvPkgVersion = "10.33"},
+            },
+            services = {TaiJiOPCSim = "running"},
+        })
+        local written, allowedBefore
+        env.installx.FileWriteText = function(target, body)
+            assert(target == path)
+            assert(state.services.taijihost5 == "running", "changed before TaijiHost5 runs")
+            if mode == "denied" then return false, 5 end
+            written, allowedBefore = body, #state.allowed
+            return true, 0
+        end
+        local run, read = env.installx.ProcessExecute, env.installx.FileReadText
+        env.installx.ProcessExecute = function(cmd, ...)
+            if mode == "no host" and cmd:find("service start TaijiHost5", 1, true) then return false end
+            return run(cmd, ...)
+        end
+        env.installx.FileReadText = function(target)
+            if target == path and type(mode) == "number" then return nil, mode end
+            return read(target)
+        end
+        env.OnInitialize()
+        assert((env.PostSetup() ~= false) == (mode ~= "no host"))
+        assert(#state.allowed == (written and 4 or 2), "users can still write it")
+        assert(written == nil or allowedBefore == 2, "opened again after it was replaced")
+        return written, table.concat(state.logs, "\n")
+    end
+    local tail = "\r\nMPCVM=main\r\n[Recent Project]\r\nRecentFile0=D:\\\185\164\179\204\\a.ojp\r\nPort=36001\r\n"
+    for before, after in pairs({
+        ["[HostVM]\r\nHost=127.0.0.1\r\nPort=36001"] = "[HostVM]\r\nHost=127.0.0.1\r\nPort=22551",
+        ["[hostvm]\r\nport =  36001 "] = "[hostvm]\r\nport =  22551 ",
+        ["[HostVM]\nPort=36001\nHost = LocalHost"] = "[HostVM]\nPort=22551\nHost = LocalHost",
+        ["  [ HostVM ]\r\nPort=36001 ; default"] = "  [ HostVM ]\r\nPort=22551 ; default",
+        ["[HostVM]\r\nHost=\"127.0.0.1\"\r\nPort=\"36001\""] = "[HostVM]\r\nHost=\"127.0.0.1\"\r\nPort=\"22551\"",
+        ["[HostVM]\r\nHost=\r\nPort=' 36001'"] = "[HostVM]\r\nHost=\r\nPort=' 22551'",
+        ["[HostVM]\r\nHost=''\r\nPort=+036001"] = "[HostVM]\r\nHost=''\r\nPort=+022551",
+    }) do
+        local written = post(ini(before .. tail))
+        assert(written == ini(after .. tail), tostring(written))
+        count = count + 1
+    end
+    for _, kept in ipairs({
+        "[HostVM]\r\nHost=127.0.0.1\r\nPort=22551", "[HostVM]\r\nHost=127.0.0.1\r\nPort=36002",
+        "[HostVM]\r\nHost=127.0.0.1\r\nPort=360011", "[HostVM]\r\nHost=10.0.0.5\r\nPort=36001",
+        "[HostVM]\r\n#Port=36001", "[HostVM]\r\nPort=22501\r\nPort=36001",
+        "[HostVM]\r\nPort=22551\r\n[HostVM]\r\nPort=36001", "[HostVM]\r\nPort=", "",
+        "[HostVM]\r\nHost=127.0.0.1\r\n[Other\r\nPort=36001", "[HostVM]\r\nPort=\"36001", "[HostVM]\r\n;Port=36001",
+        "[HostVM]\r\nHost=\"10.0.0.5\"\r\nPort=36001", "[HostVM]\r\nPort=-36001", "[HostVM]\r\nPort=136001",
+    }) do
+        assert(post(ini(kept .. tail)) == nil, kept)
+        count = count + 1
+    end
+    -- Nothing is changed where TaijiHost5 does not come up, and what cannot be done is logged.
+    local old = ini("[HostVM]\r\nPort=36001" .. tail)
+    for _, case in ipairs({{"no host"}, {"denied", "WARNING: cannot update [HostVM] Port"}, {2}, {32, "WARNING: cannot read " .. path .. ", error 32"},
+                           {nil, "is UTF-16", "\255\254" .. old:gsub(".", "%0\0")}}) do
+        local written, log = post(case[3] or old, case[1])
+        assert(written == nil and (log:find(case[2] or "", 1, true)), log)
+        assert(case[2] or not log:find("TaiJiMPC.ini", 1, true), log)
+        count = count + 1
+    end
+end
+
 -- The third-party directories are never secured (but for a new TaiJiDataSvc\data); earlier
 -- installers' hardening of them is undone.
 do
