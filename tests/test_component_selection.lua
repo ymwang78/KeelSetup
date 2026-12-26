@@ -580,6 +580,12 @@ for _, one in ipairs({{"TaijiMPC.KeelHost"}, {"TaijiMPC.TaijiMPC6"}, {"TaijiMPC.
     scenario({installed = {"Common.Runtime", "Common.Ident", "Common.WinPy313", table.unpack(one)}})
     check(ComponentGroupState("TaijiMPC") == "all", "upgrade with " .. table.concat(one, ",") .. ": " .. selection())
 end
+-- With the client alone, TaijiHost6 brings what it needs; deselecting it leaves that selected, as ever.
+scenario({installed = {"Common.Runtime", "TaijiMPC.TaijiMPC6"}})
+check(selection() == "Common.Runtime,Common.Ident,Common.WinPy313,TaijiMPC.KeelHost,TaijiMPC.TaijiMPC6",
+      "upgrade with the client only: " .. selection())
+OnSelChanged("item_TaijiMPC_KeelHost", false)
+check(selection() == "Common.Runtime,Common.Ident,Common.WinPy313,TaijiMPC.TaijiMPC6", "TaijiHost6 deselected: " .. selection())
 -- A silent install without /components keeps its selection: everything on a new machine, only the
 -- installed components on any other. /components decides alone, silent or not.
 scenario({args = {s = true}, keelhostXml = false})
@@ -1009,6 +1015,21 @@ scenario({missing = {152}, installed = {"Common.Runtime", "Common.Ident", "Commo
 check(ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 with Python installed at the old path")
 OnButtonClick("browfilebtn")
 check(not ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 dropped at the new path: " .. selection())
+-- The other way round, the new path having Python, TaijiHost6 gets its default, unless the user or
+-- /components chose already.
+chosenPath = ROOT
+for _, case in ipairs({{}, {click = "item_Tool_RUS"}, {args = {components = "Tool.RUS"}}}) do
+    scenario({missing = {152}, installed = {"Common.WinPy313"}, args = case.args})
+    local there = installed
+    installed = {}
+    LoadComponents()
+    if case.args then ApplyComponentArg(case.args.components) end
+    check(not ComponentSelected("TaijiMPC.KeelHost"), "no Python at the old path")
+    if case.click then OnSelChanged(case.click, false) end
+    installed = there
+    OnButtonClick("browfilebtn")
+    check(ComponentSelected("TaijiMPC.KeelHost") == (next(case) == nil), "TaijiHost6 at the new path: " .. selection())
+end
 chosenPath = nil
 
 -- The page is step two: the main page's big button opens it, its own button starts the install,
