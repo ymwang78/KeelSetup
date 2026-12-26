@@ -1015,6 +1015,7 @@ scenario({missing = {152}, installed = {"Common.Runtime", "Common.Ident", "Commo
 check(ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 with Python installed at the old path")
 OnButtonClick("browfilebtn")
 check(not ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 dropped at the new path: " .. selection())
+check(select(2, ui.text["comphintlab"]:gsub("TaijiHost6", "")) == 1, "told once: " .. ui.text["comphintlab"])
 -- The other way round, the new path having Python, TaijiHost6 gets its default, unless the user or
 -- /components chose already.
 chosenPath = ROOT

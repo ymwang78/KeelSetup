@@ -928,7 +928,7 @@ function OnButtonClick(btnName)
             ReconcileComponentDependencies(notes)
             -- The new path may have the Python that TaijiHost6 lacked at the old one.
             for _, item in ipairs(_picked and {} or GroupById("TaijiMPC").items) do
-                SelectComponent(item.key, true, notes)
+                SelectComponent(item.key, true)
             end
             _hint = DescribeNotes(notes)
             RefreshComponentPage()
