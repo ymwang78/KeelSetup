@@ -512,6 +512,9 @@ for _, group in ipairs({"Common", "TaijiMPC", "DataService", "TaijiSim", "Tool"}
     check(ui.selected["grp_" .. group] == true, group .. " checkbox")
 end
 check(ui.enabled["item_Common_Runtime"] == false and ui.selected["item_Common_Runtime"] == true, "runtime locked")
+check(ui.attributes["item_Common_Runtime.tooltip"]:find("加密狗驱动", 1, true)
+      and not ui.attributes["item_Common_Ident.tooltip"]:find("加密狗驱动", 1, true),
+      "the Chinese runtime tooltip lists the driver")
 check(ui.text["item_Common_WinPy313"]:find("925 MB", 1, true) ~= nil, "size in label: " .. ui.text["item_Common_WinPy313"])
 check(ui.text["item_TaijiMPC_KeelHost"]:find("TaijiHost6", 1, true) ~= nil, "TaijiHost6 label: " .. ui.text["item_TaijiMPC_KeelHost"])
 local plan = ComponentPlan()
@@ -612,9 +615,27 @@ check(ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 with installed Python"
 scenario({missing = {151}})
 check(ui.visible["item_Common_Ident"] == false and not ComponentSelected("Common.Ident")
       and ComponentSelected("TaijiMPC.KeelHost"), "TaijiHost6 without the identification archive: " .. selection())
-scenario({missing = {151}, args = {components = "TaijiMPC.KeelHost"}})
+scenario({missing = {151}, args = {components = "TaijiMPC.KeelHost"},
+          files = {ROOT .. "\\Common\\hasp\\haspdinst.exe"}})
 check(#errors == 0 and selection() == "Common.Runtime,Common.WinPy313,TaijiMPC.KeelHost",
       "/components without the identification archive: " .. selection())
+StartSetup()
+check(PostSetup() == true, "TaijiHost6 setup without the identification archive")
+check(hasCommand('exec "' .. ROOT .. '\\Common\\hasp\\haspdinst.exe" -install -nomsg'),
+      "TaijiHost6 installs the driver without identification")
+
+scenario({missing = {151}, args = {components = "TaijiMPC.KeelHost"},
+          absentFiles = {ROOT .. "\\Common\\hasp\\haspdinst.exe"}})
+StartSetup()
+check(PostSetup() == true and #errors == 0, "an older package without the driver still installs")
+check(not hasCommand("haspdinst.exe") and table.concat(logs, "\n"):find("haspdinst.exe", 1, true),
+      "missing driver installer is logged and skipped")
+
+scenario({args = {components = "Common.Ident"}, files = {ROOT .. "\\Common\\hasp\\haspdinst.exe"}})
+check(selection() == "Common.Runtime,Common.Ident", "identification alone: " .. selection())
+StartSetup()
+check(PostSetup() == true and hasCommand("haspdinst.exe"), "identification alone installs the driver")
+
 scenario({missing = {151, 170}})
 check(ComponentSelected("TaijiMPC.KeelHost") and not ComponentSelected("DataService.Svr"),
       "neither identification nor data server: " .. selection())
@@ -679,6 +700,7 @@ check(unzipped == nil and #errors == 1, "nothing selected refused")
 
 -- StartSetup extracts the selected archives, biggest first, and stops only what they hold open.
 scenario({installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident", "TaijiMPC.KeelHost", "TaijiMPC.TaijiMPC6"},
+          files = {ROOT .. "\\Common\\hasp\\haspdinst.exe"},
           services = {"TaijiHost6"}, args = {components = "Common.WinPy313,TaijiSim.PYSim"}})
 StartSetup()
 check(table.concat(unzipped, ",") == "152,181,150", "archives: " .. table.concat(unzipped, ","))
@@ -707,6 +729,7 @@ check(uninstall.displayicon == ROOT .. "\\TaiJiMPC6\\TaiJiMPC.exe", "installed c
 -- service, never touches HostVM, never calls install_python_env.bat.
 scenario({installed = {"TaijiSim.PYSim"}, services = {"TaiJiOPCSim"}, keelhostXml = false,
           args = {components = "TaijiMPC,DataService.Client,TaijiSim.PYSim"}})
+files[lower(ROOT .. "\\Common\\hasp\\haspdinst.exe")] = true
 files[lower(ROOT .. "\\Uninstall\\UnInstall.exe")] = true
 files[lower(ROOT .. "\\TaiJiMPC6\\UnInstall.exe")] = true
 files[lower(ROOT .. "\\TaijiHost6\\keelhost.default.xml")] = true
@@ -1162,6 +1185,22 @@ do
     check(runUninstall({serviceSpecs = {[name] = {"running"}}}) ~= false and called and not hasCommand("secure "),
           "uninstall does not secure TaiJiDataClient")
     RunDataCollectorBatch = original
+end
+
+-- The driver installer is unpacked with the runtime. Remove the driver only where setup installed it, and
+-- keep it for a TaijiMPC5 that shares the directory.
+do
+    local driver, host = ROOT .. "\\Common\\hasp\\haspdinst.exe", ROOT .. "\\TaijiHost6\\TaijiHost.exe"
+    for _, case in ipairs({
+        {{driver}, false, "simulator only"},
+        {{driver, host}, true, "TaijiHost6"},
+        {{driver, ROOT .. "\\Common\\Ident32"}, true, "identification"},
+        {{host}, false, "no driver installer"},
+        {{driver, host, ROOT .. "\\TaijiHost5\\TaijiHost.exe"}, false, "shared with TaijiMPC5"},
+    }) do
+        check(runUninstall({files = case[1]}) ~= false, "uninstall runs: " .. case[3])
+        check(hasCommand('haspdinst.exe" -r -kp -nomsg') == case[2], "driver removal: " .. case[3])
+    end
 end
 
 -- Uninstalling a fresh TaijiHost6 site removes owned TaijiHost6 service & directory, leaves HostVM5 untouched.
@@ -1938,6 +1977,9 @@ do
     end
     scenario({args = {components = "Tool.RUS"}, failUnzip = true})
     check(ui.text["compbackbtn"] == "Back", "EN skin on ACP=936 selects English strings: " .. tostring(ui.text["compbackbtn"]))
+    check(ui.attributes["item_Common_Runtime.tooltip"]:find("Sentinel driver", 1, true)
+          and not ui.attributes["item_Common_Ident.tooltip"]:find("Sentinel driver", 1, true),
+          "the English runtime tooltip lists the driver")
     check(QueryByKey("InstallFailedText") == "Installation Failed",
           "P2 #1: EN skin on ACP=936 returns English InstallFailedText: " .. tostring(QueryByKey("InstallFailedText")))
     OnButtonClick("lookprotbtn")

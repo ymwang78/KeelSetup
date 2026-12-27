@@ -334,10 +334,11 @@ local COMPONENTS = {
     { id = "Common", name = {"公共组件", "Common"}, items = {
         { id = "Runtime", res = 150, required = true, marker = "Common\\vcredist", dirs = {"Common", "Uninstall"},
           name = {"基础运行库", "Runtime"},
-          desc = {"VC++ 运行库、ICU、OPC 核心组件和卸载程序", "VC++ runtime, ICU, OPC core components and the uninstaller"} },
+          desc = {"VC++ 运行库、ICU、OPC 核心组件、加密狗驱动安装程序和卸载程序",
+                  "VC++ runtime, ICU, OPC core components, the Sentinel driver installer and the uninstaller"} },
         { id = "Ident", res = 151, marker = "Common\\Ident32", dirs = {"Common"},
           name = {"辨识组件", "Identification"},
-          desc = {"32 位辨识 Worker、它的运行库和加密狗驱动", "32-bit identification worker, its runtime and the Sentinel driver"} },
+          desc = {"32 位辨识 Worker 和它的运行库", "32-bit identification worker and its runtime"} },
         { id = "WinPy313", res = 152, marker = "WinPy313\\python\\python.exe", dirs = {"WinPy313"},
           name = {"Python 3.13 环境", "Python 3.13"},
           desc = {"WinPy313，含 MPC 算法包", "WinPy313 with the MPC algorithm packages"} },
@@ -5448,15 +5449,21 @@ local function VersionOlderThan(version, minimum)
     return false
 end
 
+-- Older packages without the identification archive may lack the driver installer.
 -- Runs haspdinst unless the installed run-time is already HASP_RUNTIME_VERSION or newer. Treating an
 -- unreadable version as too old is safe: haspdinst itself does not downgrade a newer run-time.
 function InstallHaspRuntime()
+    local installer = _dirCompany .. "\\Common\\hasp\\haspdinst.exe"
+    if not installx.FilePathExists(installer) then
+        installx.LogPrint("Skip Sentinel run-time, installer missing: " .. installer)
+        return
+    end
     local installed = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer", "DrvPkgVersion")
     if not VersionOlderThan(installed, HASP_RUNTIME_VERSION) then
         installx.LogPrint("Skip Sentinel run-time, " .. installed .. " already installed")
         return
     end
-    installx.ProcessExecute("\"" .. _dirCompany .. "\\Common\\hasp\\haspdinst.exe\" -install -nomsg")
+    installx.ProcessExecute("\"" .. installer .. "\" -install -nomsg")
 end
 
 -- The x64 VC++ runtime this machine has, as "major.minor.build", or nil when it has none or the
@@ -5855,8 +5862,8 @@ local function RunPostSetupBody()
     InstallOpcCoreComponents(ComponentSelected("TaijiSim.PYSim") or keelhost, keelhost)
 
 	Progress(96)
-    -- The Envelope-protected tjonlinelib DLLs of the identification worker need the run-time.
-    if ComponentSelected("Common.Ident") then
+    -- TaijiHost6 also needs the run-time when the identification archive is absent.
+    if ComponentSelected("Common.Ident") or keelhost then
         InstallHaspRuntime()
     end
 

@@ -211,6 +211,8 @@ function PreSetup()
     end
     removeOwnedHostService("TaijiHost6")
     local host = _dirCompany .. "\\TaijiHost6\\TaijiHost.exe"
+    -- Setup installs the Sentinel run-time only with these two. The file itself is on every machine.
+    local driverInstalled = installx.FilePathExists(host) or installx.FilePathExists(_dirCompany .. "\\Common\\Ident32")
     stopProcessAtPath(host)
     deleteIfExists(host)
 
@@ -244,7 +246,7 @@ function PreSetup()
     end
 
     -- 4. Uninstall the HASP runtime driver (reverse of haspdinst.exe -install).
-    if installx.FilePathExists(_dirCompany .. "\\Common\\hasp\\haspdinst.exe") then
+    if driverInstalled and installx.FilePathExists(_dirCompany .. "\\Common\\hasp\\haspdinst.exe") then
         installx.ProcessExecute("\"" .. _dirCompany .. "\\Common\\hasp\\haspdinst.exe\" -r -kp -nomsg", true, 30)
     end
 
