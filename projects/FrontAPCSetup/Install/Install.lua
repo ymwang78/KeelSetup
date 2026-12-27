@@ -50,7 +50,9 @@ local DEFAULT_SERVICE = "FrontAPC"
 -- menu, service description) is FrontAPC's own. PUBLISHER is a placeholder until the OEM names itself.
 local PUBLISHER = "FrontAPC"
 local PRODUCT_KEY = "Software\\FrontAPC" -- InstallPath, Version, ServiceName
-local DECK_EXE = "Deck\\KeelDeck.exe"
+local DECK_EXE = "Deck\\FrontAPC.exe"
+-- 仅用于兼容卸载与旧版原地升级时的停进程/清理，新安装包不再分发 KeelDeck.exe。
+local LEGACY_DECK_EXE = "Deck\\KeelDeck.exe"
 local MODELER_EXE = "Modeler\\FrontSensor.exe"
 local UNINSTALL_EXE = "Uninstall\\UnInstall.exe"
 -- Start menu folder (under the common Programs) and the shortcuts this setup creates. Their paths
@@ -312,7 +314,7 @@ local COMPONENTS = {
           name = {"Python 脚本运行时", "Python script runtime"},
           desc = {"FrontSensor 实例脚本（初始化、前处理、后处理）用的 Python 3.13 运行时，需要在线服务组件。不装时周期计算照常，脚本返回 PYUNAVAILABLE",
                   "Python 3.13 runtime for FrontSensor instance scripts (init, pre and post). Requires the online service. Without it the periodic computation still runs and scripts report PYUNAVAILABLE"} },
-        { id = "KeelDeck", res = 162, marker = DECK_EXE,
+        { id = "KeelDeck", res = 162, marker = DECK_EXE, legacyMarker = LEGACY_DECK_EXE,
           default_on_upgrade = true,
           name = {"KeelDeck 客户端", "KeelDeck client"},
           desc = {"FrontSensor 在线实例的组态与监视界面（KeelDeck，只带 FrontSensor 插件）",
@@ -366,7 +368,11 @@ end
 
 function RefreshInstalledComponents()
     for _, item in ipairs(_order) do
-        _installed[item.key] = installx.FilePathExists(Join(_dirInstall, item.marker)) == true
+        local present = installx.FilePathExists(Join(_dirInstall, item.marker)) == true
+        if not present and item.legacyMarker then
+            present = installx.FilePathExists(Join(_dirInstall, item.legacyMarker)) == true
+        end
+        _installed[item.key] = present
         if LockedState(item) ~= nil or item.info == nil then
             _selected[item.key] = (LockedState(item) == true and item.info ~= nil) or nil
         end
@@ -968,7 +974,7 @@ end
 -- open, leave the service running and report the problem before extraction can prompt for a retry.
 -- The programs of each component that may be running from the install path.
 local COMPONENT_PROGRAMS = {
-    ["FrontAPC.KeelDeck"] = {DECK_EXE},
+    ["FrontAPC.KeelDeck"] = {DECK_EXE, LEGACY_DECK_EXE},
     ["FrontAPC.Modeler"] = {MODELER_EXE},
     ["FrontAPC.Tools"] = {"Tools\\frontsensorctrl.exe", "Tools\\frontsensor_paracmp.exe"},
     -- What may still run from Host\ once the service has stopped: KeelHost (also as a worker), the
@@ -2456,10 +2462,11 @@ function RemoveRetiredKeelBaseHost()
     return true
 end
 
--- Removes retired KeelBasePlugin.dll and Deck\kbase_client.dll left behind by earlier FrontAPC
--- builds when upgrading KeelDeck in place. Returns true, or false after ErrorHint.
+-- Removes retired KeelBasePlugin.dll, Deck\kbase_client.dll, and the legacy Deck\KeelDeck.exe
+-- left behind by earlier FrontAPC builds when upgrading KeelDeck in place. Returns true, or false
+-- after ErrorHint.
 function RemoveRetiredKeelBaseDeck()
-    for _, rel in ipairs({KB_DECK_PLUGIN, KB_DECK_CLIENT}) do
+    for _, rel in ipairs({KB_DECK_PLUGIN, KB_DECK_CLIENT, LEGACY_DECK_EXE}) do
         local ok = RemoveRetiredPath(Join(_dirInstall, rel))
         if not ok then return false end
     end

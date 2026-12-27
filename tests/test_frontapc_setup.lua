@@ -22,7 +22,7 @@ local MARKERS = {
     ["Common.OpcCore"] = "Redist\\opc\\GBDA_Install_Prereq_x64.msi",
     ["FrontAPC.Server"] = "Host\\modules\\FrontSensor\\kh_frontsensor.dll",
     ["FrontAPC.Python"] = "Host\\modules\\WinPy313\\python\\Lib\\encodings\\__init__.py",
-    ["FrontAPC.KeelDeck"] = "Deck\\KeelDeck.exe",
+    ["FrontAPC.KeelDeck"] = "Deck\\FrontAPC.exe",
     ["FrontAPC.Modeler"] = "Modeler\\FrontSensor.exe",
     ["FrontAPC.Tools"] = "Tools\\frontsensorctrl.exe",
 }
@@ -607,6 +607,10 @@ local function reset(options)
     ui = {visible = {}, text = {}, selected = {}, enabled = {}, tab = 0}
     freeBytes = 100 * 1024 * MB
     for _, key in ipairs(options.installed or {}) do addFile(INSTALL .. "\\" .. MARKERS[key]) end
+    for path, text in pairs(options.files or {}) do
+        addFile(path)
+        if type(text) == "string" then contents[lower(path)] = text end
+    end
     for _, res in ipairs(options.missing or {}) do missing[res] = true end
     if options.sharedRoot ~= false then setReg(SHARED_KEY, "InstallPath", options.sharedRoot or ROOT) end
     -- A recorded installation has its install id, the matching marker (options.marker = false:
@@ -703,7 +707,7 @@ local function runSetup()
     for _, res in ipairs(unzipped) do
         addFile(INSTALL .. "\\" .. MARKERS[ITEM_OF_RES[res]])
         if res == 162 then
-            addFile(INSTALL .. "\\Deck\\KeelDeck.exe")
+            addFile(INSTALL .. "\\Deck\\FrontAPC.exe")
             addFile(INSTALL .. "\\Deck\\branding.ini")
             addFile(INSTALL .. "\\Deck\\keeldeck_core.dll")
         end
@@ -773,7 +777,7 @@ for value, path in pairs({DesktopShortcut = DECK_SHORTCUT, DesktopModelerShortcu
                           StartMenuUninstallShortcut = MENU_UNINSTALL}) do
     check(exists(path) and getReg(PRODUCT_KEY, value) == path, "shortcut created and recorded: " .. value)
 end
-check(commandAt("shortcut " .. DECK_SHORTCUT .. " -> " .. INSTALL .. "\\Deck\\KeelDeck.exe (FrontAPC)"),
+check(commandAt("shortcut " .. DECK_SHORTCUT .. " -> " .. INSTALL .. "\\Deck\\FrontAPC.exe (FrontAPC)"),
       "the KeelDeck shortcut is FrontAPC's")
 
 -- The service name is fixed (review round 3): /service= naming another service is refused before
@@ -1481,7 +1485,7 @@ uninstall({installed = {"Common.Runtime", "FrontAPC.Modeler"}, recorded = {"Comm
 check(not exists(INSTALL .. "\\Modeler") and exists(HOST .. "\\KeelHost.exe"), "unrecorded Host\\ kept")
 -- Without a record nothing is deleted and the failure is reported.
 uninstall({installed = ALL})
-check(QueryByKey("UninstallError") ~= "" and exists(HOST .. "\\KeelHost.exe") and exists(INSTALL .. "\\Deck\\KeelDeck.exe"),
+check(QueryByKey("UninstallError") ~= "" and exists(HOST .. "\\KeelHost.exe") and exists(INSTALL .. "\\Deck\\FrontAPC.exe"),
       "no record: nothing deleted")
 -- A service that does not stop: nothing deleted, registration kept, failure reported.
 uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}},
@@ -1499,7 +1503,7 @@ check(commandAt("stop " .. HOST .. "\\modules\\KeelBase\\guarded\\release\\keelb
 uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}},
            stopErrors = {[HOST .. "\\modules\\KeelBase\\guarded\\release\\KeelHost.exe"] = 5}})
 check(QueryByKey("UninstallError"):find("guarded", 1, true) and getReg(PRODUCT_KEY, "InstallPath") == INSTALL
-      and exists(HOST .. "\\KeelHost.exe") and exists(INSTALL .. "\\Deck\\KeelDeck.exe")
+      and exists(HOST .. "\\KeelHost.exe") and exists(INSTALL .. "\\Deck\\FrontAPC.exe")
       and commandAt("service remove") == nil, "a guard worker that stays: reported, service and registration kept, nothing deleted")
 -- A leftover process in Host\ that cannot be stopped: the service stays registered, nothing deleted.
 uninstall({installed = ALL, recorded = ALL, services = {FrontAPC = {"stopped", HOST .. "\\KeelHost.exe"}},
@@ -1607,7 +1611,9 @@ runUninstaller()
 check(QueryByKey("UninstallError") == "" and not exists(INSTALL .. "\\Modeler") and exists(HOST .. "\\KeelHost.exe"),
       "the uninstall of the replacement keeps Host\\: " .. QueryByKey("UninstallError"))
 check(getReg(ENV_KEY, "Path") == "C:\\Windows;" .. INSTALL .. "\\Tools", "and the PATH entry it did not add")
-check(commandAt("stop " .. INSTALL .. "\\Deck\\KeelDeck.exe") == nil and commandAt("stop " .. HOST) == nil,
+check(commandAt("stop " .. INSTALL .. "\\Deck\\FrontAPC.exe") == nil
+      and commandAt("stop " .. INSTALL .. "\\Deck\\KeelDeck.exe") == nil
+      and commandAt("stop " .. HOST) == nil,
       "and stops no program of an unrecorded component")
 check(not exists(INSTALL .. "\\FrontAPC.install") and registry[PRODUCT_KEY] == nil, "marker and record removed")
 -- A marker the uninstaller could not delete does not block installing there again.
@@ -1636,13 +1642,14 @@ check(getReg(ENV_KEY, "Path") == "C:\\Windows" and getReg(PRODUCT_KEY, "ToolsPat
 -- Host\ would leave that service behind.
 uninstall({installed = ALL, recorded = ALL, serviceName = "FA2", services = {FA2 = {"running", HOST .. "\\KeelHost.exe"}}})
 check(QueryByKey("UninstallError"):find("FA2", 1, true) and exists(HOST .. "\\KeelHost.exe")
-      and exists(INSTALL .. "\\Deck\\KeelDeck.exe") and getReg(PRODUCT_KEY, "InstallPath") == INSTALL,
+      and exists(INSTALL .. "\\Deck\\FrontAPC.exe") and getReg(PRODUCT_KEY, "InstallPath") == INSTALL,
       "other service name recorded: nothing deleted, record kept")
 check(#commands == 0 and QueryByKey("RecordError") ~= "", "nothing stopped; the native host is told before it starts")
+
 -- Our service with the online service unrecorded: inconsistent, nothing deleted.
 uninstall({installed = ALL, recorded = {"Common.Runtime", "FrontAPC.KeelDeck"},
            services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
-check(QueryByKey("UninstallError"):find("FrontAPC.Server", 1, true) and exists(INSTALL .. "\\Deck\\KeelDeck.exe"),
+check(QueryByKey("UninstallError"):find("FrontAPC.Server", 1, true) and exists(INSTALL .. "\\Deck\\FrontAPC.exe"),
       "own service without a Server record: nothing deleted")
 
 -- P2: an incomplete or unreadable record deletes nothing.
@@ -1677,12 +1684,12 @@ check(QueryByKey("UninstallError") ~= "" and getReg(PRODUCT_KEY, "InstallPath") 
 uninstall({installed = ALL})
 check(#commands == 0 and QueryByKey("InstallPath") == "", "no record: no program stopped, no install path for the native check")
 uninstall({installed = ALL, recorded = ALL})
-for _, program in ipairs({"Deck\\KeelDeck.exe", "Modeler\\FrontSensor.exe", "Tools\\frontsensorctrl.exe", "Tools\\frontsensor_paracmp.exe"}) do
+for _, program in ipairs({"Deck\\FrontAPC.exe", "Deck\\KeelDeck.exe", "Modeler\\FrontSensor.exe", "Tools\\frontsensorctrl.exe", "Tools\\frontsensor_paracmp.exe"}) do
     check(commandAt("stop " .. INSTALL .. "\\" .. program), "stopped: " .. program)
 end
-uninstall({installed = ALL, recorded = ALL, stopErrors = {[INSTALL .. "\\Deck\\KeelDeck.exe"] = 5}})
-check(QueryByKey("UninstallError"):find("KeelDeck.exe", 1, true) and exists(INSTALL .. "\\Deck\\KeelDeck.exe")
-      and commandAt("service stop") == nil, "KeelDeck that stays: nothing else done")
+uninstall({installed = ALL, recorded = ALL, stopErrors = {[INSTALL .. "\\Deck\\FrontAPC.exe"] = 5}})
+check(QueryByKey("UninstallError"):find("FrontAPC.exe", 1, true) and exists(INSTALL .. "\\Deck\\FrontAPC.exe")
+      and commandAt("service stop") == nil, "FrontAPC client that stays: nothing else done")
 
 -- P3: one spelling of the install path.
 for _, path in ipairs({"C:\\PROGRA~1\\FrontAPC", "C:\\FrontAPC\\..\\Other", "C:\\FrontAPC.", "C:\\FrontAPC \\x",
@@ -2248,7 +2255,8 @@ end
 -- extraction, and setup fails with nothing changed when it cannot be; after setup, the installed
 -- branding.ini and keeldeck_core.dll are compared with the packed ones, and a difference is only
 -- logged and shown as a reminder: setup still succeeds and the service still starts.
-local DECK_EXE_PATH = INSTALL .. "\\Deck\\KeelDeck.exe"
+local DECK_EXE_PATH = INSTALL .. "\\Deck\\FrontAPC.exe"
+local LEGACY_DECK_EXE_PATH = INSTALL .. "\\Deck\\KeelDeck.exe"
 local DECK_BRANDING = INSTALL .. "\\Deck\\branding.ini"
 local DECK_CORE = INSTALL .. "\\Deck\\keeldeck_core.dll"
 local BRANDING_PRINT, CORE_PRINT = "1188:0a1b2c3d", "12483072:4e5f6a7b"
@@ -2311,12 +2319,54 @@ for _, line in ipairs(commands) do
     check(not line:find("certutil", 1, true), "no external hashing program: " .. line)
 end
 
--- A KeelDeck that cannot be closed fails setup before anything is extracted or stopped.
+-- A FrontAPC client that cannot be closed fails setup before anything is extracted or stopped.
 install({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC,
          stopErrors = {[DECK_EXE_PATH] = 5}})
+check(runSetup() == false and unzipped == nil and (errors[#errors] or ""):find("FrontAPC.exe", 1, true)
+      and commandAt("service stop") == nil,
+      "FrontAPC.exe cannot be closed: setup fails before extraction and the service is left running: " .. tostring(errors[#errors]))
+
+-- Upgrading from an earlier build that shipped Deck\KeelDeck.exe: stop it before extraction,
+-- remove the retired Deck\KeelDeck.exe, install Deck\FrontAPC.exe, and update shortcuts.
+install({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC,
+         files = {[LEGACY_DECK_EXE_PATH] = "old-exe"}})
+check(runSetup() == true
+      and commandAt("stop " .. LEGACY_DECK_EXE_PATH) ~= nil
+      and commandAt("stop " .. LEGACY_DECK_EXE_PATH) < commandAt("unzip ")
+      and not exists(LEGACY_DECK_EXE_PATH)
+      and exists(DECK_EXE_PATH)
+      and commandAt("shortcut " .. DECK_SHORTCUT .. " -> " .. DECK_EXE_PATH .. " (FrontAPC)") ~= nil,
+      "upgrade from legacy Deck\\KeelDeck.exe stops and removes it, installs Deck\\FrontAPC.exe")
+
+install({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC,
+         files = {[LEGACY_DECK_EXE_PATH] = "old-exe"},
+         stopErrors = {[LEGACY_DECK_EXE_PATH] = 5}})
 check(runSetup() == false and unzipped == nil and (errors[#errors] or ""):find("KeelDeck.exe", 1, true)
       and commandAt("service stop") == nil,
-      "KeelDeck cannot be closed: setup fails before extraction and the service is left running: " .. tostring(errors[#errors]))
+      "running legacy Deck\\KeelDeck.exe that cannot be closed aborts before extraction")
+
+-- Upgrading a legacy install that only has Deck\KeelDeck.exe (no Deck\FrontAPC.exe yet):
+-- RefreshInstalledComponents recognizes it as installed, and when FrontAPC.KeelDeck is
+-- not selected (e.g. Modeler-only update), legacy Deck\KeelDeck.exe is neither stopped nor removed.
+install({args = {s = true, components = "FrontAPC.Modeler"},
+         installed = {"Common.Runtime", "FrontAPC.Server", "FrontAPC.Modeler"},
+         recorded = ALL, services = FRONTAPC,
+         files = {[LEGACY_DECK_EXE_PATH] = "old-exe"}})
+check(ComponentPresent("FrontAPC.KeelDeck") == true
+      and runSetup() == true
+      and commandAt("stop " .. LEGACY_DECK_EXE_PATH) == nil
+      and exists(LEGACY_DECK_EXE_PATH)
+      and not exists(DECK_EXE_PATH),
+      "legacy-only Deck\\KeelDeck.exe is detected as installed and stays untouched when FrontAPC.KeelDeck is not selected")
+
+-- Uninstalling an older installation where legacy Deck\KeelDeck.exe cannot be closed fails before stopping service.
+uninstall({installed = ALL, recorded = ALL, services = FRONTAPC,
+           files = {[LEGACY_DECK_EXE_PATH] = "old-exe"},
+           stopErrors = {[LEGACY_DECK_EXE_PATH] = 5}})
+check(QueryByKey("UninstallError"):find("KeelDeck.exe", 1, true)
+      and commandAt("service stop") == nil
+      and exists(LEGACY_DECK_EXE_PATH),
+      "uninstall refuses when legacy Deck\\KeelDeck.exe cannot be closed: " .. QueryByKey("UninstallError"))
 
 -- FileFingerprint itself, on real files (FNV-1a 32-bit test vectors; build_FrontAPCSetup.py's
 -- file_fingerprint() is tested with the same ones).

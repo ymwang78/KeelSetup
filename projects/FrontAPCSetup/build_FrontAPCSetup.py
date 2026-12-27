@@ -71,7 +71,8 @@ RESOURCE_H = INSTALL_DIR / "resource.h"
 FRAGMENT_TEMPLATE = SETUP_ROOT / "dist" / "020-frontsensor.xml.template"
 HOST_CONFIG_SEED = SETUP_ROOT / "dist" / "keelhost.xml"
 DECK_BRANDING = SETUP_ROOT / "dist" / "branding-frontapc.ini"
-# The KeelDeck plugins FrontAPC ships and loads (branding-frontapc.ini [Plugins] Enabled).
+# The KeelDeck executable name and plugins FrontAPC ships (branding-frontapc.ini [Branding] ExeName / [Plugins] Enabled).
+DECK_EXE_NAME = "FrontAPC.exe"
 DECK_PLUGINS = ("SoftSensorPlugin.dll",)
 MODULE_NAME = "FrontSensor"
 INSTANCE_NAME = "fs01"
@@ -515,9 +516,9 @@ DECK_SUBDIRS = {"plugins", "platforms", "styles", "imageformats", "iconengines",
 
 
 def collect_deck_files(deck_dir):
-    """Stage the KeelDeck deployment prepared by tools/package_windows.ps1, with SoftSensorPlugin
-    only (no KeelBasePlugin, no Deck/kbase_client.dll)."""
-    required = ("KeelDeck.exe", "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf",
+    """Stage the KeelDeck deployment prepared by tools/package_windows.ps1, renamed to FrontAPC.exe
+    with SoftSensorPlugin only (no KeelBasePlugin, no Deck/kbase_client.dll, no KeelDeck.exe)."""
+    required = (DECK_EXE_NAME, "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf",
                 "platforms/qwindows.dll", "license/README.md",
                 *(f"plugins/{name}" for name in DECK_PLUGINS))
     files = {f"Deck/{member}": deck_dir / member for member in required}
@@ -529,6 +530,10 @@ def collect_deck_files(deck_dir):
         if len(relative.parts) > 1 and (relative.parts[0] not in DECK_SUBDIRS
                                         or (len(relative.parts) > 2 and relative.parts[0] != "license")):
             raise SystemExit(f"{deck_dir}: unexpected {relative.as_posix()} (not part of a package_windows.ps1 deployment)")
+        if path.suffix.lower() == ".exe" and relative.as_posix() != DECK_EXE_NAME:
+            raise SystemExit(f"{deck_dir}: unexpected executable {relative.as_posix()} in Deck "
+                             f"(FrontAPC ships {DECK_EXE_NAME} only; "
+                             "re-run package_windows.ps1 with dist/branding-frontapc.ini)")
         if len(relative.parts) == 2 and relative.parts[0] == "plugins" and path.name not in DECK_PLUGINS:
             raise SystemExit(f"{deck_dir}: unexpected KeelDeck plugin {path.name} (FrontAPC ships {', '.join(DECK_PLUGINS)} only)")
         if len(relative.parts) == 1 and path.name.lower() == "kbase_client.dll":
@@ -937,7 +942,7 @@ def write_build_manifest(target, version, args, archive_hashes, installer_path, 
         "frontsensorctrl.exe": args.fs_bin / "frontsensorctrl.exe",
         "frontsensor_paracmp.exe": args.fs_bin / "frontsensor_paracmp.exe",
         "python313.dll": args.python_dir / "python313.dll",
-        "KeelDeck.exe": args.deck_dir / "KeelDeck.exe",
+        DECK_EXE_NAME: args.deck_dir / DECK_EXE_NAME,
         "keeldeck_core.dll": args.deck_dir / "keeldeck_core.dll",
         "SoftSensorPlugin.dll": args.deck_dir / "plugins" / "SoftSensorPlugin.dll",
         "FrontSensor.exe": args.modeler_exe,
