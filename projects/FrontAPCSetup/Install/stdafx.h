@@ -31,4 +31,4 @@ using namespace DuiLib;
 
 #define COMPANYNAME L"FrontAPC"     // company name (OEM placeholder)
 #define PRODUCTNAME L"FrontAPC"     // product name
-#define APPEXENAME  L"KeelDeck.exe" // main program
+#define APPEXENAME  L"FrontAPC.exe" // main program

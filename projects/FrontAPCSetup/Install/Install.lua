@@ -50,7 +50,8 @@ local DEFAULT_SERVICE = "FrontAPC"
 -- menu, service description) is FrontAPC's own. PUBLISHER is a placeholder until the OEM names itself.
 local PUBLISHER = "FrontAPC"
 local PRODUCT_KEY = "Software\\FrontAPC" -- InstallPath, Version, ServiceName
-local DECK_EXE = "Deck\\KeelDeck.exe"
+local DECK_EXE = "Deck\\FrontAPC.exe"
+local LEGACY_DECK_EXE = "Deck\\KeelDeck.exe"
 local MODELER_EXE = "Modeler\\FrontSensor.exe"
 local UNINSTALL_EXE = "Uninstall\\UnInstall.exe"
 -- Start menu folder (under the common Programs) and the shortcuts this setup creates. Their paths
@@ -968,7 +969,7 @@ end
 -- open, leave the service running and report the problem before extraction can prompt for a retry.
 -- The programs of each component that may be running from the install path.
 local COMPONENT_PROGRAMS = {
-    ["FrontAPC.KeelDeck"] = {DECK_EXE},
+    ["FrontAPC.KeelDeck"] = {DECK_EXE, LEGACY_DECK_EXE},
     ["FrontAPC.Modeler"] = {MODELER_EXE},
     ["FrontAPC.Tools"] = {"Tools\\frontsensorctrl.exe", "Tools\\frontsensor_paracmp.exe"},
     -- What may still run from Host\ once the service has stopped: KeelHost (also as a worker), the
@@ -2456,10 +2457,11 @@ function RemoveRetiredKeelBaseHost()
     return true
 end
 
--- Removes retired KeelBasePlugin.dll and Deck\kbase_client.dll left behind by earlier FrontAPC
--- builds when upgrading KeelDeck in place. Returns true, or false after ErrorHint.
+-- Removes retired KeelBasePlugin.dll, Deck\kbase_client.dll, and the legacy Deck\KeelDeck.exe
+-- left behind by earlier FrontAPC builds when upgrading KeelDeck in place. Returns true, or false
+-- after ErrorHint.
 function RemoveRetiredKeelBaseDeck()
-    for _, rel in ipairs({KB_DECK_PLUGIN, KB_DECK_CLIENT}) do
+    for _, rel in ipairs({KB_DECK_PLUGIN, KB_DECK_CLIENT, LEGACY_DECK_EXE}) do
         local ok = RemoveRetiredPath(Join(_dirInstall, rel))
         if not ok then return false end
     end

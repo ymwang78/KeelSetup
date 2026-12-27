@@ -215,7 +215,8 @@ local COMPONENT_DIRS = {
 -- The programs of a component that may run from the install path; Host\'s once the service has
 -- stopped.
 local CLIENT_PROGRAMS = {
-    {"FrontAPC.KeelDeck", "Deck\\KeelDeck.exe"}, {"FrontAPC.Modeler", "Modeler\\FrontSensor.exe"},
+    {"FrontAPC.KeelDeck", "Deck\\FrontAPC.exe"}, {"FrontAPC.KeelDeck", "Deck\\KeelDeck.exe"},
+    {"FrontAPC.Modeler", "Modeler\\FrontSensor.exe"},
     {"FrontAPC.Tools", "Tools\\frontsensorctrl.exe"}, {"FrontAPC.Tools", "Tools\\frontsensor_paracmp.exe"},
 }
 -- Also stop legacy KeelBase guarded worker processes in case an installation predates the removal

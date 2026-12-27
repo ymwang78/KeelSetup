@@ -31,7 +31,7 @@ FrontAPC 以独立 OEM 厂家的产品发布，不挂在 KeelCon 名下。安装
 | Windows 服务 | 名 `FrontAPC`，显示名 `FrontAPC Server`，描述 `FrontAPC soft-sensor online server (FrontSensor engine).` |
 | 开始菜单 | `Programs\FrontAPC\`：FrontAPC、FrontSensor Modeler、Uninstall FrontAPC |
 | 桌面 | `FrontAPC.lnk`（KeelDeck）、`FrontSensor Modeler.lnk` |
-| KeelDeck 品牌（`dist/branding-frontapc.ini`） | 窗口标题 FrontAPC，QSettings 在 `HKCU\Software\FrontAPC\FrontAPC` |
+| KeelDeck 品牌（`dist/branding-frontapc.ini`） | 主程序名 `FrontAPC.exe`（PE 版本属性同步改写为 `FrontAPC`），窗口标题 FrontAPC，QSettings 在 `HKCU\Software\FrontAPC\FrontAPC` |
 | 安装界面 | 标题“FrontAPC 安装程序 / FrontAPC Setup”，图标和左上角 logo 暂用 FrontSensor 产品图标 |
 | 许可协议 | `Install/res/License.txt`（中文，GBK）、`UserLicense.txt`（英文），**占位文本** |
 
@@ -70,7 +70,8 @@ FrontAPC 以独立 OEM 厂家的产品发布，不挂在 KeelCon 名下。安装
     log\
   Data\                          KeelHost 的 projects_dir：fs01\（_config.zssm 等）、subvm.db
                                  （升级与卸载均保留；从旧版升级时已有的 Data\kbase01\ 也完整保留）
-  Deck\                          KeelDeck.exe、keeldeck_core.dll（无 KeelCon 登录）、Qt 运行时、
+  Deck\                          FrontAPC.exe（由 KeelDeck.exe 按品牌改名并改写 PE 版本属性）、
+                                 keeldeck_core.dll（无 KeelCon 登录）、Qt 运行时、
                                  plugins\SoftSensorPlugin.dll、branding.ini
   Modeler\                       FrontSensor.exe、Qt 运行时（windeployqt）、libQWT.dll、translations\
   Tools\                         frontsensorctrl.exe、frontsensor_paracmp.exe 及 zce 运行库
@@ -279,7 +280,7 @@ FrontAPC 不再内置 KeelBase（前后端与插件），需要时序历史库�
      `Host\modules\KeelBase\`、`030-kbase.xml` 与 `Deck\plugins\KeelBasePlugin.dll` 均原封不动，并提示先将自定义
      实例迁至独立片段文件（如 `040-custom.xml`）或修复后重试。
   2. 解压前停服并按路径结束旧版残留的 `Host\modules\KeelBase\guarded\release\keelbaseguard.exe` / `KeelHost.exe`
-     及 `Deck\KeelDeck.exe`；
+     及 `Deck\FrontAPC.exe` / 旧版 `Deck\KeelDeck.exe`；
   3. 仅当 `030-kbase.xml` 不存在、为空、或只含 `vmtype="KeelBase"` 实例时，才进入清理阶段：
      - 清理前若检测到旧 `Host\modules\KeelBase\` 或 `030-kbase.xml` 存在，先在 `HKLM\Software\FrontAPC` 持久化
        待清理标记 `KeelBaseRetireArchive`（记录当时的控制端口），确保即便后续遇到锁文件中断、解锁重跑时仍能
@@ -287,7 +288,7 @@ FrontAPC 不再内置 KeelBase（前后端与插件），需要时序历史库�
      - 清理前后一律用 `FilePathProbe` 确认路径状态（仅明确不存在时放行，属性查询报错时输出路径与 Win32 错误码），
        删除 `Host\modules\KeelBase\`、`Host\keelhost.d\030-kbase.xml`、`030-kbase.xml.template`、
        `030-kbase.xml.new`、`Host\kbase_server.json.template`，以及 `Deck\plugins\KeelBasePlugin.dll`、
-       `Deck\kbase_client.dll`；若任一路径查询失败或删不掉则报错中止、不启动服务。删除 `030-kbase.xml` 后，
+       `Deck\kbase_client.dll`、旧版 `Deck\KeelDeck.exe`；若任一路径查询失败或删不掉则报错中止、不启动服务。删除 `030-kbase.xml` 后，
        KeelHost 启动时不再报缺少 KeelBase 模块，并自动从 `Data\subvm.db` 清除 `autoadd=1` 的旧 `kbase01` 记录。
   4. **完整保留用户数据**：`Data\kbase01\`（含 `data\`、`license\`、`kbase_server.json`）及 `Data\` 下的所有内容
      在升级和卸载时均不删除、不修改，并在安装日志里记录保留路径。
@@ -495,8 +496,8 @@ tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest
   （`Export TaijiMPC5 Project`，FrontAPC 的品牌下不显示）、`keelcon.com` 常量。`Deck\license\SOURCE_DOWNLOADS.md`
   提到 `bin/x64/TaijiMPC6`，这是 KeelDeck 仓库的合规说明。这几处都要改 KeelDeck，安装包没动。
 - `Host\` 和 `Tools\` 里的 `libpq.dll`、`libintl-9.dll`、`libiconv-2.dll`（zce.dll 依赖）带着杭州泰极豫才软件有限公司的
-  Authenticode 签名，文件属性的“数字签名”页能看到。KeelHost.exe、zce.dll、KeelDeck.exe 等其余二进制不签名；
-  KeelDeck.exe 的版本资源是 KeelDeck，FrontSensor.exe 的是 ZJU / FRONT-Sensor。
+  Authenticode 签名，文件属性的“数字签名”页能看到。KeelHost.exe、zce.dll、FrontAPC.exe 等其余二进制不签名；
+  FrontAPC.exe 的版本资源已在打包时改写为 FrontAPC，FrontSensor.exe 的是 ZJU / FRONT-Sensor。
 - 实例端口 7845 被别的程序占着时，KeelHost 服务照常运行、fs01 起不来，也不会自己重试，安装仍报成功，只有实例日志里有
   `EADDRINUSE`。按 Owner 的决定，安装程序不加端口探测、不加新的失败条件；升级后按“fs01 的实例端口”里的“升级验收”核验 fs01。
 - Python 只有标准库：脚本沙箱只允许标准库模块，所以不带 TaijiMPC6 那份 WinPy313 的第三方包。

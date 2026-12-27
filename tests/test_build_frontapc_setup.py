@@ -35,7 +35,7 @@ class DeckCollectionTest(unittest.TestCase):
 
     def make_deck(self):
         deck = self.root / "deck"
-        required = ("KeelDeck.exe", "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf",
+        required = (builder.DECK_EXE_NAME, "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf",
                     "platforms/qwindows.dll", "license/README.md",
                     *(f"plugins/{n}" for n in builder.DECK_PLUGINS))
         for member in required:
@@ -45,12 +45,22 @@ class DeckCollectionTest(unittest.TestCase):
         return deck
 
     def test_deck_ships_softsensor_plugin_only(self):
+        self.assertEqual(builder.DECK_EXE_NAME, "FrontAPC.exe")
         self.assertEqual(builder.DECK_PLUGINS, ("SoftSensorPlugin.dll",))
         deck = self.make_deck()
         files = builder.collect_deck_files(deck)
+        self.assertIn("Deck/FrontAPC.exe", files)
+        self.assertNotIn("Deck/KeelDeck.exe", files)
         self.assertIn("Deck/plugins/SoftSensorPlugin.dll", files)
         self.assertNotIn("Deck/plugins/KeelBasePlugin.dll", files)
         self.assertNotIn("Deck/kbase_client.dll", files)
+
+    def test_collect_deck_files_refuses_legacy_keeldeck_exe(self):
+        deck = self.make_deck()
+        (deck / "KeelDeck.exe").write_bytes(b"x")
+        with self.assertRaises(SystemExit) as raised:
+            builder.collect_deck_files(deck)
+        self.assertIn("KeelDeck.exe", str(raised.exception.code))
 
     def test_collect_deck_files_refuses_keelbase_plugin_and_deck_kbase_client(self):
         deck = self.make_deck()
@@ -118,7 +128,7 @@ class ServerPackagingTest(unittest.TestCase):
         (py / "python313.dll").write_bytes(b"x")
         (py / "python3.dll").write_bytes(b"x")
         (py / "LICENSE.txt").write_text("")
-        for m in ("KeelDeck.exe", "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf",
+        for m in (builder.DECK_EXE_NAME, "keeldeck_core.dll", "libQWT.dll", "Qt6Core.dll", "qt.conf",
                   "platforms/qwindows.dll", "license/README.md", "plugins/SoftSensorPlugin.dll"):
             (deck / m).parent.mkdir(parents=True, exist_ok=True)
             (deck / m).write_bytes(b"x")
@@ -172,7 +182,9 @@ class DeckKeelConSignInTest(unittest.TestCase):
     def test_shipped_branding_accepts_nosignin_core_and_only_softsensor_plugin(self):
         self.check(NOSIGNIN_CORE, builder.DECK_BRANDING)
         text = builder.DECK_BRANDING.read_text(encoding="utf-8")
-        self.assertIn("Enabled=SoftSensorPlugin\n", text.replace("\r\n", "\n"))
+        lines = text.splitlines()
+        self.assertIn("ExeName=FrontAPC.exe", lines)
+        self.assertIn("Enabled=SoftSensorPlugin", lines)
         self.assertNotIn("KeelBasePlugin", text)
 
     def test_default_core_with_signin_is_refused(self):
