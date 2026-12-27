@@ -497,7 +497,8 @@ tests/test_hostvm_config.cpp                  框架的 HostVMSubvmTypes（gtest
   提到 `bin/x64/TaijiMPC6`，这是 KeelDeck 仓库的合规说明。这几处都要改 KeelDeck，安装包没动。
 - `Host\` 和 `Tools\` 里的 `libpq.dll`、`libintl-9.dll`、`libiconv-2.dll`（zce.dll 依赖）带着杭州泰极豫才软件有限公司的
   Authenticode 签名，文件属性的“数字签名”页能看到。KeelHost.exe、zce.dll、FrontAPC.exe 等其余二进制不签名；
-  FrontAPC.exe 的版本资源已在打包时改写为 FrontAPC，FrontSensor.exe 的是 ZJU / FRONT-Sensor。
+  FrontAPC.exe 的版本资源由 KeelDeck 的 `tools/package_windows.ps1` 在打包时按 `branding-frontapc.ini`
+  改写为 FrontAPC，FrontSensor.exe 的是 ZJU / FRONT-Sensor。
 - 实例端口 7845 被别的程序占着时，KeelHost 服务照常运行、fs01 起不来，也不会自己重试，安装仍报成功，只有实例日志里有
   `EADDRINUSE`。按 Owner 的决定，安装程序不加端口探测、不加新的失败条件；升级后按“fs01 的实例端口”里的“升级验收”核验 fs01。
 - Python 只有标准库：脚本沙箱只允许标准库模块，所以不带 TaijiMPC6 那份 WinPy313 的第三方包。

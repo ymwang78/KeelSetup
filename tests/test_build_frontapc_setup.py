@@ -60,7 +60,18 @@ class DeckCollectionTest(unittest.TestCase):
         (deck / "KeelDeck.exe").write_bytes(b"x")
         with self.assertRaises(SystemExit) as raised:
             builder.collect_deck_files(deck)
-        self.assertIn("KeelDeck.exe", str(raised.exception.code))
+        msg = str(raised.exception.code)
+        self.assertIn("KeelDeck.exe", msg)
+        self.assertIn("FrontAPC.exe", msg)
+
+    def test_collect_deck_files_refuses_nested_exe(self):
+        deck = self.make_deck()
+        (deck / "plugins" / "helper.exe").write_bytes(b"x")
+        with self.assertRaises(SystemExit) as raised:
+            builder.collect_deck_files(deck)
+        msg = str(raised.exception.code)
+        self.assertIn("plugins/helper.exe", msg)
+        self.assertIn("FrontAPC.exe", msg)
 
     def test_collect_deck_files_refuses_keelbase_plugin_and_deck_kbase_client(self):
         deck = self.make_deck()

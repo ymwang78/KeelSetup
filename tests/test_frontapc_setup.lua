@@ -607,6 +607,10 @@ local function reset(options)
     ui = {visible = {}, text = {}, selected = {}, enabled = {}, tab = 0}
     freeBytes = 100 * 1024 * MB
     for _, key in ipairs(options.installed or {}) do addFile(INSTALL .. "\\" .. MARKERS[key]) end
+    for path, text in pairs(options.files or {}) do
+        addFile(path)
+        if type(text) == "string" then contents[lower(path)] = text end
+    end
     for _, res in ipairs(options.missing or {}) do missing[res] = true end
     if options.sharedRoot ~= false then setReg(SHARED_KEY, "InstallPath", options.sharedRoot or ROOT) end
     -- A recorded installation has its install id, the matching marker (options.marker = false:
@@ -1642,6 +1646,7 @@ check(QueryByKey("UninstallError"):find("FA2", 1, true) and exists(HOST .. "\\Ke
       "other service name recorded: nothing deleted, record kept")
 check(#commands == 0 and QueryByKey("RecordError") ~= "", "nothing stopped; the native host is told before it starts")
 
+-- Our service with the online service unrecorded: inconsistent, nothing deleted.
 uninstall({installed = ALL, recorded = {"Common.Runtime", "FrontAPC.KeelDeck"},
            services = {FrontAPC = {"running", HOST .. "\\KeelHost.exe"}}})
 check(QueryByKey("UninstallError"):find("FrontAPC.Server", 1, true) and exists(INSTALL .. "\\Deck\\FrontAPC.exe"),
@@ -2339,6 +2344,29 @@ install({args = {s = true}, installed = ALL, recorded = ALL, services = FRONTAPC
 check(runSetup() == false and unzipped == nil and (errors[#errors] or ""):find("KeelDeck.exe", 1, true)
       and commandAt("service stop") == nil,
       "running legacy Deck\\KeelDeck.exe that cannot be closed aborts before extraction")
+
+-- Upgrading a legacy install that only has Deck\KeelDeck.exe (no Deck\FrontAPC.exe yet):
+-- RefreshInstalledComponents recognizes it as installed, and when FrontAPC.KeelDeck is
+-- not selected (e.g. Modeler-only update), legacy Deck\KeelDeck.exe is neither stopped nor removed.
+install({args = {s = true, components = "FrontAPC.Modeler"},
+         installed = {"Common.Runtime", "FrontAPC.Server", "FrontAPC.Modeler"},
+         recorded = ALL, services = FRONTAPC,
+         files = {[LEGACY_DECK_EXE_PATH] = "old-exe"}})
+check(ComponentPresent("FrontAPC.KeelDeck") == true
+      and runSetup() == true
+      and commandAt("stop " .. LEGACY_DECK_EXE_PATH) == nil
+      and exists(LEGACY_DECK_EXE_PATH)
+      and not exists(DECK_EXE_PATH),
+      "legacy-only Deck\\KeelDeck.exe is detected as installed and stays untouched when FrontAPC.KeelDeck is not selected")
+
+-- Uninstalling an older installation where legacy Deck\KeelDeck.exe cannot be closed fails before stopping service.
+uninstall({installed = ALL, recorded = ALL, services = FRONTAPC,
+           files = {[LEGACY_DECK_EXE_PATH] = "old-exe"},
+           stopErrors = {[LEGACY_DECK_EXE_PATH] = 5}})
+check(QueryByKey("UninstallError"):find("KeelDeck.exe", 1, true)
+      and commandAt("service stop") == nil
+      and exists(LEGACY_DECK_EXE_PATH),
+      "uninstall refuses when legacy Deck\\KeelDeck.exe cannot be closed: " .. QueryByKey("UninstallError"))
 
 -- FileFingerprint itself, on real files (FNV-1a 32-bit test vectors; build_FrontAPCSetup.py's
 -- file_fingerprint() is tested with the same ones).

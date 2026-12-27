@@ -530,8 +530,9 @@ def collect_deck_files(deck_dir):
         if len(relative.parts) > 1 and (relative.parts[0] not in DECK_SUBDIRS
                                         or (len(relative.parts) > 2 and relative.parts[0] != "license")):
             raise SystemExit(f"{deck_dir}: unexpected {relative.as_posix()} (not part of a package_windows.ps1 deployment)")
-        if len(relative.parts) == 1 and path.suffix.lower() == ".exe" and path.name != DECK_EXE_NAME:
-            raise SystemExit(f"{deck_dir}: unexpected executable {path.name} in Deck (FrontAPC ships {DECK_EXE_NAME} only; "
+        if path.suffix.lower() == ".exe" and relative.as_posix() != DECK_EXE_NAME:
+            raise SystemExit(f"{deck_dir}: unexpected executable {relative.as_posix()} in Deck "
+                             f"(FrontAPC ships {DECK_EXE_NAME} only; "
                              "re-run package_windows.ps1 with dist/branding-frontapc.ini)")
         if len(relative.parts) == 2 and relative.parts[0] == "plugins" and path.name not in DECK_PLUGINS:
             raise SystemExit(f"{deck_dir}: unexpected KeelDeck plugin {path.name} (FrontAPC ships {', '.join(DECK_PLUGINS)} only)")
