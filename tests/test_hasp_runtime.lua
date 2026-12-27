@@ -76,9 +76,11 @@ for _, script in ipairs({"projects/TaijiMPC/Install/Install.lua", "projects/Taij
         assert(#logs == 1 and logs[1]:find(installer, 1, true), "log the missing driver installer once")
         count = count + 1
         -- haspdinst failed: no version afterwards, so setup must not claim the driver.
-        for _, failed in ipairs({"none", "empty"}) do
+        -- A failed upgrade leaves the old version: logged, and not recorded either.
+        for _, failed in ipairs({"none", "empty", "8.41"}) do
             present, installed, commands, logs, marker = true, nil, {}, {}, nil
-            after = failed == "empty" and "" or nil
+            after = failed
+            if failed == "none" then after = nil elseif failed == "empty" then after = "" else installed = failed end
             InstallHaspRuntime()
             assert(#commands == 1 and commands[1] == haspdinst, "failed install " .. failed)
             assert(marker == nil, "a failed install must not be recorded: " .. failed)

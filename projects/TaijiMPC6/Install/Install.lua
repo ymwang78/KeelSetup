@@ -5450,7 +5450,7 @@ local function VersionOlderThan(version, minimum)
 end
 
 -- The Sentinel run-time this machine has, nil or "" when it has none.
-function InstalledHaspRuntime()
+local function InstalledHaspRuntime()
     return installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer", "DrvPkgVersion")
 end
 
@@ -5473,9 +5473,10 @@ function InstallHaspRuntime()
     -- says that setup put it on a machine that had none. When haspdinst failed there is still no
     -- version: another program may install the run-time later, and it must stay then.
     local now = InstalledHaspRuntime()
-    if now == nil or now == "" then
-        installx.LogPrint("Sentinel run-time not installed: no version after haspdinst")
-    elseif installed == nil or installed == "" then
+    if VersionOlderThan(now, HASP_RUNTIME_VERSION) then
+        installx.LogPrint("Sentinel run-time not installed, version after haspdinst: " .. tostring(now))
+    end
+    if (installed == nil or installed == "") and now ~= nil and now ~= "" then
         installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC6", "HaspRuntime", HASP_RUNTIME_VERSION)
     end
 end
