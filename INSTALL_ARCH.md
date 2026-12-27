@@ -152,7 +152,7 @@ rootKey 枚举：0=HKCR, 1=HKCU, 2=HKLM, 3=HKU, 4=HKCC
             ├─ 94%  GBDA_Install_Prereq_x86.msi（OPC DA，注册表判断跳过）
             ├─ 95%  GBDA_Install_Prereq_x64.msi（OPC DA x64，注册表判断跳过）
             ├─ 96%  TaiJiOPCSim.exe -RegServer + 手动写 COM 类别与 DCOM 身份（AppID，RunAs=Interactive User）注册表（RegisterTaiJiOPCSim()；没装 TaiJiOPCSim 就跳过）
-            ├─ 96%  haspdinst.exe -install -nomsg（Sentinel LDK 运行时，已装版本低于 10.33 或读不到才安装）
+            ├─ 96%  haspdinst.exe -install -nomsg（Sentinel LDK 运行时，已装版本低于 10.33 或读不到才安装；TaijiMPC6 在选了辨识组件或 TaijiHost6 服务时才装。机器上原来没有驱动、由安装程序装上的，才在注册表记 `HaspRuntime`，卸载时只卸有这个记录的）
             ├─ 97%  写注册表（InstallPath、APPPath、Version、PythonEnv）× HKLM + WOW6432Node
             ├─ 97%  创建桌面快捷方式（TaiJiMPC5.lnk、TaiJiMPC6.lnk）
             ├─ 97%  创建开始菜单快捷方式
