@@ -5464,6 +5464,11 @@ function InstallHaspRuntime()
         return
     end
     installx.ProcessExecute("\"" .. installer .. "\" -install -nomsg")
+    -- Other protected software shares this run-time. The uninstaller removes it only when this value
+    -- says that setup put it on a machine that had none.
+    if installed == nil or installed == "" then
+        installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC6", "HaspRuntime", HASP_RUNTIME_VERSION)
+    end
 end
 
 -- The x64 VC++ runtime this machine has, as "major.minor.build", or nil when it has none or the

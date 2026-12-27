@@ -1,7 +1,7 @@
 -- Run from the repository root: lua tests/test_hasp_runtime.lua
 local installed, commands
 local installer = "C:\\TaijiControl\\Common\\hasp\\haspdinst.exe"
-local present, logs = true, {}
+local present, logs, marker = true, {}, nil
 installx = {
     FilePathExists = function(path)
         assert(path == installer, path)
@@ -15,6 +15,11 @@ installx = {
     end,
     ProcessExecute = function(command) table.insert(commands, command) end,
     LogPrint = function(message) table.insert(logs, message) end,
+    RegSetValue = function(root, path, key, value)
+        assert(root == HRootKey.HKEY_LOCAL_MACHINE)
+        assert(path == "Software\\TaijiControl\\TaiJiMPC6" and key == "HaspRuntime")
+        marker = value
+    end,
 }
 HRootKey = {HKEY_LOCAL_MACHINE = 0x80000002}
 local haspdinst = "\"" .. installer .. "\" -install -nomsg"
@@ -47,7 +52,7 @@ for _, script in ipairs({"projects/TaijiMPC/Install/Install.lua", "projects/Taij
     assert(loadfile(script))()
     present = true
     for _, case in ipairs(cases) do
-        installed, commands = case[1], {}
+        installed, commands, marker = case[1], {}, nil
         InstallHaspRuntime()
         local label = script .. " " .. tostring(case[1])
         if case[2] then
@@ -55,12 +60,15 @@ for _, script in ipairs({"projects/TaijiMPC/Install/Install.lua", "projects/Taij
         else
             assert(#commands == 0, label)
         end
+        -- TaijiMPC6 records the driver only when the machine had none.
+        local none = case[1] == nil or case[1] == ""
+        assert(marker == (none and script:find("TaijiMPC6", 1, true) and "10.33" or nil), "marker " .. label)
         count = count + 1
     end
     if script == "projects/TaijiMPC6/Install/Install.lua" then
-        present, installed, commands, logs = false, nil, {}, {}
+        present, installed, commands, logs, marker = false, nil, {}, {}, nil
         InstallHaspRuntime()
-        assert(#commands == 0, "missing driver installer must not run")
+        assert(#commands == 0 and marker == nil, "missing driver installer must not run")
         assert(#logs == 1 and logs[1]:find(installer, 1, true), "log the missing driver installer once")
         count = count + 1
     end

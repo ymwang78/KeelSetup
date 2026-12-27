@@ -1103,6 +1103,7 @@ local function runUninstall(opts)
     for _, p in ipairs(opts.files or {}) do
         files[lower(p)] = true
     end
+    registry["software\\taijicontrol\\taijimpc6"] = {haspruntime = opts.ownDriver}
     assert(loadfile("projects/TaijiMPC6/UnInstall/res/UnInstall.lua"))()
     OnInitialize()
     return PreSetup()
@@ -1187,18 +1188,19 @@ do
     RunDataCollectorBatch = original
 end
 
--- The driver installer is unpacked with the runtime. Remove the driver only where setup installed it, and
--- keep it for a TaijiMPC5 that shares the directory.
+-- The driver installer is unpacked on every machine, and other software may use the driver. Remove it only
+-- when setup put it on a machine that had none, and keep it for a TaijiMPC5 that shares the directory.
 do
     local driver, host = ROOT .. "\\Common\\hasp\\haspdinst.exe", ROOT .. "\\TaijiHost6\\TaijiHost.exe"
     for _, case in ipairs({
         {{driver}, false, "simulator only"},
-        {{driver, host}, true, "TaijiHost6"},
-        {{driver, ROOT .. "\\Common\\Ident32"}, true, "identification"},
-        {{host}, false, "no driver installer"},
-        {{driver, host, ROOT .. "\\TaijiHost5\\TaijiHost.exe"}, false, "shared with TaijiMPC5"},
+        {{driver, host}, true, "installed by setup", "10.33"},
+        {{driver, host}, false, "TaijiHost6, driver was there before"},
+        {{driver, ROOT .. "\\Common\\Ident32"}, false, "identification, driver was there before"},
+        {{host}, false, "no driver installer", "10.33"},
+        {{driver, host, ROOT .. "\\TaijiHost5\\TaijiHost.exe"}, false, "shared with TaijiMPC5", "10.33"},
     }) do
-        check(runUninstall({files = case[1]}) ~= false, "uninstall runs: " .. case[3])
+        check(runUninstall({files = case[1], ownDriver = case[4]}) ~= false, "uninstall runs: " .. case[3])
         check(hasCommand('haspdinst.exe" -r -kp -nomsg') == case[2], "driver removal: " .. case[3])
     end
 end
