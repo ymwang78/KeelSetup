@@ -2,6 +2,7 @@
 local installed, commands
 local installer = "C:\\TaijiControl\\Common\\hasp\\haspdinst.exe"
 local present, logs, marker = true, {}, nil
+local after  -- DrvPkgVersion once haspdinst has run
 installx = {
     FilePathExists = function(path)
         assert(path == installer, path)
@@ -13,7 +14,10 @@ installx = {
         assert(key == "DrvPkgVersion")
         return installed
     end,
-    ProcessExecute = function(command) table.insert(commands, command) end,
+    ProcessExecute = function(command)
+        table.insert(commands, command)
+        installed = after
+    end,
     LogPrint = function(message) table.insert(logs, message) end,
     RegSetValue = function(root, path, key, value)
         assert(root == HRootKey.HKEY_LOCAL_MACHINE)
@@ -52,7 +56,7 @@ for _, script in ipairs({"projects/TaijiMPC/Install/Install.lua", "projects/Taij
     assert(loadfile(script))()
     present = true
     for _, case in ipairs(cases) do
-        installed, commands, marker = case[1], {}, nil
+        installed, after, commands, marker = case[1], "10.33", {}, nil
         InstallHaspRuntime()
         local label = script .. " " .. tostring(case[1])
         if case[2] then
@@ -71,6 +75,16 @@ for _, script in ipairs({"projects/TaijiMPC/Install/Install.lua", "projects/Taij
         assert(#commands == 0 and marker == nil, "missing driver installer must not run")
         assert(#logs == 1 and logs[1]:find(installer, 1, true), "log the missing driver installer once")
         count = count + 1
+        -- haspdinst failed: no version afterwards, so setup must not claim the driver.
+        for _, failed in ipairs({"none", "empty"}) do
+            present, installed, commands, logs, marker = true, nil, {}, {}, nil
+            after = failed == "empty" and "" or nil
+            InstallHaspRuntime()
+            assert(#commands == 1 and commands[1] == haspdinst, "failed install " .. failed)
+            assert(marker == nil, "a failed install must not be recorded: " .. failed)
+            assert(#logs == 1 and logs[1]:find("not installed", 1, true), "log the failed install: " .. failed)
+            count = count + 1
+        end
     end
 end
 print("HASP run-time installer: " .. count .. " cases passed")

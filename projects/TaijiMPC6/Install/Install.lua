@@ -5449,6 +5449,11 @@ local function VersionOlderThan(version, minimum)
     return false
 end
 
+-- The Sentinel run-time this machine has, nil or "" when it has none.
+function InstalledHaspRuntime()
+    return installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer", "DrvPkgVersion")
+end
+
 -- Older packages without the identification archive may lack the driver installer.
 -- Runs haspdinst unless the installed run-time is already HASP_RUNTIME_VERSION or newer. Treating an
 -- unreadable version as too old is safe: haspdinst itself does not downgrade a newer run-time.
@@ -5458,15 +5463,19 @@ function InstallHaspRuntime()
         installx.LogPrint("Skip Sentinel run-time, installer missing: " .. installer)
         return
     end
-    local installed = installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE, "SOFTWARE\\Aladdin Knowledge Systems\\HASP\\Driver\\Installer", "DrvPkgVersion")
+    local installed = InstalledHaspRuntime()
     if not VersionOlderThan(installed, HASP_RUNTIME_VERSION) then
         installx.LogPrint("Skip Sentinel run-time, " .. installed .. " already installed")
         return
     end
     installx.ProcessExecute("\"" .. installer .. "\" -install -nomsg")
     -- Other protected software shares this run-time. The uninstaller removes it only when this value
-    -- says that setup put it on a machine that had none.
-    if installed == nil or installed == "" then
+    -- says that setup put it on a machine that had none. When haspdinst failed there is still no
+    -- version: another program may install the run-time later, and it must stay then.
+    local now = InstalledHaspRuntime()
+    if now == nil or now == "" then
+        installx.LogPrint("Sentinel run-time not installed: no version after haspdinst")
+    elseif installed == nil or installed == "" then
         installx.RegSetValue(HRootKey.HKEY_LOCAL_MACHINE, "Software\\TaijiControl\\TaiJiMPC6", "HaspRuntime", HASP_RUNTIME_VERSION)
     end
 end
