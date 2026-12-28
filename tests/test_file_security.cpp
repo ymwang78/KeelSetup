@@ -760,6 +760,46 @@ TEST_F(SecureDirectoryFixture, RestrictedUserAfterRestore) {
     CloseHandle(restricted);
 }
 
+// TaiJiDataClient\config.ini: the directory inherits from the root, as Windows made it or after
+// earlier hardening was undone, and Users may change this one file and no other.
+TEST_F(SecureDirectoryFixture, UsersModifyOneInheritingFile) {
+    setSecurity(base, L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x6;;;BU)",
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
+    HANDLE user = ordinaryUser();
+    for (bool hardenedBefore : {false, true}) {
+        const auto dir = base + (hardenedBefore ? L"\\upgraded" : L"\\fresh");
+        const auto config = dir + L"\\config.ini", exe = dir + L"\\DataCollector.exe";
+        writeFile(config);
+        writeFile(exe);
+        if (hardenedBefore) {
+            ASSERT_TRUE(secureDirectory(dir, true).ok);
+            ASSERT_EQ(restoreInheritance(dir).restored, 1);
+        }
+        auto canWrite = [&](const std::wstring& path) {
+            if (!ImpersonateLoggedOnUser(user)) return false;
+            HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+            RevertToSelf();
+            if (file == INVALID_HANDLE_VALUE) return false;
+            CloseHandle(file);
+            return true;
+        };
+        EXPECT_FALSE(canWrite(config));
+        const auto dirBefore = daclSddl(dir), exeBefore = daclSddl(exe), configBefore = daclSddl(config);
+        const int entries = summarize(config).total;
+        for (int run = 0; run < 2; ++run)
+            ASSERT_TRUE(allowUsersModify(config, false).ok);
+        EXPECT_EQ(summarize(config).total, entries + 1);  // the second run adds nothing
+        // The same flags and inherited entries, behind the new one.
+        const auto flags = configBefore.find(L'(');
+        EXPECT_EQ(daclSddl(config), configBefore.substr(0, flags) + L"(A;;0x1301bf;;;BU)" + configBefore.substr(flags));
+        EXPECT_EQ(daclSddl(dir), dirBefore);
+        EXPECT_EQ(daclSddl(exe), exeBefore);
+        EXPECT_TRUE(canWrite(config));
+        EXPECT_FALSE(canWrite(exe));
+    }
+    CloseHandle(user);
+}
+
 // A user can copy the DACL onto a directory of their own, but not its owner.
 TEST_F(SecureDirectoryFixture, HardenedLookalikeOfAnotherUserIsLeftAlone) {
     const auto dir = base + L"\\lookalike";

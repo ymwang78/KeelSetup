@@ -989,6 +989,29 @@ do
     count = count + 1
 end
 
+-- The config.ini of TaiJiDataClient is opened to the users after the extraction, not before: on an
+-- upgrade, which keeps the file, and with the collector running, whose directory is not extracted.
+for _, collector in ipairs({"stopped", "running"}) do
+    local client = "C:\\TaijiControl\\TaiJiDataClient"
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {"C:\\TaijiControl", "C:\\TaijiControl\\WinPy313", "C:\\TaijiControl\\WinPy313\\python\\python313.dll",
+                 client, client .. "\\config.ini"},
+        registry = {["SYSTEM\\CurrentControlSet\\Services\\TaiJiDataCollector"] = {ImagePath = "\"" .. client .. "\\bin\\nssm.exe\""}},
+        services = {TaiJiDataCollector = collector},
+    })
+    local function opened()
+        local n = 0
+        for _, item in ipairs(state.allowed or {}) do if item == client .. "\\config.ini file" then n = n + 1 end end
+        return n
+    end
+    env.StartSetup()
+    assert(#state.unzipCalls == 1 and opened() == 0, "not before the extraction")
+    assert(listContains(state.unzipCalls[1].skip, client:match("[^\\]+$") .. (collector == "running" and "" or "\\config.ini")))
+    env.PostSetup()
+    assert(opened() == 1, collector .. ": opened after the extraction")
+    count = count + 1
+end
+
 ----------------------------------------------------------------------------------------------------
 -- 8. Install: PostSetup does NOT run install_python_env.bat, writes WinPy313 PythonEnv,
 --    skips install_taijiopcsim.bat if TaiJiOPCSim service already exists, and installs & starts
