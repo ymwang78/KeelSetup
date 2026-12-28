@@ -5770,6 +5770,8 @@ local function RunPostSetupBody()
     _hostConfirmedRegistration = nil
     _hostFragmentRound = nil
 
+    AllowDataClientWrites(_dirCompany)
+
     local keelhost = ComponentSelected("TaijiMPC.KeelHost")
     local client = ComponentSelected("TaijiMPC.TaijiMPC6")
     local winpy = ComponentSelected("Common.WinPy313")

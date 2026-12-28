@@ -23,6 +23,7 @@
 | TaiJiDataSvc、TaiJiDataClient（含 log）、TaiJiPYSim | 第三方：发布服务器官方包原样打包 | 不设置权限，继承安装根目录 |
 | TaiJiDataSvc\data | 数据库目录（密码哈希、pg_hba.conf） | 例外：首次安装时设为普通用户不可读；已有的保持现有权限（恢复加固过的根目录之前也会设为不可读） |
 | Common、Uninstall、WinPy313、Tools、TaijiHost6、TaijiMPC6、迁移中的 HostVM / KeelHost、现场在 keelhost.xml 里改到安装根目录下其他位置的宿主工程目录 | 按自研处理（含混装目录） | MPC6 安装包加固：关闭继承，SYSTEM / Administrators 完全控制，Users 只读；keelhost.d、hostvm.d 不给 Users 任何权限 |
+| TaiJiDataClient\config.ini | DataCollector 以当前用户身份保存采集配置 | 例外：两个安装包每次安装（不论选了哪些组件）都在解压后给 Users 加“修改”权限。只放开这一个文件，TaiJiDataClient 目录和其他文件仍按继承；文件不在时不新建，以免空文件被当成现场配置、下次安装不再放官方文件 |
 | TaiJiMPC5\TaiJiMPC.ini、TaiJiMPC5\log | 客户端以当前用户身份写的配置和日志 | 例外：MPC5 安装包每次安装都给 Users 加“修改”权限，没有就新建。TaiJiMPC5 目录本身不放开，普通用户仍不能往里放 DLL |
 | TaijiHost5、迁移中的 HostVM5 | 自研 | MPC5 安装包按同样方式加固 |
 | TaiJiMPC5_Projects | TaijiHost5 以 SYSTEM 身份加载的工程 | MPC5 安装包每次安装时加固，里面有普通用户的文件就拒绝安装 |
@@ -39,6 +40,6 @@
 - TaiJiMPC_Projects：旧安装包留下的加固先恢复为继承，再放开给 Users；不存在时，MPC5 安装包和选了 TaijiHost6 或 TaijiMPC6 客户端的 MPC6 安装包会新建它。它是链接时不改权限，里面的链接、硬链接和现场单独关闭了继承的子项也不改；失败只记日志。
 - 旧安装包加固 TaiJiDataSvc 中途中断、连 Users 只读都没有恢复的，保持原样，以免露出 data。
 
-Windows Server 默认不允许普通用户修改管理员创建的文件，因此恢复继承后，普通权限的 DataCollector 仍不能改写安装包解压出来的 config.ini。在 Windows Server 上请以管理员身份运行 DataCollector。
+Windows Server 默认不允许普通用户修改管理员创建的文件，恢复继承后普通权限的 DataCollector 仍改不了安装包解压出来的 config.ini，因此两个安装包都单独放开它。TaiJiDataCollector 服务以 LocalSystem 身份读取同一个文件，也就是说普通用户可以改变服务的采集配置和日志目录。
 
 官方 config.ini 没有填写 tag_csv_path，TaiJiDataCollector 服务注册后采集程序会立即退出，NSSM 随后把服务置为“已暂停”并定时重试。安装程序把这种状态视为服务已注册并运行，只在日志里提示；现场填好 tag_csv_path 并重启服务后即开始采集。

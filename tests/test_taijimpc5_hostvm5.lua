@@ -346,20 +346,25 @@ end
 local count = 0
 
 -- The client writes its .ini and log as an ordinary user: PostSetup, after the archive was unpacked,
--- opens exactly these two. A failure is logged and does not stop the setup.
-for _, denied in ipairs({false, true}) do
-    local env, state = loadScript(INSTALL_SCRIPT, {files = {"C:\\TaijiControl"}})
+-- opens exactly these two, and the config.ini of an installed TaiJiDataClient, running or not. A
+-- failure is logged and does not stop the setup.
+for _, case in ipairs({{}, {denied = true}, {collector = "stopped"}, {collector = "running"}, {collector = "stopped", denied = true}}) do
+    local denied, config = case.denied, "C:\\TaijiControl\\TaiJiDataClient\\config.ini"
+    local files = {"C:\\TaijiControl"}
+    if case.collector then table.insert(files, config) end
+    local env, state = loadScript(INSTALL_SCRIPT, {files = files, services = {TaiJiDataCollector = case.collector}})
     state.denyAllow = denied
     env.OnInitialize()
     pcall(env.PostSetup)
     local dir = "C:\\TaijiControl\\TaiJiMPC5\\"
-    assert(#state.allowed == 2 and state.allowed[1] == dir .. "TaiJiMPC.ini file" and state.allowed[2] == dir .. "log dir",
+    assert(#state.allowed == (case.collector and 3 or 2) and state.allowed[1] == dir .. "TaiJiMPC.ini file"
+           and state.allowed[2] == dir .. "log dir" and state.allowed[3] == (case.collector and config .. " file" or nil),
            table.concat(state.allowed, "; "))
     local warnings = 0
     for _, line in ipairs(state.logs) do
-        if line:find("WARNING: TaiJiMPC5 users cannot write", 1, true) then warnings = warnings + 1 end
+        if line:find("WARNING: Users cannot write", 1, true) then warnings = warnings + 1 end
     end
-    assert(warnings == (denied and 2 or 0), "warnings " .. warnings)
+    assert(warnings == (denied and #state.allowed or 0), "warnings " .. warnings)
     assert(#state.progress > 0 and state.progress[#state.progress].pct == 94, "setup went on")
     count = count + 1
 end
