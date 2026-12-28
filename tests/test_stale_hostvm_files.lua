@@ -55,6 +55,7 @@ installx = setmetatable({
 })
 HRootKey = {HKEY_LOCAL_MACHINE = 2}
 ErrorHint = function(message) table.insert(errors, message) end
+AllowDataClientWrites = function() end  -- install_base.lua
 assert(loadfile("projects/TaijiMPC6/Install/Install.lua"))()
 ResetInstallPath(ROOT)
 
@@ -150,6 +151,7 @@ ComponentSelected = function(key) return key == "TaijiMPC.KeelHost" end
 InstallHostConfig = function() return true end
 InstallHostFragments = function() return true end
 assert(PostSetup() == false)
+assert(#errors == 1 and errors[1]:find(STALE, 1, true), "stopped at the stale file: " .. tostring(errors[1]))
 assert(#calls == 0, "PostSetup went on: " .. table.concat(calls, ", "))
 count = count + 1
 

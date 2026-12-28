@@ -38,8 +38,7 @@ installx = {
     end,
     FilePathRestoreInheritance = function(path) table.insert(calls, "restore " .. path) return 1, nil, 0 end,
     FilePathAllowUsersModify = function(path, directory)
-        assert(directory == true)
-        table.insert(calls, "open " .. path)
+        table.insert(calls, (directory and "open " or "open file ") .. path)
         if refused == path then return false, path, 4390 end
         return true
     end,
@@ -115,5 +114,13 @@ for _, case in ipairs({{true, true, "restore " .. PROJECTS .. ",open " .. PROJEC
     present, refused, calls = {[PROJECTS] = case[1]}, case[4], {}
     OpenProjectsDirectory(ROOT, case[2])
     assert(table.concat(calls, ",") == case[3], table.concat(calls, ","))
+end
+
+-- TaiJiDataClient\\config.ini: that one file, when it is there; a failure is logged.
+local CONFIG = ROOT .. "\\TaiJiDataClient\\config.ini"
+for _, case in ipairs({{true, "open file " .. CONFIG}, {false, ""}, {true, "open file " .. CONFIG .. ",warning", CONFIG}}) do
+    present, refused, calls = {[CONFIG] = case[1]}, case[3], {}
+    AllowDataClientWrites(ROOT)
+    assert(table.concat(calls, ",") == case[2], table.concat(calls, ","))
 end
 print("Install permissions passed")

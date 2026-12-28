@@ -83,10 +83,9 @@ installx = {
         if restoreFails then return 0, path, 5 end
         return 1, nil, 0
     end,
-    -- Recorded as "open <path>".
+    -- Recorded as "open <path>", " file" for a file.
     FilePathAllowUsersModify = function(path, directory)
-        assert(directory == true, path)
-        table.insert(commands, "open " .. path)
+        table.insert(commands, "open " .. path .. (directory and "" or " file"))
         if unsafe[lower(path)] then return false, path, 4390 end
         files[lower(path)] = true
         return true
@@ -342,6 +341,23 @@ check(indexOf("secure " .. ROOT .. "\\MyProjects") < indexOf("service install Ta
 scenario()
 StartSetup()
 check(secured() == ALL_DIRS, "existing root not secured: " .. secured())
+
+-- The config.ini of an installed TaiJiDataClient, selected or not, is opened to Users once the archive
+-- is extracted: that file alone, and only when it is there. A refusal does not stop the setup.
+local CONFIG = ROOT .. "\\TaiJiDataClient\\config.ini"
+for _, case in ipairs({{"DataService.Client", true}, {"Tool.RUS", true}, {"Tool.RUS", false}, {"DataService.Client", true, true}}) do
+    local components, present, refused = case[1], case[2], case[3]
+    scenario({installed = {"Common.Runtime", "DataService.Client"}, args = {components = components}, unsafe = refused and {CONFIG} or nil})
+    files[lower(CONFIG)] = present
+    StartSetup()
+    check(unzipped ~= nil and count_of("open " .. CONFIG .. " file") == 0, components .. ": not before the extraction")
+    check(PostSetup() == true and count_of("open " .. CONFIG .. " file") == (present and 1 or 0), components .. ": config.ini opened")
+    for _, command in ipairs(commands) do
+        check(not (command:match("^open ") or command:match("^secure ")) or not command:find("TaiJiDataClient", 1, true)
+              or command == "open " .. CONFIG .. " file", "nothing else opened: " .. command)
+    end
+    check((table.concat(logs, "\n"):find("WARNING: Users cannot write " .. CONFIG, 1, true) ~= nil) == (refused == true), "refusal logged")
+end
 
 -- Every run undoes earlier versions' hardening of the third-party directories, selected or not, and
 -- of nothing else; a failure is logged and the installation goes on.

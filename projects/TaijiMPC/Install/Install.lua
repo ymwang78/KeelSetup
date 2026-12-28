@@ -1158,12 +1158,8 @@ end
 -- projects, language) and log\TaijiMPC-*.log. Only they are opened, after the archive has written
 -- the .ini; in the directory itself users still cannot place a DLL.
 local function AllowClientWrites()
-    for _, item in ipairs({{"TaiJiMPC.ini", false}, {"log", true}}) do
-        local ok, problem, code = installx.FilePathAllowUsersModify(_dirExeHomeDir .. "\\" .. item[1], item[2])
-        if not ok then
-            installx.LogPrint("WARNING: TaiJiMPC5 users cannot write " .. tostring(problem) .. ", error " .. tostring(code))
-        end
-    end
+    AllowClientWrite(_dirExeHomeDir .. "\\TaiJiMPC.ini", false)
+    AllowClientWrite(_dirExeHomeDir .. "\\log", true)
 end
 
 -- Installers before TaijiHost5 shipped TaiJiMPC.ini with the host's port at 36001; TaijiHost5
@@ -1218,6 +1214,7 @@ end
 
 local function FinishHostSetup()
     AllowClientWrites()
+    AllowDataClientWrites(_dirCompany)
     if not _installWinPy313 and not CheckMpc5Python() then
         return false
     end

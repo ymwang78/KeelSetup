@@ -144,6 +144,25 @@ function OpenProjectsDirectory(root, create)
     end
 end
 
+-- Lets Users modify one file, or one directory and what is in it, that a program run by an ordinary
+-- user writes; what is around it stays as it is. A failure is logged and does not stop the setup.
+function AllowClientWrite(path, directory)
+    local ok, problem, code = installx.FilePathAllowUsersModify(path, directory)
+    if not ok then
+        installx.LogPrint("WARNING: Users cannot write " .. tostring(problem) .. ", error " .. tostring(code))
+    end
+end
+
+-- DataCollector, run by an ordinary user, saves its settings in the config.ini delivered beside it.
+-- An administrator's setup extracted that file, so on Windows Server the inherited permissions do
+-- not let Users change it. Runs after the extraction, on every setup, selected or not: earlier ones
+-- left the file closed. Only this file is opened. A missing one is not created: an empty config.ini
+-- would count as the site's own and keep the next setup from delivering the real one.
+function AllowDataClientWrites(root)
+    local config = root .. "\\TaiJiDataClient\\config.ini"
+    if installx.FilePathExists(config) then AllowClientWrite(config, false) end
+end
+
 -- True when TaiJiDataSvc is there, except for the empty directory a setup that failed before
 -- extracting it left (PrepareDataServiceDirectory). One that cannot be listed counts as installed:
 -- it may hold a database.
