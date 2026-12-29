@@ -163,6 +163,28 @@ function AllowDataClientWrites(root)
     if installx.FilePathExists(config) then AllowClientWrite(config, false) end
 end
 
+-- TaiJiOPCSim holds sample .ojp projects (ojp\Distillation.ojp) and simulator configs that an
+-- ordinary user opens and modifies (TaiJiMPC5 creates a sibling .ojp.temp and writes .log beside
+-- the .ojp even when opening it). Like TaiJiMPC_Projects, it inherits from the install root (the
+-- hardening of earlier installers is undone), and Users may modify the directory and everything
+-- below it that still inherits (links, hard links and site-protected subtrees stay as they are).
+-- Created only when asked; when create is true (before archive extraction), nested reparse points
+-- inside the tree are refused as well. Returns true when opened or absent, or false, problem, code.
+function OpenOpcSimDirectory(root, create)
+    local path = root .. "\\TaiJiOPCSim"
+    if installx.FilePathExists(path) then
+        RestoreInheritedPermissions(path)
+    elseif not create then
+        return true
+    end
+    local ok, problem, code = installx.FilePathAllowUsersModify(path, true, create == true)
+    if not ok then
+        installx.LogPrint("WARNING: Users cannot write " .. tostring(problem) .. ", error " .. tostring(code))
+        return false, problem, code
+    end
+    return true
+end
+
 -- True when TaiJiDataSvc is there, except for the empty directory a setup that failed before
 -- extracting it left (PrepareDataServiceDirectory). One that cannot be listed counts as installed:
 -- it may hold a database.
@@ -201,11 +223,12 @@ end
 
 -- Our own program directories below the install root, with the subdirectories Users cannot read,
 -- and the vendor data directory they cannot read either. TaiJiMPC5_Projects: the projects TaijiHost5
--- loads, Python code among them, as SYSTEM. TaiJiMPC_Projects is not one: OpenProjectsDirectory.
+-- loads, Python code among them, as SYSTEM. TaiJiMPC_Projects and TaiJiOPCSim are not among them:
+-- OpenProjectsDirectory, OpenOpcSimDirectory.
 local HOST_PRIVATE = {"keelhost.d", "hostvm.d"}
 local OWN_DIRECTORIES = {
     {name = "Common"}, {name = "Uninstall"}, {name = "WinPy313"}, {name = "Tools"},
-    {name = "TaiJiMPC5"}, {name = "TaiJiMPC6"}, {name = "TaiJiOPCSim"},
+    {name = "TaiJiMPC5"}, {name = "TaiJiMPC6"},
     {name = "TaijiHost5", private = HOST_PRIVATE}, {name = "TaijiHost6", private = HOST_PRIVATE},
     {name = "HostVM", private = HOST_PRIVATE}, {name = "HostVM5", private = HOST_PRIVATE},
     {name = "KeelHost", private = HOST_PRIVATE}, {name = "TaiJiMPC5_Projects"},

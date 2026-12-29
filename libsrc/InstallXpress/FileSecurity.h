@@ -878,13 +878,48 @@ inline void grantContents(const std::wstring& directory)
     FindClose(find);
 }
 
+// Returns false with the first reparse point (junction, symlink, mount point) or unreadable
+// subdirectory inside dir, without following any reparse point. Unlike findUntrustedEntry(),
+// ordinary-user ownership is accepted: this is for Users-writable directories (TaiJiOPCSim)
+// before an elevated archive extraction writes into them.
+inline bool findReparsePoint(const std::wstring& dir, std::wstring& problem, DWORD& error)
+{
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND)
+            return true;
+        problem = dir;
+        return false;
+    }
+    bool clean = true;
+    do {
+        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0)
+            continue;
+        std::wstring path = dir + L"\\" + data.cFileName;
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            problem = path;
+            error = ERROR_REPARSE_POINT_ENCOUNTERED;
+            clean = false;
+            break;
+        }
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            clean = findReparsePoint(path, problem, error);
+    } while (clean && FindNextFileW(find, &data));
+    FindClose(find);
+    return clean;
+}
+
 }  // namespace file_security
 
 // Adds an entry that lets Users modify one file (its directory stays as it is, so they cannot put
 // another file beside it), or one directory with everything in it. A missing one is created. Every
 // other entry stays. For what a program writes next to its executable. Refuses a link, a hard linked
-// file, and a parent directory that is a link or that another user owns.
-inline SecureDirectoryResult allowUsersModify(const std::wstring& path, bool directory)
+// file, and a parent directory that is a link or that another user owns. When rejectNestedLinks is
+// true on a directory, also refuses any reparse point (junction/symlink) or unreadable subdirectory
+// inside the tree before changing its DACL.
+inline SecureDirectoryResult allowUsersModify(const std::wstring& path, bool directory, bool rejectNestedLinks = false)
 {
     using namespace file_security;
     std::wstring target;
@@ -900,6 +935,12 @@ inline SecureDirectoryResult allowUsersModify(const std::wstring& path, bool dir
         return fail(target, GetLastError());
     PinnedDirectory object;
     DWORD status = openForGrant(target, directory, !directory, object);
+    if (status == ERROR_SUCCESS && directory && rejectNestedLinks) {
+        std::wstring nestedProblem;
+        DWORD nestedError = ERROR_SUCCESS;
+        if (!findReparsePoint(target, nestedProblem, nestedError))
+            return fail(nestedProblem, nestedError);
+    }
     if (status == ERROR_SUCCESS)
         status = grantUsersModify(object.handle, directory);
     if (status != ERROR_SUCCESS)

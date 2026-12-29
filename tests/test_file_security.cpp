@@ -826,6 +826,118 @@ TEST_F(SecureDirectoryFixture, InheritingDirectoryIsCreatedOnlyBelowTrustedOnes)
     EXPECT_EQ(createInheritingDirectory(L"relative").error, (DWORD)ERROR_BAD_PATHNAME);
 }
 
+// TaiJiOPCSim: fresh Windows Server (without SE_DACL_AUTO_INHERITED) and upgrade from old
+// hardened 5.3.43.48 state, verifying ordinary-user read/write/modify of admin-created .ojp/.log
+// and sibling .ojp.temp, symlink/hardlink/site-protected isolation, ordinary-user pre-created dir,
+// clean delete without following junctions, and preservation of other hardened/private directories.
+TEST_F(SecureDirectoryFixture, OpcSimFreshUpgradeSymlinkAndUninstall) {
+    // Simulate Windows Server 2025 C:\TaijiControl (no SE_DACL_AUTO_INHERITED, Users can read &
+    // create new files/folders, cannot modify admin-created files).
+    PSECURITY_DESCRIPTOR rootSd = nullptr;
+    ASSERT_TRUE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;LC;;;BU)(A;CI;DC;;;BU)(A;OICIIO;GA;;;CO)",
+        SDDL_REVISION_1, &rootSd, nullptr));
+    ASSERT_TRUE(SetFileSecurityW(base.c_str(), DACL_SECURITY_INFORMATION, rootSd));
+    LocalFree(rootSd);
+
+    const auto secret = base + L"\\TaiJiDataSvc\\data";
+    const auto mpc5 = base + L"\\TaiJiMPC5";
+    writeFile(secret + L"\\pg_hba.conf");
+    writeFile(mpc5 + L"\\TaiJiMPC.exe");
+    ASSERT_TRUE(secureDirectory(secret, false).ok);
+    ASSERT_TRUE(secureDirectory(mpc5, true).ok);
+    const auto secretBefore = daclSddl(secret + L"\\pg_hba.conf");
+    const auto mpc5Before = daclSddl(mpc5 + L"\\TaiJiMPC.exe");
+
+    HANDLE user = ordinaryUser();
+    auto canOpen = [&](const std::wstring& path, DWORD access, DWORD disposition) {
+        if (!ImpersonateLoggedOnUser(user)) return false;
+        HANDLE f = CreateFileW(path.c_str(), access, FILE_SHARE_READ, nullptr, disposition, 0, nullptr);
+        RevertToSelf();
+        if (f == INVALID_HANDLE_VALUE) return false;
+        CloseHandle(f);
+        return true;
+    };
+
+    for (bool hardenedBefore : {false, true}) {
+        const auto dir = base + (hardenedBefore ? L"\\TaiJiOPCSim_upgrade" : L"\\TaiJiOPCSim_fresh");
+        const auto ojp = dir + L"\\ojp\\Distillation.ojp";
+        const auto log = dir + L"\\ojp\\Distillation.log";
+        const auto ini = dir + L"\\bin\\TaiJiOPCSim.ini";
+        const auto site = dir + L"\\site_locked";
+        writeFile(ojp);
+        writeFile(log);
+        writeFile(ini);
+        writeFile(site + L"\\keep.txt");
+        if (hardenedBefore) {
+            ASSERT_TRUE(secureDirectory(dir, true).ok);
+            // Before recovery, ordinary user cannot modify .ojp or create .ojp.temp.
+            EXPECT_FALSE(canOpen(ojp, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
+            EXPECT_FALSE(canOpen(ojp + L".temp", GENERIC_WRITE, CREATE_NEW));
+        } else {
+            // Even on unhardened Windows Server, admin-created .ojp is not writable by Users yet.
+            EXPECT_FALSE(canOpen(ojp, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
+        }
+        ASSERT_TRUE(secureDirectory(site, true).ok);
+        ASSERT_TRUE(makeJunction(dir + L"\\ojp\\link_to_mpc5", mpc5));
+        ASSERT_TRUE(CreateHardLinkW((dir + L"\\ojp\\hard_to_mpc5").c_str(), (mpc5 + L"\\TaiJiMPC.exe").c_str(), nullptr));
+        const auto siteBefore = daclSddl(site + L"\\keep.txt");
+
+        const auto restored = restoreInheritance(dir);
+        EXPECT_EQ(restored.restored, hardenedBefore ? 1 : 0);
+        // With rejectNestedLinks=true (MPC5 pre-extraction), nested junction inside TaiJiOPCSim is refused!
+        const auto strictRes = allowUsersModify(dir, true, true);
+        EXPECT_FALSE(strictRes.ok);
+        EXPECT_EQ(strictRes.error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+        EXPECT_EQ(strictRes.problem, dir + L"\\ojp\\link_to_mpc5");
+        // With default rejectNestedLinks=false (MPC6 / post-extraction), nested link is skipped safely.
+        ASSERT_TRUE(allowUsersModify(dir, true).ok);
+        const auto snap = daclSddl(dir) + daclSddl(dir + L"\\ojp") + daclSddl(ojp);
+        ASSERT_TRUE(allowUsersModify(dir, true).ok);  // idempotent
+        EXPECT_EQ(daclSddl(dir) + daclSddl(dir + L"\\ojp") + daclSddl(ojp), snap);
+        EXPECT_FALSE(summarize(dir).isProtected);
+
+        // Ordinary user can read/write/modify admin-created .ojp, .log, .ini, and create/delete .ojp.temp.
+        EXPECT_TRUE(canOpen(ojp, GENERIC_READ | GENERIC_WRITE | DELETE, OPEN_EXISTING));
+        EXPECT_TRUE(canOpen(log, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
+        EXPECT_TRUE(canOpen(ini, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
+        EXPECT_TRUE(canOpen(ojp + L".temp", GENERIC_READ | GENERIC_WRITE, CREATE_NEW));
+        EXPECT_TRUE(canOpen(dir + L"\\ojp\\user_new.ojp", GENERIC_WRITE, CREATE_NEW));
+
+        // Isolation: site-protected subtree, junction target, hardlink target, and private dirs untouched.
+        EXPECT_FALSE(canOpen(site + L"\\keep.txt", GENERIC_WRITE, OPEN_EXISTING));
+        EXPECT_FALSE(canOpen(mpc5 + L"\\TaiJiMPC.exe", GENERIC_WRITE, OPEN_EXISTING));
+        EXPECT_FALSE(canOpen(secret + L"\\pg_hba.conf", GENERIC_READ, OPEN_EXISTING));
+        EXPECT_EQ(daclSddl(site + L"\\keep.txt"), siteBefore);
+        EXPECT_EQ(daclSddl(mpc5 + L"\\TaiJiMPC.exe"), mpc5Before);
+        EXPECT_EQ(daclSddl(secret + L"\\pg_hba.conf"), secretBefore);
+
+        // Clean uninstall deletes user-created files and removes junction itself without touching mpc5.
+        ASSERT_TRUE(deleteDirectoryTree(dir));
+        EXPECT_EQ(GetFileAttributesW(dir.c_str()), INVALID_FILE_ATTRIBUTES);
+        EXPECT_NE(GetFileAttributesW((mpc5 + L"\\TaiJiMPC.exe").c_str()), INVALID_FILE_ATTRIBUTES);
+    }
+
+    // Top-level junction at TaiJiOPCSim is refused without touching its target.
+    const auto topLink = base + L"\\TaiJiOPCSim_link";
+    ASSERT_TRUE(makeJunction(topLink, mpc5));
+    EXPECT_EQ(restoreInheritance(topLink).restored, 0);
+    EXPECT_EQ(allowUsersModify(topLink, true).error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+    EXPECT_EQ(daclSddl(mpc5 + L"\\TaiJiMPC.exe"), mpc5Before);
+
+    // Ordinary user pre-created TaiJiOPCSim directory (without links) is accepted even with rejectNestedLinks=true.
+    const auto userPre = base + L"\\TaiJiOPCSim_user";
+    ASSERT_TRUE(CreateDirectoryW(userPre.c_str(), nullptr));
+    writeFile(userPre + L"\\custom.ojp");
+    setSecurity(userPre, L"O:BU", OWNER_SECURITY_INFORMATION);
+    EXPECT_TRUE(allowUsersModify(userPre, true, true).ok);
+    EXPECT_TRUE(canOpen(userPre + L"\\custom.ojp", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
+    ASSERT_TRUE(deleteDirectoryTree(userPre));
+    EXPECT_EQ(GetFileAttributesW(userPre.c_str()), INVALID_FILE_ATTRIBUTES);
+
+    CloseHandle(user);
+}
+
 #ifndef USE_GTEST_MAIN
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

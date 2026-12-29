@@ -37,8 +37,8 @@ installx = {
         return true
     end,
     FilePathRestoreInheritance = function(path) table.insert(calls, "restore " .. path) return 1, nil, 0 end,
-    FilePathAllowUsersModify = function(path, directory)
-        table.insert(calls, (directory and "open " or "open file ") .. path)
+    FilePathAllowUsersModify = function(path, directory, rejectNested)
+        table.insert(calls, (directory and "open " or "open file ") .. path .. (rejectNested and " strict" or ""))
         if refused == path then return false, path, 4390 end
         return true
     end,
@@ -69,8 +69,9 @@ for _, isHardened in ipairs({false, true}) do
     expect(false, "create " .. ROOT .. "\\WinPy313", run({"WinPy313"}, isHardened, ROOT .. "\\WinPy313", {"WinPy313"}))
 end
 -- A hardened one: what it alone may have protected is secured before it is opened.
+-- TaiJiOPCSim and TaiJiMPC_Projects stay out of OWN_DIRECTORIES and are never secured.
 expect(true, "secure Common,secure TaiJiMPC5,secure TaijiHost5{keelhost.d;hostvm.d},secure TaiJiMPC5_Projects,secure TaiJiDataSvc\\data private,restore " .. ROOT,
-       run({"TaiJiDataSvc\\data", "TaiJiMPC_Projects", "TaiJiMPC5_Projects", "TaijiHost5", "TaiJiMPC5", "Common", "TaiJiPYSim", "KeelBase"}, true))
+       run({"TaiJiDataSvc\\data", "TaiJiMPC_Projects", "TaiJiMPC5_Projects", "TaiJiOPCSim", "TaijiHost5", "TaiJiMPC5", "Common", "TaiJiPYSim", "KeelBase"}, true))
 -- It stays hardened when one of them cannot be, and the setup goes on.
 expect(true, "secure Common,warning", run({"Common", "Tools"}, true, ROOT .. "\\Common"))
 -- A drive has no permissions of ours.
@@ -122,5 +123,22 @@ for _, case in ipairs({{true, "open file " .. CONFIG}, {false, ""}, {true, "open
     present, refused, calls = {[CONFIG] = case[1]}, case[3], {}
     AllowDataClientWrites(ROOT)
     assert(table.concat(calls, ",") == case[2], table.concat(calls, ","))
+end
+
+-- TaiJiOPCSim: opened to Users on every run when present, created only when asked; when creating
+-- (pre-extraction), nested links are rejected too. Failure is logged and returned to caller.
+local OPCSIM = ROOT .. "\\TaiJiOPCSim"
+for _, case in ipairs({
+    {true,  true,  true,  "restore " .. OPCSIM .. ",open " .. OPCSIM .. " strict"},
+    {true,  false, true,  "restore " .. OPCSIM .. ",open " .. OPCSIM},
+    {false, true,  true,  "open " .. OPCSIM .. " strict"},
+    {false, false, true,  ""},
+    {true,  true,  false, "restore " .. OPCSIM .. ",open " .. OPCSIM .. " strict,warning", OPCSIM},
+    {false, true,  false, "open " .. OPCSIM .. " strict,warning", OPCSIM},
+}) do
+    present, refused, calls = {[OPCSIM] = case[1]}, case[5], {}
+    local ok, problem, code = OpenOpcSimDirectory(ROOT, case[2])
+    assert(ok == case[3] and table.concat(calls, ",") == case[4], tostring(ok) .. ": " .. table.concat(calls, ","))
+    if not case[3] then assert(problem == OPCSIM and code == 4390) end
 end
 print("Install permissions passed")

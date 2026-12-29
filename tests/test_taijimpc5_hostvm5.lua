@@ -495,17 +495,87 @@ do
     env.StartSetup()
     local root = "C:\\TaijiControl"
     local expected = {"create " .. root}
-    for _, name in ipairs({"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim",
+    for _, name in ipairs({"Common", "WinPy313", "Tools", "TaiJiMPC5",
                            "TaiJiMPC5_Projects", "TaijiHost5"}) do
         table.insert(expected, "secure " .. root .. "\\" .. name)
     end
     for _, call in ipairs({"secure " .. root .. "\\TaijiHost5\\keelhost.d private",
                            "create " .. root .. "\\TaiJiDataClient", "create " .. root .. "\\TaiJiPYSim", "create " .. root .. "\\TaiJiDataSvc",
                            "secure " .. root .. "\\TaiJiDataSvc\\data private",
-                           "open " .. root .. "\\TaiJiMPC_Projects"}) do table.insert(expected, call) end
+                           "open " .. root .. "\\TaiJiMPC_Projects",
+                           "open " .. root .. "\\TaiJiOPCSim"}) do table.insert(expected, call) end
     assert(table.concat(calls, "\n") == table.concat(expected, "\n"), table.concat(calls, "\n"))
     assert(#state.unzipCalls == 1)
     for _, prefix in ipairs(state.unzipCalls[1].skip or {}) do assert(prefix ~= "TaiJiDataSvc") end
+    count = count + 1
+end
+
+-- TaiJiOPCSim: never secured on fresh or hardened-root upgrade; restores old hardening and grants
+-- Users modify both before extraction (allowing ordinary-user pre-created directories) and after
+-- extraction (covering freshly unpacked .ojp files). A junction (4395) or file (267) at
+-- TaiJiOPCSim stops StartSetup before killing processes or extracting.
+do
+    local root = "C:\\TaijiControl"
+    local opcsim = root .. "\\TaiJiOPCSim"
+    local env, state = loadScript(INSTALL_SCRIPT, {
+        files = {root, opcsim, opcsim .. "\\ojp\\Distillation.ojp",
+                 root .. "\\WinPy313", root .. "\\WinPy313\\python\\python313.dll"},
+    })
+    local calls = {}
+    env.installx.FilePathIsHardened = function(path) return path == root end
+    env.installx.FilePathSecure = function(path)
+        assert(path ~= opcsim, "TaiJiOPCSim must never be secured")
+        table.insert(calls, "secure " .. path)
+        return true
+    end
+    env.installx.FilePathCreateInheriting = function(path)
+        assert(path ~= opcsim, "TaiJiOPCSim must not be owner-refused by FilePathCreateInheriting")
+        return true
+    end
+    env.installx.FilePathRestoreInheritance = function(path)
+        table.insert(calls, "restore " .. path)
+        return 1, nil, 0
+    end
+    env.installx.FilePathAllowUsersModify = function(path, directory)
+        table.insert(calls, (directory and "open " or "open file ") .. path)
+        return true
+    end
+    env.StartSetup()
+    assert(#state.unzipCalls == 1)
+    local preRestore, preOpen
+    for i, c in ipairs(calls) do
+        if c == "restore " .. opcsim then preRestore = preRestore or i end
+        if c == "open " .. opcsim then preOpen = preOpen or i end
+    end
+    assert(preRestore and preOpen and preRestore < preOpen, table.concat(calls, ","))
+    local beforePost = #calls
+    env.PostSetup()
+    local postRestore, postOpen = false, false
+    for i = beforePost + 1, #calls do
+        if calls[i] == "restore " .. opcsim then postRestore = true end
+        if calls[i] == "open " .. opcsim then postOpen = true end
+    end
+    assert(postRestore and postOpen, "PostSetup must re-open TaiJiOPCSim after extraction")
+    count = count + 1
+end
+
+for _, errCode in ipairs({4395, 267, 5, 32}) do
+    local root = "C:\\TaijiControl"
+    local opcsim = root .. "\\TaiJiOPCSim"
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {root, opcsim}, args = {s = true}})
+    local killed, sawStrict = false, false
+    env.installx.FilePathAllowUsersModify = function(path, isDir, rejectNested)
+        if path == opcsim then
+            assert(isDir == true and rejectNested == true, "pre-extraction must reject nested links")
+            sawStrict = true
+            return false, path, errCode
+        end
+        return true
+    end
+    env.installx.ProcessStopAtPath = function() killed = true return true end
+    assert(env.StartSetup() == false and #state.unzipCalls == 0 and not killed and sawStrict)
+    assert(state.errorHint:find("TaiJiOPCSim", 1, true) and state.errorHint:find(tostring(errCode), 1, true), state.errorHint)
+    assert(state.setupFailed and state.setupFailed:find("TaiJiOPCSim", 1, true), "silent /s must call SetupFailed: " .. tostring(state.setupFailed))
     count = count + 1
 end
 
@@ -1493,9 +1563,11 @@ for _, hostExe in ipairs({"KeelHost.exe", "HostVM.exe"}) do
     env.PreSetup()
 
     assert(not listContainsLower(state.killed, "TaiJiMPC.exe"), "must not kill TaiJiMPC.exe by name")
+    assert(not listContainsLower(state.killed, "TaiJiOPCSim.exe"), "must not kill TaiJiOPCSim.exe by name")
     assert(not listContainsLower(state.killed, "HostVM.exe"), "must not kill HostVM.exe by name")
     assert(not listContainsLower(state.killed, "KeelHost.exe"), "must not kill KeelHost.exe by name")
     assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.exe"))
+    assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe"))
     assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\HostVM5\\" .. hostExe))
 
     local stopped5, removed5 = false, false
