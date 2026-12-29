@@ -1872,7 +1872,8 @@ function HostProjectDirs()
                 installx.LogPrint("KeelHost " .. name .. " " .. value .. " is outside " .. _dirCompany .. ", not secured")
             elseif componentDir then
                 installx.LogPrint("KeelHost " .. name .. " " .. value .. " overlaps component directory " .. componentDir .. ", not secured as projects")
-            elseif Overlaps(path, _dirCompany .. "\\TaiJiMPC_Projects") then
+            elseif Overlaps(path, _dirCompany .. "\\TaiJiMPC_Projects")
+                or Overlaps(path, _dirCompany .. "\\TaiJiOPCSim") then
                 installx.LogPrint("KeelHost " .. name .. " " .. value .. " is open to Users, not secured")
             elseif productDir then
                 installx.LogPrint("KeelHost " .. name .. " " .. value .. " overlaps " .. productDir .. ", which its own setup secures; not secured")
@@ -2075,6 +2076,7 @@ function PrepareInstall()
     -- Selected or not: an earlier version hardened every one it installed.
     RestoreVendorDirectories(_dirCompany)
     OpenProjectsDirectory(_dirCompany, ComponentSelected("TaijiMPC.KeelHost") or ComponentSelected("TaijiMPC.TaijiMPC6"))
+    OpenOpcSimDirectory(_dirCompany)
 
     installx.DuiProgress("installprogress", 4, _strResource.STOPPING_SERVICES)
     local stopOk, stopErr = StopSelectedComponents()

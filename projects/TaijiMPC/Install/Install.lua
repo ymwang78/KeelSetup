@@ -414,7 +414,7 @@ local function StartHostSetup()
     local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
     local skipCommon = hostvm6Running and installx.FilePathExists(_dirCommon)
     -- Before the first FilePathSecure, which would create a missing root hardened.
-    local own = {"Common", "WinPy313", "Tools", "TaiJiMPC5", "TaiJiOPCSim"}
+    local own = {"Common", "WinPy313", "Tools", "TaiJiMPC5"}
     local rootOk, problem, code = PrepareInstallRoot(_dirCompany, own)
     if not rootOk then
         ErrorHint(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
@@ -457,6 +457,11 @@ local function StartHostSetup()
     end
     RestoreVendorDirectories(_dirCompany)
     OpenProjectsDirectory(_dirCompany, true)
+    local opcSimOk, opcSimProblem, opcSimCode = OpenOpcSimDirectory(_dirCompany, true)
+    if not opcSimOk and (opcSimCode == 4395 or opcSimCode == 267) then
+        ErrorHint(_strResource.MKDIR_FAILED .. tostring(opcSimProblem) .. " (" .. tostring(opcSimCode) .. ")")
+        return false
+    end
     pausedHost5 = nil
     local name = registered and installx.ServiceState("TaijiHost5") == "running" and "TaijiHost5"
         or (HostVM5ServiceIsOurs() and installx.ServiceState("HostVM5") == "running" and "HostVM5")
@@ -1215,6 +1220,7 @@ end
 local function FinishHostSetup()
     AllowClientWrites()
     AllowDataClientWrites(_dirCompany)
+    OpenOpcSimDirectory(_dirCompany)
     if not _installWinPy313 and not CheckMpc5Python() then
         return false
     end
