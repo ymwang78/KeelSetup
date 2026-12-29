@@ -87,6 +87,39 @@ size_t GetRootLength(const std::wstring& path)
     return 0;
 }
 
+bool HasReparsePointUnderRoot(const std::wstring& rootDir, const std::wstring& relativePath)
+{
+    std::wstring base = NormalizeSeparators(rootDir);
+    while (!base.empty() && base.back() == L'\\') {
+        base.pop_back();
+    }
+    std::wstring rel = NormalizeSeparators(relativePath);
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        while (pos < rel.size() && rel[pos] == L'\\') {
+            ++pos;
+        }
+        if (pos >= rel.size()) {
+            break;
+        }
+        size_t next = rel.find(L'\\', pos);
+        std::wstring part = (next == std::wstring::npos) ? rel.substr(pos) : rel.substr(pos, next - pos);
+        if (!part.empty()) {
+            base += L'\\';
+            base += part;
+            DWORD attrs = GetFileAttributesW(ToExtendedLengthPath(base).c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                return true;
+            }
+        }
+        if (next == std::wstring::npos) {
+            break;
+        }
+        pos = next + 1;
+    }
+    return false;
+}
+
 bool EnsureDirectoryTree(const std::wstring& rawPath)
 {
     std::wstring normalizedPath = NormalizeSeparators(rawPath);
@@ -569,7 +602,13 @@ int CUnZip7z::unzip_7z_file(ResourceHandler* resHandler, const std::wstring &mUn
         if (!outputPath.empty() && outputPath.back() != L'\\') {
             outputPath.push_back(L'\\');
         }
-        std::wstring fullPath = outputPath + NormalizeSeparators(archivePath);
+        std::wstring normalizedArchivePath = NormalizeSeparators(archivePath);
+        if (HasReparsePointUnderRoot(outputPath, normalizedArchivePath)) {
+            res = SZ_ERROR_FAIL;
+            APPLOG(Log::LOG_ERROR)("\n---unzip_7z_file: refused reparse point along %s ---\n", WtoS(outputPath + normalizedArchivePath).c_str());
+            break;
+        }
+        std::wstring fullPath = outputPath + normalizedArchivePath;
         std::wstring longFullPath = ToExtendedLengthPath(fullPath);
 
 		CSzFile outFile;

@@ -238,10 +238,9 @@ function PreSetup()
     end
     stopProcessAtPath(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe")
 
-    -- 3. Unregister the OPC simulator COM server (registered with -RegServer).
-    if installx.FilePathExists(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe") then
-        installx.ProcessExecute("\"" .. _dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe\" -UnRegServer", false, 10)
-    end
+    -- 3. Do NOT execute TaiJiOPCSim.exe -UnRegServer elevated: TaiJiOPCSim\ is Users-writable
+    --    (executing a binary from it as Administrator would be an LPE, and -UnRegServer pops a
+    --    modal MessageBox that keeps the exe locked). Its COM/DCOM keys are removed in step 6.
 
     -- 4. Uninstall the HASP runtime driver (reverse of haspdinst.exe -install), but only when setup put it
     --    on a machine that had none (value written by InstallHaspRuntime). Other software may use it.
@@ -254,8 +253,10 @@ function PreSetup()
     runUninstallBatch(_dirCompany .. "\\TaiJiDataSvc\\uninstall_TaiJiDataSvc.bat", 30)
     runUninstallBatch(_dirCompany .. "\\TaijiPYSim\\uninstall_taijiopcsim.bat", 30)
 
-    -- 6. Remove TaiJiOPCSim's COM class (32-bit view) and its DCOM identity (AppID keys, shared by
-    --    both views), written by earlier TaiJiMPC6 installers before OPCSim was retired (#17).
+    -- 6. Remove TaiJiOPCSim's ProgID, COM class (32-bit view) and DCOM identity (AppID keys,
+    --    shared by both views), written by RegisterTaiJiOPCSim() or earlier TaiJiMPC6 installers (#17).
+    installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\Classes", "TaiJi.OPC.Sim")
     installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Classes\\WOW6432Node\\CLSID", "{A48A6241-A024-4f99-B105-5DF8CCEA66BA}")
     installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,

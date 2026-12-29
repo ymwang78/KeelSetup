@@ -364,6 +364,15 @@ function OnInstallAborted()
     pausedHost5 = nil
 end
 
+local function FailStartSetup(msg)
+    installx.LogPrint(msg)
+    ErrorHint(msg)
+    if installx.SysGetArg and installx.SysGetArg("s") and installx.SetupFailed then
+        installx.SetupFailed(msg)
+    end
+    return false
+end
+
 local function StartHostSetup()
 
 	installx.LogPrint("Require Admin Promote ...")
@@ -375,8 +384,7 @@ local function StartHostSetup()
 	local hostvm6Running = IsTaijiMPC6HostVMRunning()
     local collector = DataCollectorState(_dirCompany)
     if collector == "conflict" then
-        ErrorHint("TaiJiDataCollector: incompatible or unreadable service registration")
-        return false
+        return FailStartSetup("TaiJiDataCollector: incompatible or unreadable service registration")
     end
     local dataCollectorRunning = collector == "running"
 	local pySimRunning = ServiceActiveUnderDir("TaiJiOPCSim", "TaiJiPYSim")
@@ -388,18 +396,15 @@ local function StartHostSetup()
 	if skipWinPy313 then
 		local runtime = _dirWinPy313 .. "\\python\\python313.dll"
 		if not installx.FilePathExists(runtime) then
-			local msg = _strResource.WINPY_MISSING_RUNTIME
-			installx.LogPrint(msg)
-			ErrorHint(msg)
-			if installx.SysGetArg and installx.SysGetArg("s") then
-				installx.SetupFailed(msg)
-			end
-			return false
+			return FailStartSetup(_strResource.WINPY_MISSING_RUNTIME)
 		end
 	end
 
 	installx.LogPrint("CheckDiskSpace ...")
     if ( not CheckDiskSpace() ) then 
+        if installx.SysGetArg and installx.SysGetArg("s") and installx.SetupFailed then
+            installx.SetupFailed(_strResource.SPACE_HINT)
+        end
         return false
     end
 
@@ -407,8 +412,7 @@ local function StartHostSetup()
     local registered = ServiceExecutable("TaijiHost5")
     if (registered or installx.RegGetValue(HRootKey.HKEY_LOCAL_MACHINE,
             "SYSTEM\\CurrentControlSet\\Services\\TaijiHost5", "") ~= nil) and not SamePath(registered, current) then
-        ErrorHint(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(registered), current))
-        return false
+        return FailStartSetup(string.format(_strResource.HOSTVM5_SERVICE_FAILED, tostring(registered), current))
     end
     local skipDataClient = dataCollectorRunning and installx.FilePathExists(_dirDataClient)
     local skipPYSim = pySimRunning and installx.FilePathExists(_dirPYSim)
@@ -417,31 +421,26 @@ local function StartHostSetup()
     local own = {"Common", "WinPy313", "Tools", "TaiJiMPC5"}
     local rootOk, problem, code = PrepareInstallRoot(_dirCompany, own)
     if not rootOk then
-        ErrorHint(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
-        return false
+        return FailStartSetup(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
     end
     -- What TaijiHost5 loads and runs as SYSTEM: secured on every run, its content checked.
     rootOk, problem, code = installx.FilePathSecure(_dirCompany .. "\\TaiJiMPC5_Projects", true)
     if not rootOk then
-        ErrorHint(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
-        return false
+        return FailStartSetup(_strResource.MKDIR_FAILED .. tostring(problem) .. " (" .. tostring(code) .. ")")
     end
     if not installx.FilePathSecure(_dirCompany .. "\\TaijiHost5", true, {"keelhost.d", "hostvm.d"}) then
-        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
-        return false
+        return FailStartSetup(_strResource.HOSTVM5_CONFIG_FAILED .. current)
     end
     local old, new = _dirCompany .. "\\HostVM5", _dirCompany .. "\\TaijiHost5"
     local migrating = installx.FilePathExists(old) and not installx.FilePathExists(current)
     if migrating and not installx.FilePathSecure(old, true, {"keelhost.d", "hostvm.d"}) then
-        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. old)
-        return false
+        return FailStartSetup(_strResource.HOSTVM5_CONFIG_FAILED .. old)
     end
     -- Even an empty hostvm.d prevents KeelHost from starting.
     if not installx.FilePathSecure(new .. "\\keelhost.d", false)
         or (migrating and installx.FilePathExists(old .. "\\hostvm.d")
             and not installx.FilePathSecure(new .. "\\hostvm.d", false)) then
-        ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. new)
-        return false
+        return FailStartSetup(_strResource.HOSTVM5_CONFIG_FAILED .. new)
     end
     _installTaiJiDataSvc = not DataServiceInstalled(_dirCompany)
     local filled = {}
@@ -452,15 +451,15 @@ local function StartHostSetup()
         vendorOk, vendorProblem, vendorCode = PrepareDataServiceDirectory(_dirCompany)
     end
     if not vendorOk then
-        ErrorHint(_strResource.MKDIR_FAILED .. tostring(vendorProblem) .. " (" .. tostring(vendorCode) .. ")")
-        return false
+        return FailStartSetup(_strResource.MKDIR_FAILED .. tostring(vendorProblem) .. " (" .. tostring(vendorCode) .. ")")
     end
     RestoreVendorDirectories(_dirCompany)
     OpenProjectsDirectory(_dirCompany, true)
+    -- Fail closed on any refusal (reparse point, file blocking dir, access/sharing violation, or
+    -- nested link inside TaiJiOPCSim) before stopping services or extracting Win32.7z into it.
     local opcSimOk, opcSimProblem, opcSimCode = OpenOpcSimDirectory(_dirCompany, true)
-    if not opcSimOk and (opcSimCode == 4395 or opcSimCode == 267) then
-        ErrorHint(_strResource.MKDIR_FAILED .. tostring(opcSimProblem) .. " (" .. tostring(opcSimCode) .. ")")
-        return false
+    if not opcSimOk then
+        return FailStartSetup(_strResource.MKDIR_FAILED .. tostring(opcSimProblem) .. " (" .. tostring(opcSimCode) .. ")")
     end
     pausedHost5 = nil
     local name = registered and installx.ServiceState("TaijiHost5") == "running" and "TaijiHost5"
@@ -472,16 +471,14 @@ local function StartHostSetup()
     if registered then
         installx.ProcessExecute("net.exe stop TaijiHost5", true, 60)
         if installx.ServiceState("TaijiHost5") ~= "stopped" then
-            ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. current)
-            return false
+            return FailStartSetup(_strResource.HOSTVM5_CONFIG_FAILED .. current)
         end
     end
     installx.ProcessStopAtPath(current)
     KillProcesses()
     if migrating then
         if not CopyHostSite(old, new) then
-            ErrorHint(_strResource.HOSTVM5_CONFIG_FAILED .. old)
-            return false
+            return FailStartSetup(_strResource.HOSTVM5_CONFIG_FAILED .. old)
         end
     end
 
@@ -619,23 +616,31 @@ end
 -- AppID keys are shared by both views, so they are written without WOW6432Node.
 local TAIJIOPCSIM_CLSID = "{A48A6241-A024-4F99-B105-5DF8CCEA66BA}"
 
--- Registers TaiJiOPCSim.exe and runs it as the Interactive User. With the default DCOM identity (the
--- launching user) HostVM, a SYSTEM service, gets its own TaiJiOPCSim.exe in session 0 that desktop
--- OPC tools cannot see; as the Interactive User every client shares the one in the console session.
--- The flip side: with nobody logged on, activation fails. Skipped when TaiJiOPCSim is not installed,
--- so no COM keys point at a missing exe. UnInstall.lua deletes the same keys.
+-- Registers TaiJiOPCSim.exe directly via registry keys (matching its ATL REGISTRY resource 202
+-- plus DCOM Interactive User identity) instead of executing TaiJiOPCSim.exe -RegServer elevated:
+-- TaiJiOPCSim\ is Users-writable so running binaries from it as Administrator would be a local
+-- privilege escalation vector (and -RegServer also pops a modal MessageBox). With the default DCOM
+-- identity (the launching user) HostVM, a SYSTEM service, gets its own TaiJiOPCSim.exe in session 0
+-- that desktop OPC tools cannot see; as the Interactive User every client shares the one in the
+-- console session. The flip side: with nobody logged on, activation fails. Skipped when TaiJiOPCSim
+-- is not installed, so no COM keys point at a missing exe. UnInstall.lua deletes the same keys.
 function RegisterTaiJiOPCSim()
     local exe = _dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe"
     if not installx.FilePathExists(exe) then
         installx.LogPrint("Skip TaiJiOPCSim registration, not installed: " .. exe)
         return
     end
-    installx.ProcessExecute("\"" .. exe .. "\" -RegServer", false, 10)
 
-    -- After -RegServer, which writes the CLSID key but no AppID.
     local HKLM = HRootKey.HKEY_LOCAL_MACHINE
+    local progIdKey = "SOFTWARE\\Classes\\TaiJi.OPC.Sim"
     local clsidKey = "SOFTWARE\\Classes\\WOW6432Node\\CLSID\\" .. TAIJIOPCSIM_CLSID
     local appIdKey = "SOFTWARE\\Classes\\AppID\\" .. TAIJIOPCSIM_CLSID
+    installx.RegSetValue(HKLM, progIdKey, "", "TaiJi OPCServerSim")
+    installx.RegSetValue(HKLM, progIdKey .. "\\CLSID", "", TAIJIOPCSIM_CLSID)
+    installx.RegSetValue(HKLM, progIdKey .. "\\OPC", "", "OPC")
+    installx.RegSetValue(HKLM, clsidKey, "", "TaiJi OPCServerSim")
+    installx.RegSetValue(HKLM, clsidKey .. "\\ProgID", "", "TaiJi.OPC.Sim")
+    installx.RegSetValue(HKLM, clsidKey .. "\\LocalServer32", "", '"' .. exe .. '"')
     installx.RegSetValue(HKLM, clsidKey .. "\\Implemented Categories", "", "")
     installx.RegSetValue(HKLM, clsidKey .. "\\Implemented Categories\\{63D5F430-CFE4-11d1-B2C8-0060083BA1FB}", "", "")
     installx.RegSetValue(HKLM, clsidKey .. "\\Implemented Categories\\{63D5F432-CFE4-11d1-B2C8-0060083BA1FB}", "", "")

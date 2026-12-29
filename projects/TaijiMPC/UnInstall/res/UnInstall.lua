@@ -205,7 +205,7 @@ function PreSetup()
     -- 1. Stop running applications (only TaiJiMPC5's own executable, never TaiJiMPC6's).
     installx.ProcessStopAtPath(_dirExeHome .. "\\TaiJiMPC.exe")
     if not keepShared then
-        installx.ProcessKill("TaiJiOPCSim.exe")
+        installx.ProcessStopAtPath(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe")
     end
 
     -- 2. Stop and remove the HostVM5 Windows service only when its ImagePath belongs to this
@@ -254,10 +254,9 @@ function PreSetup()
         installx.ProcessStopAtPath(hostvm5Legacy)
     end
 
-    -- 3. Unregister the OPC simulator COM server (registered with -RegServer).
-    if not keepShared and installx.FilePathExists(_dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe") then
-        installx.ProcessExecute("\"" .. _dirCompany .. "\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe\" -UnRegServer", false, 10)
-    end
+    -- 3. Do NOT execute TaiJiOPCSim.exe -UnRegServer elevated: TaiJiOPCSim\ is Users-writable
+    --    (executing a binary from it as Administrator would be an LPE, and -UnRegServer pops a
+    --    modal MessageBox that keeps the exe locked). Its COM/DCOM keys are removed in step 6.
 
     -- 4. Uninstall the HASP runtime driver (reverse of haspdinst.exe -install).
     if not keepShared and installx.FilePathExists(_dirCompany .. "\\Common\\hasp\\haspdinst.exe") then
@@ -270,9 +269,11 @@ function PreSetup()
         runUninstallBatch(_dirCompany .. "\\TaijiPYSim\\uninstall_taijiopcsim.bat", 30)
     end
 
-    -- 6. Remove TaiJiOPCSim's COM class (32-bit view) and its DCOM identity (AppID keys, shared by
-    --    both views), written by RegisterTaiJiOPCSim() in Install.lua.
+    -- 6. Remove TaiJiOPCSim's ProgID, COM class (32-bit view) and DCOM identity (AppID keys,
+    --    shared by both views), written by RegisterTaiJiOPCSim() in Install.lua.
     if not keepShared then
+        installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Classes", "TaiJi.OPC.Sim")
         installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,
             "SOFTWARE\\Classes\\WOW6432Node\\CLSID", "{A48A6241-A024-4f99-B105-5DF8CCEA66BA}")
         installx.RegDeleteKey(HRootKey.HKEY_LOCAL_MACHINE,

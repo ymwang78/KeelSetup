@@ -914,12 +914,14 @@ static int l_FilePathRestoreInheritance(lua_State* L)
     return 3;
 }
 
-// FilePathAllowUsersModify(path, isDirectory): lets Users modify that file, or that directory and
-// what is in it, created when missing; nothing around it changes. See allowUsersModify() in
-// FileSecurity.h. Returns true, or false, the refused path and the Win32 error.
+// FilePathAllowUsersModify(path, isDirectory[, rejectNestedLinks]): lets Users modify that file,
+// or that directory and what is in it, created when missing; nothing around it changes. See
+// allowUsersModify() in FileSecurity.h. Returns true, or false, the refused path and Win32 error.
 static int l_FilePathAllowUsersModify(lua_State* L)
 {
-    SecureDirectoryResult result = allowUsersModify(Utf82Unicode(luaL_checkstring(L, 1)), lua_toboolean(L, 2) != 0);
+    const bool rejectNestedLinks = !lua_isnoneornil(L, 3) && lua_toboolean(L, 3) != 0;
+    SecureDirectoryResult result = allowUsersModify(
+        Utf82Unicode(luaL_checkstring(L, 1)), lua_toboolean(L, 2) != 0, rejectNestedLinks);
     lua_pushboolean(L, result.ok);
     if (result.ok)
         return 1;
@@ -2239,7 +2241,8 @@ end
 -- the .ojp even when opening it). Like TaiJiMPC_Projects, it inherits from the install root (the
 -- hardening of earlier installers is undone), and Users may modify the directory and everything
 -- below it that still inherits (links, hard links and site-protected subtrees stay as they are).
--- Created only when asked. Returns true when opened or absent, or false, problem, win32Error.
+-- Created only when asked; when create is true (before archive extraction), nested reparse points
+-- inside the tree are refused as well. Returns true when opened or absent, or false, problem, code.
 function OpenOpcSimDirectory(root, create)
     local path = root .. "\\TaiJiOPCSim"
     if installx.FilePathExists(path) then
@@ -2247,7 +2250,7 @@ function OpenOpcSimDirectory(root, create)
     elseif not create then
         return true
     end
-    local ok, problem, code = installx.FilePathAllowUsersModify(path, true)
+    local ok, problem, code = installx.FilePathAllowUsersModify(path, true, create == true)
     if not ok then
         installx.LogPrint("WARNING: Users cannot write " .. tostring(problem) .. ", error " .. tostring(code))
         return false, problem, code

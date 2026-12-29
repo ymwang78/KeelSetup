@@ -37,8 +37,8 @@ installx = {
         return true
     end,
     FilePathRestoreInheritance = function(path) table.insert(calls, "restore " .. path) return 1, nil, 0 end,
-    FilePathAllowUsersModify = function(path, directory)
-        table.insert(calls, (directory and "open " or "open file ") .. path)
+    FilePathAllowUsersModify = function(path, directory, rejectNested)
+        table.insert(calls, (directory and "open " or "open file ") .. path .. (rejectNested and " strict" or ""))
         if refused == path then return false, path, 4390 end
         return true
     end,
@@ -125,16 +125,16 @@ for _, case in ipairs({{true, "open file " .. CONFIG}, {false, ""}, {true, "open
     assert(table.concat(calls, ",") == case[2], table.concat(calls, ","))
 end
 
--- TaiJiOPCSim: opened to Users on every run when present, created only when asked; a failure is
--- logged and returned so callers that extract into it can refuse a junction/file.
+-- TaiJiOPCSim: opened to Users on every run when present, created only when asked; when creating
+-- (pre-extraction), nested links are rejected too. Failure is logged and returned to caller.
 local OPCSIM = ROOT .. "\\TaiJiOPCSim"
 for _, case in ipairs({
-    {true,  true,  true,  "restore " .. OPCSIM .. ",open " .. OPCSIM},
+    {true,  true,  true,  "restore " .. OPCSIM .. ",open " .. OPCSIM .. " strict"},
     {true,  false, true,  "restore " .. OPCSIM .. ",open " .. OPCSIM},
-    {false, true,  true,  "open " .. OPCSIM},
+    {false, true,  true,  "open " .. OPCSIM .. " strict"},
     {false, false, true,  ""},
-    {true,  true,  false, "restore " .. OPCSIM .. ",open " .. OPCSIM .. ",warning", OPCSIM},
-    {false, true,  false, "open " .. OPCSIM .. ",warning", OPCSIM},
+    {true,  true,  false, "restore " .. OPCSIM .. ",open " .. OPCSIM .. " strict,warning", OPCSIM},
+    {false, true,  false, "open " .. OPCSIM .. " strict,warning", OPCSIM},
 }) do
     present, refused, calls = {[OPCSIM] = case[1]}, case[5], {}
     local ok, problem, code = OpenOpcSimDirectory(ROOT, case[2])

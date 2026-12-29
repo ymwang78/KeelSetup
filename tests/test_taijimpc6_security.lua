@@ -593,15 +593,19 @@ StartSetup()
 check(count_of(OPCSIM_OPENED) == 0 and count_of("restore " .. OPCSIM .. "[]") == 0
       and secured():find("TaiJiOPCSim", 1, true) == nil, "TaiJiOPCSim not created when absent")
 for _, components in ipairs({"TaijiMPC.KeelHost", "Tool.RUS"}) do
+    rootHardened = true
     scenario({args = {s = true, components = components}, installed = {"Common.Runtime", "Common.WinPy313", "Common.Ident"}})
     files[lower(OPCSIM)] = true
-    hardenedRoot = true
     StartSetup()
     check(failed == nil and unzipped ~= nil, components .. ": existing TaiJiOPCSim allowed")
     check(secured():find("TaiJiOPCSim", 1, true) == nil, components .. ": TaiJiOPCSim never re-hardened")
+    local rootRestored = indexOf("restore " .. ROOT .. "[]")
+    check(rootRestored ~= nil and indexOf("secure " .. ROOT .. "\\WinPy313") < rootRestored
+          and rootRestored < indexOf("restore " .. OPCSIM .. "[]"),
+          components .. ": hardened root restored after own dirs and before TaiJiOPCSim")
     check(indexOf("restore " .. OPCSIM .. "[]") < indexOf(OPCSIM_OPENED), components .. ": TaiJiOPCSim restored before open")
     check(count_of(OPCSIM_OPENED) == 1, components .. ": TaiJiOPCSim opened")
-    hardenedRoot = false
+    rootHardened = false
 end
 scenario({args = {s = true, components = "Tool.RUS"}, installed = {"Common.Runtime"}, unsafe = {OPCSIM}})
 files[lower(OPCSIM)] = true

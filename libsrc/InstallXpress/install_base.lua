@@ -168,7 +168,8 @@ end
 -- the .ojp even when opening it). Like TaiJiMPC_Projects, it inherits from the install root (the
 -- hardening of earlier installers is undone), and Users may modify the directory and everything
 -- below it that still inherits (links, hard links and site-protected subtrees stay as they are).
--- Created only when asked. Returns true when opened or absent, or false, problem, win32Error.
+-- Created only when asked; when create is true (before archive extraction), nested reparse points
+-- inside the tree are refused as well. Returns true when opened or absent, or false, problem, code.
 function OpenOpcSimDirectory(root, create)
     local path = root .. "\\TaiJiOPCSim"
     if installx.FilePathExists(path) then
@@ -176,7 +177,7 @@ function OpenOpcSimDirectory(root, create)
     elseif not create then
         return true
     end
-    local ok, problem, code = installx.FilePathAllowUsersModify(path, true)
+    local ok, problem, code = installx.FilePathAllowUsersModify(path, true, create == true)
     if not ok then
         installx.LogPrint("WARNING: Users cannot write " .. tostring(problem) .. ", error " .. tostring(code))
         return false, problem, code

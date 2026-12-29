@@ -65,10 +65,19 @@ for _, project in ipairs(projects) do
     RegisterTaiJiOPCSim, PreSetup = nil, nil
     assert(loadfile("projects/" .. project .. "/Install/Install.lua"))()
 
-    -- Installed: registered first, then the keys of TaiJiOPCSim-InteractiveUser.reg on top.
+    -- Installed: writes ProgID, 32-bit CLSID/LocalServer32/categories and shared AppID keys
+    -- directly without executing Users-writable TaiJiOPCSim.exe elevated.
     reset(true)
     RegisterTaiJiOPCSim()
-    assert(events[1] == "exec \"" .. EXE .. "\" -RegServer", project .. ": " .. tostring(events[1]))
+    for _, ev in ipairs(events) do
+        assert(not ev:find("^exec "), project .. ": must not execute TaiJiOPCSim.exe elevated: " .. tostring(ev))
+    end
+    assert(value("SOFTWARE\\Classes\\TaiJi.OPC.Sim", "") == "TaiJi OPCServerSim", project)
+    assert(value("SOFTWARE\\Classes\\TaiJi.OPC.Sim\\CLSID", "") == CLSID, project)
+    assert(value("SOFTWARE\\Classes\\TaiJi.OPC.Sim\\OPC", "") == "OPC", project)
+    assert(value("SOFTWARE\\WOW6432Node\\Classes\\CLSID\\" .. CLSID, "") == "TaiJi OPCServerSim", project)
+    assert(value("SOFTWARE\\WOW6432Node\\Classes\\CLSID\\" .. CLSID .. "\\ProgID", "") == "TaiJi.OPC.Sim", project)
+    assert(value("SOFTWARE\\WOW6432Node\\Classes\\CLSID\\" .. CLSID .. "\\LocalServer32", "") == '"' .. EXE .. '"', project)
     assert(value("SOFTWARE\\WOW6432Node\\Classes\\CLSID\\" .. CLSID, "AppID") == CLSID, project)
     assert(value("SOFTWARE\\Classes\\AppID\\" .. CLSID, "") == "TaiJiOPCSim", project)
     assert(value("SOFTWARE\\Classes\\AppID\\" .. CLSID, "RunAs") == "Interactive User", project)
@@ -81,16 +90,21 @@ for _, project in ipairs(projects) do
     assert(value(CATEGORIES .. "{63D5F432-CFE4-11d1-B2C8-0060083BA1FB}", "") == "", project)
     local written = 0
     for _ in pairs(registry) do written = written + 1 end
-    -- CLSID, its Implemented Categories and the two category subkeys, the two AppID keys.
-    assert(written == 6, project .. ": unexpected keys written: " .. written)
+    -- ProgID (3 keys), CLSID + ProgID + LocalServer32 + Implemented Categories + 2 categories (6), AppID (2) = 11 keys.
+    assert(written == 11, project .. ": unexpected keys written: " .. written)
 
-    -- Uninstall removes every one of them (including TaijiMPC6 UnInstall.lua for upgraded machines).
+    -- Uninstall removes every one of them without executing TaiJiOPCSim.exe elevated
+    -- (including TaijiMPC6 UnInstall.lua for upgraded machines).
     for _, uninstProject in ipairs({"TaijiMPC", "TaijiMPC6"}) do
         reset(true)
         RegisterTaiJiOPCSim()
+        events = {}
         DataCollectorState = function() return "absent" end
         assert(loadfile("projects/" .. uninstProject .. "/UnInstall/res/UnInstall.lua"))()
         PreSetup()
+        for _, ev in ipairs(events) do
+            assert(not ev:find("^exec .*TaiJiOPCSim%.exe"), uninstProject .. ": must not execute TaiJiOPCSim.exe: " .. tostring(ev))
+        end
         local left = next(registry)
         assert(left == nil, uninstProject .. ": left behind by UnInstall.lua: " .. tostring(left))
     end

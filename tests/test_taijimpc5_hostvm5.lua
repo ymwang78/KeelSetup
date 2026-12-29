@@ -559,18 +559,23 @@ do
     count = count + 1
 end
 
-for _, errCode in ipairs({4395, 267}) do
+for _, errCode in ipairs({4395, 267, 5, 32}) do
     local root = "C:\\TaijiControl"
     local opcsim = root .. "\\TaiJiOPCSim"
-    local env, state = loadScript(INSTALL_SCRIPT, {files = {root, opcsim}})
-    local killed = false
-    env.installx.FilePathAllowUsersModify = function(path)
-        if path == opcsim then return false, path, errCode end
+    local env, state = loadScript(INSTALL_SCRIPT, {files = {root, opcsim}, args = {s = true}})
+    local killed, sawStrict = false, false
+    env.installx.FilePathAllowUsersModify = function(path, isDir, rejectNested)
+        if path == opcsim then
+            assert(isDir == true and rejectNested == true, "pre-extraction must reject nested links")
+            sawStrict = true
+            return false, path, errCode
+        end
         return true
     end
     env.installx.ProcessStopAtPath = function() killed = true return true end
-    assert(env.StartSetup() == false and #state.unzipCalls == 0 and not killed)
+    assert(env.StartSetup() == false and #state.unzipCalls == 0 and not killed and sawStrict)
     assert(state.errorHint:find("TaiJiOPCSim", 1, true) and state.errorHint:find(tostring(errCode), 1, true), state.errorHint)
+    assert(state.setupFailed and state.setupFailed:find("TaiJiOPCSim", 1, true), "silent /s must call SetupFailed: " .. tostring(state.setupFailed))
     count = count + 1
 end
 
@@ -1558,9 +1563,11 @@ for _, hostExe in ipairs({"KeelHost.exe", "HostVM.exe"}) do
     env.PreSetup()
 
     assert(not listContainsLower(state.killed, "TaiJiMPC.exe"), "must not kill TaiJiMPC.exe by name")
+    assert(not listContainsLower(state.killed, "TaiJiOPCSim.exe"), "must not kill TaiJiOPCSim.exe by name")
     assert(not listContainsLower(state.killed, "HostVM.exe"), "must not kill HostVM.exe by name")
     assert(not listContainsLower(state.killed, "KeelHost.exe"), "must not kill KeelHost.exe by name")
     assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\TaiJiMPC5\\TaiJiMPC.exe"))
+    assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\TaiJiOPCSim\\bin\\TaiJiOPCSim.exe"))
     assert(listContainsLower(state.stoppedAtPath, "C:\\TaijiControl\\HostVM5\\" .. hostExe))
 
     local stopped5, removed5 = false, false

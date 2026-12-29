@@ -885,6 +885,12 @@ TEST_F(SecureDirectoryFixture, OpcSimFreshUpgradeSymlinkAndUninstall) {
 
         const auto restored = restoreInheritance(dir);
         EXPECT_EQ(restored.restored, hardenedBefore ? 1 : 0);
+        // With rejectNestedLinks=true (MPC5 pre-extraction), nested junction inside TaiJiOPCSim is refused!
+        const auto strictRes = allowUsersModify(dir, true, true);
+        EXPECT_FALSE(strictRes.ok);
+        EXPECT_EQ(strictRes.error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
+        EXPECT_EQ(strictRes.problem, dir + L"\\ojp\\link_to_mpc5");
+        // With default rejectNestedLinks=false (MPC6 / post-extraction), nested link is skipped safely.
         ASSERT_TRUE(allowUsersModify(dir, true).ok);
         const auto snap = daclSddl(dir) + daclSddl(dir + L"\\ojp") + daclSddl(ojp);
         ASSERT_TRUE(allowUsersModify(dir, true).ok);  // idempotent
@@ -919,12 +925,12 @@ TEST_F(SecureDirectoryFixture, OpcSimFreshUpgradeSymlinkAndUninstall) {
     EXPECT_EQ(allowUsersModify(topLink, true).error, (DWORD)ERROR_REPARSE_POINT_ENCOUNTERED);
     EXPECT_EQ(daclSddl(mpc5 + L"\\TaiJiMPC.exe"), mpc5Before);
 
-    // Ordinary user pre-created TaiJiOPCSim directory is accepted and made writable without owner refusal.
+    // Ordinary user pre-created TaiJiOPCSim directory (without links) is accepted even with rejectNestedLinks=true.
     const auto userPre = base + L"\\TaiJiOPCSim_user";
     ASSERT_TRUE(CreateDirectoryW(userPre.c_str(), nullptr));
     writeFile(userPre + L"\\custom.ojp");
     setSecurity(userPre, L"O:BU", OWNER_SECURITY_INFORMATION);
-    EXPECT_TRUE(allowUsersModify(userPre, true).ok);
+    EXPECT_TRUE(allowUsersModify(userPre, true, true).ok);
     EXPECT_TRUE(canOpen(userPre + L"\\custom.ojp", GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
     ASSERT_TRUE(deleteDirectoryTree(userPre));
     EXPECT_EQ(GetFileAttributesW(userPre.c_str()), INVALID_FILE_ATTRIBUTES);
